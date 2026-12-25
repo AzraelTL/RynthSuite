@@ -537,6 +537,17 @@ public sealed partial class RynthAiPlugin
     /// </summary>
     internal const int LootMatchChatType = 2;
 
+    /// <summary>
+    /// One line about an item the looter takes ("Loot rule: X -> [Keep] rule", "Looted [Keep] X ..."): white in
+    /// RynthCore's chat and in chat type 2, so it stands out from RynthAi's other lines in either chat window.
+    /// </summary>
+    internal void WriteLootMatchLine(string line)
+    {
+        _itemInfoLineColor = LootMatchColor;
+        try { WriteItemInfoLine(line, LootMatchChatType); }
+        finally { _itemInfoLineColor = null; }
+    }
+
     /// <summary>Set while a taken item's lines are written: the line colour WriteItemInfoLine asks for, over the setting's.</summary>
     private string? _itemInfoLineColor;
 

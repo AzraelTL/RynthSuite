@@ -1820,7 +1820,8 @@ public sealed partial class RynthAiPlugin
             VTankLootRule rule = profile.Rules[i];
             if (!VTankLootEvaluator.Match(rule, item, ctx)) continue;
             string ruleName = string.IsNullOrWhiteSpace(rule.Name) ? $"#{i}" : rule.Name.Trim();
-            ChatLine($"[RynthAi] {item.Name}: [{rule.Action}] {ruleName}");
+            // JawnTide fork (2026-12-25): the rule that takes it is said in white, like the pickup's own lines.
+            WriteLootMatchLine($"[RynthAi] {item.Name}: [{rule.Action}] {ruleName}");
             return;
         }
         ChatLine($"[RynthAi] {item.Name}: no loot rule matched.");
