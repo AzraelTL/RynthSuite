@@ -38,6 +38,8 @@ internal static class ItemInfoTextColorTests
         r.Add("item info colour: the Test button and /ra iteminfo me use it too", TestButtonAndSelf);
         r.Add("item info colour: saved with the profile, reset, sanitized, the settings map", SettingsRoundTrip);
         r.Add("item info colour: /ra iteminfo color always answers", Command);
+        r.Add("item info colour: an item the loot profile takes prints white, whatever the settings", LootMatchWhite);
+        r.Add("item info colour: an item the loot profile leaves prints as before", LootLeaveUnchanged);
     }
 
     private sealed class Bot
@@ -90,6 +92,54 @@ internal static class ItemInfoTextColorTests
 
     private static List<int> Asks() =>
         Enumerable.Range(0, FakeHost.PluginCommands.Count).Where(i => FakeHost.PluginCommands[i].Plugin == Target).ToList();
+
+    private static string Profile(string file, bool keepAll)
+    {
+        string path = System.IO.Path.Combine(Program.TempRoot, file);
+        var p = new LootProfile { Name = file };
+        if (keepAll) p.Rules.Add(new LootRule { Name = "All", Action = LootAction.Keep });
+        p.Save(path);
+        return path;
+    }
+
+    // JawnTide fork, 2026-12-25 (AzraelTL): "output items that are positive matches to selected loot profile
+    // to have the stats output in a different color, white". A taken item's lines: colour #FFFFFF asked before
+    // each, chat type 2 (white in the game's own chat window), no colours per part.
+    private static void LootMatchWhite()
+    {
+        Bot bot = World();
+        bot.S.CurrentLootPath = Profile("iteminfo-keep-all.json", keepAll: true);
+        bot.S.ItemInfoSettings.TextColor = "#EE921E";    // the player's own Info text colour
+        bot.S.ItemInfoSettings.DetailChatType = 7;
+        bot.S.ItemInfoSettings.PartColors = true;
+        bot.Print();
+        List<int> lines = ItemLines();
+        Check.True(lines.Count >= 2, "a name line and detail lines: " + string.Join(" | ", FakeHost.Chat));
+        if (lines.Count == 0) return;
+        Check.True(FakeHost.Chat[lines[0]].Contains(" | Loot: [Keep] All", StringComparison.Ordinal), "the verdict is on the name line: " + FakeHost.Chat[lines[0]]);
+        Check.True(lines.All(i => FakeHost.ChatTypes[i] == 2), "every line in chat type 2: " + string.Join(",", lines.Select(i => FakeHost.ChatTypes[i])));
+        var asks = Asks().Select(i => FakeHost.PluginCommands[i]).ToList();
+        Check.Eq(asks.Count(a => a.Action == "nextcolor"), lines.Count, "one colour asked per line");
+        Check.True(asks.Where(a => a.Action == "nextcolor").All(a => a.Value == "#FFFFFF"), "and it is white, not the Info text colour: " + string.Join(",", asks.Select(a => a.Action + "=" + a.Value)));
+        Check.Eq(asks.Count(a => a.Action == "nextspans"), 0, "no colours per part on a taken item's line");
+    }
+
+    private static void LootLeaveUnchanged()
+    {
+        Bot bot = World();
+        bot.S.CurrentLootPath = Profile("iteminfo-keep-none.json", keepAll: false);
+        bot.S.ItemInfoSettings.TextColor = "#EE921E";
+        bot.S.ItemInfoSettings.DetailChatType = 7;
+        bot.Print();
+        List<int> lines = ItemLines();
+        Check.True(lines.Count >= 2, "a name line and detail lines: " + string.Join(" | ", FakeHost.Chat));
+        if (lines.Count == 0) return;
+        Check.True(FakeHost.Chat[lines[0]].Contains(" | Loot: no rule matched", StringComparison.Ordinal), "the verdict: " + FakeHost.Chat[lines[0]]);
+        Check.Eq(FakeHost.ChatTypes[lines[0]], 1, "the name line keeps the Item Info chat type (1)");
+        Check.True(lines.Skip(1).All(i => FakeHost.ChatTypes[i] == 7), "detail lines keep theirs (7)");
+        var asks = Asks().Select(i => FakeHost.PluginCommands[i]).Where(a => a.Action == "nextcolor").ToList();
+        Check.True(asks.Count == lines.Count && asks.All(a => a.Value == "#EE921E"), "the player's Info text colour, as before: " + string.Join(",", asks.Select(a => a.Value)));
+    }
 
     private static void DefaultUnchanged()
     {

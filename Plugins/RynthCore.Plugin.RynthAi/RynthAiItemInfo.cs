@@ -496,24 +496,49 @@ public sealed partial class RynthAiPlugin
             return;
         }
         if (!identified) lines[0] += " (not identified — stats may be incomplete)";
-        lines[0] += LootVerdictSuffix(itemId);
+        string verdict = LootVerdictSuffix(itemId);
+        lines[0] += verdict;
+        // JawnTide fork (2026-12-25, AzraelTL): an item the loot profile takes ("| Loot: [Keep] rule",
+        // "[Salvage]", ...) is printed in white, so a keeper stands out from the items the profile leaves.
+        bool lootMatch = verdict.StartsWith(LootMatchVerdictStart, StringComparison.Ordinal);
         ItemInfoLog($"0x{(uint)itemId:X8}: printed {lines.Count} line(s), identified={identified}: {lines[0]}");
 
         var s = ItemInfoSettings;
         string prefix = s?.Prefix ?? "[RynthAi Item] ";
         int headerType = s?.ChatType ?? 1;
         int detailType = s == null || s.DetailChatType == MagItemInfoSettings.SameAsHeader ? headerType : s.DetailChatType;
+        if (lootMatch) { headerType = LootMatchChatType; detailType = LootMatchChatType; }
 
         // One-line layout, colour per part: the parts' ranges, after the prefix (the tails added
         // above come after every part and keep the line's colour).
         string first = prefix + lines[0];
-        string? spans = s is { PartColors: true } && oneLineParts != null
+        string? spans = !lootMatch && s is { PartColors: true } && oneLineParts != null
             ? ItemInfoPartColors.Payload(ItemInfoPartColors.Ranges(oneLineParts, prefix.Length), first.Length)
             : null;
-        WriteItemInfoLine(first, headerType, spans);
-        for (int i = 1; i < lines.Count; i++)
-            WriteItemInfoLine(prefix + "  " + lines[i], detailType);
+        _itemInfoLineColor = lootMatch ? LootMatchColor : null;
+        try
+        {
+            WriteItemInfoLine(first, headerType, spans);
+            for (int i = 1; i < lines.Count; i++)
+                WriteItemInfoLine(prefix + "  " + lines[i], detailType);
+        }
+        finally { _itemInfoLineColor = null; }
     }
+
+    /// <summary>How LootVerdictSuffix starts for an item the looter takes (" | Loot: [Keep] ..."); "leave" and "no rule matched" don't.</summary>
+    internal const string LootMatchVerdictStart = " | Loot: [";
+
+    /// <summary>The colour of a taken item's info lines in RynthCore's chat, whatever Info text colour is set to.</summary>
+    internal const string LootMatchColor = "#FFFFFF";
+
+    /// <summary>
+    /// Their chat type: 2, which AC's own chat window draws in white (what CommandReply's Fail lines use), so the
+    /// retail window shows them white too. RynthCore's chat files the line by its "[Rynth" prefix, as before.
+    /// </summary>
+    internal const int LootMatchChatType = 2;
+
+    /// <summary>Set while a taken item's lines are written: the line colour WriteItemInfoLine asks for, over the setting's.</summary>
+    private string? _itemInfoLineColor;
 
     /// <summary>The engine's name for a line's own colour in RynthCore's chat (engine UI/Data/ChatOwnColors.cs).</summary>
     internal const string ChatColorTarget = "RynthCore.Chat";
@@ -541,7 +566,7 @@ public sealed partial class RynthAiPlugin
     /// </summary>
     internal void WriteItemInfoLine(string text, int chatType, string? spans)
     {
-        string color = ItemInfoSettings?.TextColor ?? string.Empty;
+        string color = _itemInfoLineColor ?? ItemInfoSettings?.TextColor ?? string.Empty;
         if (color.Length > 0 && text.Length > 0 && !_infoColorUnsupported && Host.HasWriteToChat && Host.HasSendPluginCommand
             && !Host.SendPluginCommand(ChatColorTarget, "nextcolor", color))
         {
