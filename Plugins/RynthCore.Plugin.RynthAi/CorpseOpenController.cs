@@ -552,7 +552,9 @@ public sealed partial class RynthAiPlugin
     {
         if (_dashboard?.Settings.ChatLootRule ?? true)
         {
-            LootDetailLine(line);   // and Show Loot Details (on by default) decides chat or log
+            // JawnTide fork (2026-12-25): shown in chat, it goes out white like every line about a taken item.
+            if (_dashboard?.Settings?.ChatLootDetails ?? true) WriteLootMatchLine(line);
+            else LootDetailLine(line);   // Show Loot Details off: the log and the metas, as before
             return;
         }
         Host.Log(line);
@@ -569,8 +571,9 @@ public sealed partial class RynthAiPlugin
     {
         if (_dashboard?.Settings.ChatLootPickups ?? true)
         {
-            if (described) WriteItemInfoLine(line, chatType);
-            else ChatLine(line);
+            // JawnTide fork (2026-12-25, AzraelTL: "I would like them to stand out against all the other
+            // [RynthAi] output"): a pickup's line, described or plain, is white, not the loot chat type's colour.
+            WriteLootMatchLine(line);
             return;
         }
         Host.Log(line);
