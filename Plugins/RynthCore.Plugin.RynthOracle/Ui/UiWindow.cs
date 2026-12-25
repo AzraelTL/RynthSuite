@@ -268,6 +268,13 @@ internal sealed class UiWindow
         _next[key] = e => { if (e.Type == UiFormat.EvText) set(e.Text); };
     }
 
+    /// <summary>A text box whose handler also hears Enter (EnterReturnsTrue is added: submitted = Enter was pressed).</summary>
+    public void InputText(string label, string id, string value, int maxLen, Action<string, bool> set, uint flags = 0)
+    {
+        InputText(label, id, value, maxLen, _ => { }, flags | UiFormat.InputEnterReturnsTrue);
+        _next[KeyOf(id)] = e => { if (e.Type == UiFormat.EvText) set(e.Text, e.Submitted); };
+    }
+
     public void Combo(string label, string id, int index, IReadOnlyList<string> items, Action<int> set)
     {
         if (!Room()) return;

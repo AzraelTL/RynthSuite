@@ -39,14 +39,22 @@
     <Compile Include="..\Shared\RynthAiStatusApi.cs" Link="Shared\RynthAiStatusApi.cs" />
     <!-- RynthSort reads what the bot is doing through RynthAi.Activity (read only). -->
     <Compile Include="..\Shared\RynthAiActivityApi.cs" Link="Shared\RynthAiActivityApi.cs" />
+    <Compile Include="..\Shared\RynthAiYieldApi.cs" Link="Shared\RynthAiYieldApi.cs" />
+    <!-- Dungeon routes made on demand for another plugin (an AI layer): /ra dunroute's work, JSON in and out. -->
+    <Compile Include="..\Shared\RynthAiRoutesApi.cs" Link="Shared\RynthAiRoutesApi.cs" />
     <!-- RynthLua's scripts choose attack and heal spells through RynthAi.Combat. -->
     <Compile Include="..\Shared\RynthAiCombatApi.cs" Link="Shared\RynthAiCombatApi.cs" />
     <!-- RynthNav's navmesh path queries (stuck-recovery detours outdoors). -->
     <Compile Include="..\Shared\RynthNavPathApi.cs" Link="Shared\RynthNavPathApi.cs" />
+    <Compile Include="..\Shared\RynthNavRoutesApi.cs" Link="Shared\RynthNavRoutesApi.cs" />
     <!-- Reading our hits out of the combat log (victim + amount); RynthTracker reads the same lines. -->
     <Compile Include="..\Shared\CombatText.cs" Link="Shared\CombatText.cs" />
+    <!-- Where the client's .dat files are (2026-12-14; API v102, rynth-host's is the link client's folder). -->
+    <Compile Include="..\Shared\ClientDataFolder.cs" Link="Shared\ClientDataFolder.cs" />
     <!-- One logged, guarded way to use an object (who used what, and why). -->
     <Compile Include="..\Shared\UseAudit.cs" Link="Shared\UseAudit.cs" />
+    <!-- One server under two spellings (announced world name, launcher name): the compact key that finds its folder. -->
+    <Compile Include="..\Shared\ServerNameKey.cs" Link="Shared\ServerNameKey.cs" />
     <!-- Movement calls logged with the subsystem that sent them (stuck-cast diagnosis, 2026-10-05). -->
     <Compile Include="..\Shared\MoveAudit.cs" Link="Shared\MoveAudit.cs" />
     <!-- One server action at a time, paced on the server's answers (stuck use/cast, 2026-10-06). -->
@@ -62,11 +70,17 @@
     <Compile Include="..\Shared\KillCounter.cs" Link="Shared\KillCounter.cs" />
     <Compile Include="..\Shared\TrackerSessionStore.cs" Link="Shared\TrackerSessionStore.cs" />
     <Compile Include="..\Shared\SessionStats.cs" Link="Shared\SessionStats.cs" />
+    <Compile Include="..\Shared\XpReport.cs" Link="Shared\XpReport.cs" />
     <Compile Include="..\Shared\SessionStatsTracker.cs" Link="Shared\SessionStatsTracker.cs" />
     <!-- ImGui.NET bound to the engine's cimgui (RynthILT links the same file). -->
     <Compile Include="..\Shared\ImGuiNativeBinding.cs" Link="Shared\ImGuiNativeBinding.cs" />
     <!-- ImGui text calls for non-literal text ('%' escaped; RynthILT links the same file). -->
     <Compile Include="..\Shared\SafeImGui.cs" Link="Shared\SafeImGui.cs" />
+    <!-- The engine's look for RynthAi's own windows (the instrument dashboard, 2026-10-21; RynthNet links them too). -->
+    <Compile Include="..\Shared\RynthUi\RynthUi.cs" Link="Shared\RynthUi\RynthUi.cs" />
+    <!-- The Day/Night timer's clock math (DayNight/DayNightWindow.cs; RynthDefective's until 2026-12-02). -->
+    <Compile Include="..\Shared\DerethClock.cs" Link="Shared\DerethClock.cs" />
+    <Compile Include="..\Shared\RynthUi\RynthIcons.cs" Link="Shared\RynthUi\RynthIcons.cs" />
     <!-- A server plugin's part of the Mini Remote (RynthServer.Hub) and RynthAi.Hub (what server plugins borrow). -->
     <Compile Include="..\Shared\RynthServerHubApi.cs" Link="Shared\RynthServerHubApi.cs" />
     <Compile Include="..\Shared\RynthAiHubApi.cs" Link="Shared\RynthAiHubApi.cs" />
@@ -100,6 +114,10 @@
          C:\Games\RynthSuite\RynthAi\Data wins over the built-in one. -->
     <EmbeddedResource Include="Data\creature_weakness.json" />
     <None Include="Data\creature_weakness.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- The feature catalog (Find a Feature, Features/FeatureCatalog.cs): every Docs\features\*.json, the
+         same files the website's search reads. Logical names "RynthAi.Features.<file>.json", enumerated
+         at run time, so a new area's file is picked up without touching this line. -->
+    <EmbeddedResource Include="..\..\Docs\features\*.json" LogicalName="RynthAi.Features.%(Filename)%(Extension)" Link="Features\Catalog\%(Filename)%(Extension)" />
   </ItemGroup>
 
   <ItemGroup>
@@ -136,6 +154,8 @@
   <ItemGroup>
     <!-- Install-folder resolver (env, HKCU, HKLM, default C:\Games). Read only; same file as RynthCore src\Shared. -->
     <Compile Include="..\Shared\RynthInstallPaths.cs" Link="Shared\RynthInstallPaths.cs" />
+    <!-- Which Monsters rule covers a monster (most specific wins). Same file as RynthCore src\Shared. -->
+    <Compile Include="..\Shared\MonsterRuleMatch.cs" Link="Shared\MonsterRuleMatch.cs" />
   </ItemGroup>
 
 </Project>

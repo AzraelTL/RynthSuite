@@ -224,6 +224,17 @@ internal static class DamageRowsTests
         Check.Eq(bot.Store.GetManualHp(RampagerB), 500.0, "an HP set on the row applies to the other kind");
         bot.P.SetMonsterWeapon(RampagerA, Wand);
         Check.Eq(bot.Store.GetManualWeapon(RampagerB), Wand, "so does a weapon");
+        // A kind met later takes the row's pick; one with a pick left from before is on the row's side too.
+        const uint RampagerC = 16916;
+        Check.Eq(bot.Store.GetPickedWeapon(RampagerC, "Rampager"), Wand, "a third Rampager, not on the row yet: the same weapon");
+        bot.Store.SetManualWeapon(RampagerC, 88, "Rampager");
+        bot.P.SetMonsterWeapon(RampagerA, 0);
+        Check.Eq(bot.Store.GetPickedWeapon(RampagerC, "Rampager"), 0u, "back to Auto: no kind of the name keeps a pick");
+        bot.P.SetMonsterWeapon(RampagerA, Wand);
+        // The rule named after it given a weapon later: the last pick wins.
+        typeof(RynthAiPlugin).GetMethod("OnMonsterRuleWeaponPicked", Any)!.Invoke(bot.P, new object[] { "Rampager" });
+        Check.Eq(bot.Store.GetPickedWeapon(RampagerA, "Rampager"), 0u, "the older pick on the row is cleared");
+        bot.P.SetMonsterWeapon(RampagerA, Wand);
         bot.P.SetMonsterOffhand(RampagerA, 77);
         Check.Eq(bot.Store.GetManualOffhand(RampagerB), 77u, "and an offhand");
         bot.P.SetMonsterPet(RampagerA, "E:Fire");

@@ -20,6 +20,7 @@ internal static class ExpressionTests
 
     public static void Register(Runner r)
     {
+        r.Add("expressions (R-20261201-211257-d2be, -4871): createlist[...] (UtilityBelt's name) makes a list; listcontains[...] == 0 is a number", LandblockListReports);
         r.Add("expr: safety - var files point at the scratch folder", VarPathsRedirected);
         r.Add("expr: arithmetic and precedence", Arithmetic);
         r.Add("expr: unary minus, negative and hex literals", UnaryAndLiterals);
@@ -30,6 +31,7 @@ internal static class ExpressionTests
         r.Add("expr: + concatenates text, other operators read text as 0", TextCoercion);
         r.Add("expr: backtick strings", Backticks);
         r.Add("expr: empty input, trailing text, stray characters", ParserEdges);
+        r.Add("expr (R-20261210-231355-6fd5): an apostrophe is part of plain text (Curator of Torment's Mask)", ApostropheInText);
         r.Add("expr: truthiness (ToBool)", Truthiness);
         r.Add("expr: recursion and paren caps return an error instead of crashing", RecursionCaps);
         r.Add("expr: session variables", Variables);
@@ -44,6 +46,7 @@ internal static class ExpressionTests
         r.Add("expr: ub-IT's remaining functions answer (no-equivalent ones with ub-IT's empty values)", UbCompatFunctions);
         r.Add("expr: object type, options and unknown functions", TypesOptionsUnknown);
         r.Add("expr: RynthAi settings and meta state from expressions", SettingsAndState);
+        r.Add("expr: Patrol On Login and Hunt On Login read and set as one choice (12-01)", LoginStartSettings);
         r.Add("expr: character properties, skills, vitals through the host", CharacterFunctions);
         r.Add("expr: position and coordinate functions", Coordinates);
         r.Add("expr: spell expiration", SpellExpiration);
@@ -66,6 +69,7 @@ internal static class ExpressionTests
         r.Add("expr doc: unquoted text keeps its spaces, backslash escapes a character", DocStrings);
         r.Add("expr doc: true and false are 1 and 0", DocTrueFalse);
         r.Add("expr doc: @name and &name read pvars and gvars, $ takes an expression", DocVarShorthand);
+        r.Add("expr: pvars read before the character's name is known join the character's file once it is (R-20261125-190541-5671)", PvarsBeforeName);
         r.Add("expr doc: {index}, {key} and slices on lists, dicts and text", DocIndexAndSlice);
         r.Add("expr: $x = value assigns (UB syntax real metas use)", AssignmentSyntax);
         r.Add("expr doc: listadd, listpop and friends change the list in its variable", DocListsChangeInPlace);
@@ -228,6 +232,35 @@ internal static class ExpressionTests
         Check.Eq(e.Evaluate(null!), "", "null input");
     }
 
+    // R-20261210-231355-6fd5: a Curator of Torment meta looted only once the open corpse held an
+    // item named "...Curator of Torment's Mask", tested with "==Curator of Torment's Mask" in
+    // plain text. The apostrophe ended the text, so it compared with "Curator of Torment" and
+    // the meta never looted.
+    private static void ApostropheInText()
+    {
+        var e = Engine();
+        Is(e, "Curator of Torment's Mask", "Curator of Torment's Mask");
+        Is(e, "It's", "It's");
+        Is(e, "`Curator of Torment's Mask`==Curator of Torment's Mask", "1");
+        Is(e, "`Curator of Torment's Mask`==Curator of Torment", "0");
+        Is(e, "`Curator of Torment's Mask`==Curator of Torment\\'s Mask", "1");   // the escape still works
+        Is(e, "Asheron's+` Castle`", "Asheron's Castle");
+
+        FakeHost.Reset();
+        const uint shard = 0x60000001, pyreal = 0x60000002;
+        FakeHost.Names[shard] = "[Normal] Shard of the Curator of Torment's Mask";
+        FakeHost.Names[pyreal] = "Pyreal";
+        var host = FakeHost.Create();
+        var cache = FakeHost.MakeCache(host, Player, new[] { shard, pyreal }, new Dictionary<uint, float>());
+        var w = Engine(host, playerId: Player);
+        w.SetObjectCache(cache);
+        // The meta's own check, on a list of the two items in place of the open corpse.
+        Is(w, "listcount[listfilter[listcreate[wobjectfindbyid[0x60000001],wobjectfindbyid[0x60000002]],"
+            + "`strlen[wobjectgetname[$1]]>25&&wobjectgetname[$1]{-25:}==Curator of Torment's Mask`]]", "1");
+        Is(w, "listcount[listfilter[listcreate[wobjectfindbyid[0x60000002]],"
+            + "`strlen[wobjectgetname[$1]]>25&&wobjectgetname[$1]{-25:}==Curator of Torment's Mask`]]", "0");
+    }
+
     private static void Truthiness()
     {
         foreach (string f in new[] { "", "0", "false", "FALSE", "ERR:x:y" })
@@ -281,6 +314,35 @@ internal static class ExpressionTests
         Is(e, "setvar[t, two words]", "two words");   // unquoted text keeps all its words
         e.SetVariable("host_set", "7");
         Is(e, "$host_set", "7");
+    }
+
+    // Coldeve, "Doesn't seem like getpvar/setpvar works in the meta?": a read before the name loaded "unknown.txt"
+    // for the whole session, and the next save wrote over the character's own file.
+    private static void PvarsBeforeName()
+    {
+        string pvarDir = ExpressionEngine.PvarsDir;
+        Directory.CreateDirectory(pvarDir);
+        string pfile = Path.Combine(pvarDir, "Late Name.txt");
+        File.Delete(Path.Combine(pvarDir, "unknown.txt"));   // another test writes it
+        const string Saved = "saved\t7\nlist\t[a,b]\n";
+        File.WriteAllText(pfile, Saved);
+        FakeHost.Reset();
+        var host = FakeHost.Create();
+        var e = Engine(host, playerId: Player);   // the client has no name for the player yet
+        Is(e, "getpvar[saved]", "0");
+        Is(e, "setpvar[fresh, 3]", "3");
+        e.FlushVars(force: true);
+        Check.Eq(File.ReadAllText(pfile), Saved, "nothing saved before the name is known (the file is kept)");
+        Check.False(File.Exists(Path.Combine(pvarDir, "unknown.txt")), "no unknown.txt");
+
+        FakeHost.Names[Player] = "Late Name";   // the name arrives
+        Is(e, "getpvar[saved]", "7");
+        Is(e, "listcontains[getpvar[list], b]", "1");
+        Is(e, "getpvar[fresh]", "3");
+        e.FlushVars(force: true);
+        string text = File.ReadAllText(pfile);
+        Check.True(text.Contains("saved\t7") && text.Contains("fresh\t3") && text.Contains("list\t[a,b]"), "saved together: " + text);
+        File.Delete(pfile);
     }
 
     private static void PersistentVars()
@@ -677,6 +739,13 @@ internal static class ExpressionTests
         Check.Near(s.NavOffTrackYards, 160, 1e-6, "NavOffTrackYards clamps to at least 160");
         Is(e, "vtsetsetting[AutoVendorTries, 99]", "1");
         Check.Eq(s.AutoVendorTries, 20, "AutoVendorTries clamps to 20");
+        Is(e, "vtgetsetting[ChestRelockWaitSec]", "125");
+        Is(e, "vtsetsetting[ChestRelockWaitSec, 30]", "1");
+        Check.Eq(s.ChestRelockWaitSec, 30, "ChestRelockWaitSec (Item Tool's re-lock wait) set");
+        Is(e, "vtsetsetting[ChestRelockWaitSec, 0]", "1");
+        Check.Eq(s.ChestRelockWaitSec, 1, "ChestRelockWaitSec clamps to at least 1 (MinRelockWaitSec since the fast re-lock)");
+        Is(e, "vtsetsetting[ChestRelockWaitSec, soon]", "1");
+        Check.Eq(s.ChestRelockWaitSec, 1, "unparsable leaves the value");
         Is(e, "vtsetsetting[BowArcVelocity, NaN]", "1");
         Check.True(float.IsFinite(s.BowArcVelocity), "NaN is refused");
         Is(e, "vtsetsetting[NotASetting, 7]", "1");
@@ -695,6 +764,23 @@ internal static class ExpressionTests
         Is(e, "setmetastate[``]", "0");
         s.CurrentMetaPath = @"X:\metas\Conquest 10.af";
         Is(e, "vtgetmeta[]", "Conquest 10");
+    }
+
+    private static void LoginStartSettings()
+    {
+        var s = new LegacyUiSettings();
+        var e = Engine(settings: s);
+        Is(e, "ragetsetting[PatrolOnLogin]", "0");
+        Is(e, "ragetsetting[HuntOnLogin]", "0");
+        Is(e, "rasetsetting[PatrolOnLogin, 1]", "1");
+        Check.True(s.PatrolOnLogin && !s.HuntOnLogin, "Patrol On Login on");
+        Is(e, "ragetsetting[patrolonlogin]", "1");
+        Is(e, "rasetsetting[HuntOnLogin, true]", "1");
+        Check.True(!s.PatrolOnLogin && s.HuntOnLogin, "Hunt On Login on clears Patrol On Login (one choice, as the boxes)");
+        Is(e, "rasetsetting[PatrolOnLogin, 0]", "1");
+        Check.True(!s.PatrolOnLogin && s.HuntOnLogin, "Patrol On Login off leaves Hunt On Login");
+        Is(e, "rasetsetting[HuntOnLogin, 0]", "1");
+        Check.True(!s.PatrolOnLogin && !s.HuntOnLogin, "both off");
     }
 
     private static void CharacterFunctions()
@@ -883,7 +969,13 @@ internal static class ExpressionTests
         qt.OnChatLine("blankaug - 1 solves (1609459200)\"Blank Aug\" 1 0");
         qt.OnChatLine($"killtask - 12 solves ({recent})\"Kill task\" 50 3600");
         qt.OnChatLine("oldtimer - 3 solves (1609459200)\"Old timer\" 10 3600");
+        // A space after the timestamp and -1 max solves (unlimited): still read, timer and all.
+        qt.OnChatLine($"spacedwait - 42 solves ({recent}) \"Spaced wait\" -1 3600");
         qt.OnChatLine("You say, \"hello\"");
+        Check.True(qt.TryGetFlag("spacedwait", out var spaced) && spaced.Description == "Spaced wait"
+                   && spaced.MaxSolves == -1 && spaced.RepeatTime == TimeSpan.FromSeconds(3600),
+            "a line with a space after the timestamp keeps its description, max solves and repeat time");
+        Is(e, "getqueststatus[spacedwait]", "0");      // its timer is still running
         Is(e, "testquestflag[BlankAug]", "1");
         Is(e, "testquestflag[nothere]", "0");
         Is(e, "getqueststatus[blankaug]", "0");        // once-only, done: never ready again
@@ -894,6 +986,13 @@ internal static class ExpressionTests
         Is(e, "getquestktrequired[killtask]", "50");
         qt.OnChatLine("Quest list is empty.");
         Is(e, "isrefreshingquests[]", "0");
+        // No refresh of ours running: a /myquests the player typed or RynthOracle sent is read too, and
+        // never eaten (R-20261221-141715-c3f4: a stipend picked up after login still read as ready).
+        Is(e, "getqueststatus[stipendtimer_0812]", "1");
+        Check.False(qt.OnChatLine($"stipendtimer_0812 - 5 solves ({recent})\"Stipend\" -1 604800"), "not eaten");
+        Is(e, "getqueststatus[stipendtimer_0812]", "0");
+        qt.OnChatLine($"Bob says, \"faked - 1 solves ({recent})\"x\" -1 604800\"");
+        Is(e, "testquestflag[faked]", "0");
     }
 
     private static void FellowshipDefaults()
@@ -1061,6 +1160,30 @@ internal static class ExpressionTests
     }
 
     // ── UtilityBelt reference audit ──────────────────────────────────────────
+
+    // R-20261201-211257-d2be / R-20261201-211007-4871 (Coldeve, a meta author): a landblock list made with
+    // UtilityBelt's createlist[...] and checked with listcontains[...] == 0.
+    private static void LandblockListReports()
+    {
+        var e = Engine();
+        Is(e, "setvar[lbs, createlist[2271412224,2271477760,2305163264]]", "[2271412224,2271477760,2305163264]");
+        Is(e, "listcount[getvar[lbs]]", "3");
+        Is(e, "listcontains[getvar[lbs], 2271477760]", "1");
+        Is(e, "listcontains[getvar[lbs], 2271477760] == 0", "0");
+        Is(e, "listcontains[getvar[lbs], 5] == 0", "1");
+        Is(e, "listcontains[getvar[lbs], 2271477760]==1", "1");
+        // The report's own line (getvar's ] in the wrong place): still a number, never the text back.
+        string r = e.Evaluate("listcontains[getvar[lbs, getplayerlandblock[]]] == 0");
+        Check.True(r == "0" || r == "1", "the report's line gives a number: '" + r + "'");
+        // As in game: the list never made (createlist unknown then), so the variable is empty or unset.
+        e.Evaluate("setvar[nosuch, nosuchfunction[1,2]]");   // set, to empty, as an unknown function left it
+        foreach (string line in new[] { "listcontains[getvar[nosuch, getplayerlandblock[]]] == 0", "listcontains[getvar[nosuch], getplayerlandblock[]] == 0",
+                                        "listcontains[getvar[nosuch, getplayerlandblock[]]]" })
+        {
+            string v = e.Evaluate(line);
+            Check.True(v == "0" || v == "1", $"'{line}' gives a number: '{v}'");
+        }
+    }
 
     private static void DocSemicolon()
     {
@@ -1326,6 +1449,10 @@ internal static class ExpressionTests
         Is(e, "getitemcountininventorybynamerx[`^`+$itemname+`$`]", "5");
         Is(e, "wobjectfindininventorybynamerx[\\(Knight\\|Wisp\\)\\.\\+Essence]", "[WorldObject] 0x60000004: Wisp Essence");
         Is(e, "listcount[wobjectfindallinventorybynamerx[getvar[itemname]]]", "1");
+        // A call joined to more text with '+' (R-20261216-204132-0cbb), without cstr[] round it.
+        e.Evaluate("setvar[stem, Wisp]");
+        Is(e, "wobjectfindininventorybynamerx[getvar[stem] + ` Essence`]", "[WorldObject] 0x60000004: Wisp Essence");
+        Is(e, "wobjectfindininventorybynamerx[getvar[stem] + `.*`]", "[WorldObject] 0x60000004: Wisp Essence");
         // Plain text with punctuation is still taken as typed.
         Is(e, "wobjectfindininventorybyname[The Baron's Key]", "[WorldObject] 0x60000002: The Baron's Key");
         Is(e, "wobjectfindininventorybyname[High-Stakes Gambling Token]", "[WorldObject] 0x60000003: High-Stakes Gambling Token");

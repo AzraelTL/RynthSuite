@@ -209,6 +209,7 @@ internal sealed class InventoryScanner
         }
         if (host.TryGetObjectIntProperty(id, EquipmentSetId, out int set)) it.SetId = Math.Max(0, set);
         it.Identified = host.HasHasAppraisalData && host.HasAppraisalData(id);
+        if (it.Identified) it.Ratings = ReadRatings(host, id);
 
         if (host.HasGetObjectSpellIds)
         {
@@ -281,6 +282,16 @@ internal sealed class InventoryScanner
         Math.Abs(v).ToString("0.0", CultureInfo.InvariantCulture) + (v >= 0 ? pos : neg);
 
     // ── Helpers ─────────────────────────────────────────────────────────────
+
+    /// <summary>The item's non-zero gear ratings (RatingSearch.Ratings), known once it was identified.</summary>
+    private static ItemRating[] ReadRatings(RynthCoreHost host, uint id)
+    {
+        List<ItemRating>? list = null;
+        foreach (RatingSearch.Gear g in RatingSearch.Ratings)
+            if (host.TryGetObjectIntProperty(id, (uint)g.Stype, out int v) && v != 0)
+                (list ??= new List<ItemRating>()).Add(new ItemRating(g.Stype, v));
+        return list == null ? Array.Empty<ItemRating>() : list.ToArray();
+    }
 
     private static bool IsOwnedBy(RynthCoreHost host, uint id, uint player)
     {

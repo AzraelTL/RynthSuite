@@ -31,6 +31,7 @@ internal static class RadarSnapshotTests
         r.Add("radar kinds: undead (CreatureType 14) are monsters, not NPCs", UndeadIsMonster);
         r.Add("radar kinds: a settled kind is kept, an unreadable bitfield is asked again", KindCaching);
         r.Add("radar kinds: fellowship membership is read live", FellowLive);
+        r.Add("radar kinds: allegiance members by their monarch, a fellow stays a fellow", AllegianceMembers);
         r.Add("radar markers: objects over a landblock border show outdoors, not in a dungeon", AdjacentLandblocks);
     }
 
@@ -52,7 +53,14 @@ internal static class RadarSnapshotTests
         Check.Eq(RynthRadarUi.KindOwnCorpse, EngineKind.OwnCorpse, "own corpse");
         Check.Eq(RynthRadarUi.KindLifestone, EngineKind.Lifestone, "lifestone");
         Check.Eq(RynthRadarUi.KindGroundItem, EngineKind.GroundItem, "ground item");
-        Check.Eq(EngineKind.Count, 12, "kind count");
+        // The engine has one more kind than RynthAi numbers: Killer (12), which the engine makes
+        // from a Player marker that carries "pk". RynthAi never sends it.
+        // Ally (13) the same way, from "ally".
+        Check.Eq(EngineKind.Count, 14, "kind count");
+        Check.Eq(EngineKind.Ally, (byte)13, "ally is the engine's own kind");
+        Check.True(EngineKind.IsCreature(EngineKind.Ally), "an allegiance member is a creature");
+        Check.Eq(EngineKind.Killer, (byte)12, "killer is the engine's own kind");
+        Check.True(EngineKind.IsCreature(EngineKind.Killer), "a player killer is a creature");
         Check.True(EngineKind.IsCreature(EngineKind.Pet) && !EngineKind.IsCreature(EngineKind.Corpse), "creature kinds");
     }
 
@@ -199,6 +207,28 @@ internal static class RadarSnapshotTests
         Kind(Kinds(radar), bob, EngineKind.Fellow, "joined");
         inFellow = false;
         Kind(Kinds(radar), bob, EngineKind.Player, "left");
+    }
+
+    private static void AllegianceMembers()
+    {
+        var at = Setup();
+        uint monarch = 0x50000D10, ally = 0x50000D11, stranger = 0x50000D12, loner = 0x50000D13, fellow = 0x50000D14, pkAlly = 0x50000D15, pk = 0x50000D16;
+        Put(monarch, "Ann", 0x10, at, 3f, 0x8); Put(ally, "Bea", 0x10, at, 4f, 0x8); Put(stranger, "Cid", 0x10, at, 5f, 0x8);
+        Put(loner, "Dee", 0x10, at, 6f, 0x8); Put(fellow, "Eli", 0x10, at, 7f, 0x8);
+        Put(pkAlly, "Fay", 0x10, at, 8f, 0x28); Put(pk, "Gus", 0x10, at, 9f, 0x28);
+        FakeHost.InstanceIds[(Player, 26u)] = monarch;
+        foreach (uint id in new[] { ally, fellow, pkAlly }) FakeHost.InstanceIds[(id, 26u)] = monarch;
+        FakeHost.InstanceIds[(stranger, 26u)] = 0x50000EEE;
+        var (radar, kinds) = Snapshot(new[] { monarch, ally, stranger, loner, fellow, pkAlly, pk }, fellowId: id => (uint)id == fellow);
+        Kind(kinds, monarch, EngineKind.Ally, "your monarch (who has none of their own)");
+        Kind(kinds, ally, EngineKind.Ally, "the same monarch");
+        Kind(kinds, stranger, EngineKind.Player, "another allegiance");
+        Kind(kinds, loner, EngineKind.Player, "no allegiance");
+        Kind(kinds, fellow, EngineKind.Fellow, "a fellow of your allegiance: a fellow first");
+        Kind(kinds, pkAlly, EngineKind.Ally, "a player killer of your allegiance");
+        Kind(kinds, pk, EngineKind.Killer, "a player killer who isn't");
+        FakeHost.InstanceIds.Remove((Player, 26u));
+        Kind(Kinds(radar), ally, EngineKind.Player, "you left the allegiance: read live");
     }
 
     // A snapshot as RynthAi wrote it before markers had ids.

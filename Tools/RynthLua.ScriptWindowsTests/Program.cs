@@ -107,6 +107,7 @@ namespace RynthLua.ScriptWindowsTests
             Run("engine parser: truncated, bit-flipped and random submits", ParserFuzz);
             Run("events into results", Events);
             Run("Lua: Phase 0 imgui functions and the bench", LuaBench);
+            Run("Lua: hud passes reuse one worker coroutine", HudPassWorkers);
             Run("Lua: every MVP imgui function, with events", LuaMvpFunctions);
             Run("Lua: SetNextWindow* by ImGuiCond", LuaWindowCalls);
             Run("Lua: errors (unsupported, refused, outside a pass)", LuaErrors);
@@ -123,6 +124,7 @@ namespace RynthLua.ScriptWindowsTests
             Run("hud_visibility.json: load, save, cap, bad files", VisibilityMemoryFile);
             Run("resume.json: shutdown, reload, login", ResumeAfterReload);
             Run("resume.json: pid, age and bad files", ResumeFileChecks);
+            Run("resume files: one per client, old ones tidied away", ResumeFilePerClient);
             Run("op level 2: icons and number inputs round-trip", LevelTwoOps);
             Run("op level 2: hostile icon and number ops", LevelTwoHostile);
             Run("Lua: icons (views textures, Image, ImageButton) and number inputs, with events", LuaIconsAndNumbers);
@@ -833,6 +835,70 @@ namespace RynthLua.ScriptWindowsTests
             host.Tick(System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency);
             DynValue msg = host.Lua!.Globals.Get("msg");
             Check(msg.Type == DataType.String && msg.String.Contains("only work inside a hud's OnRender"), "ImGui outside a pass: " + msg.ToPrintString());
+        }
+
+        /// <summary>
+        /// Hud passes run on pooled worker coroutines (LuaScriptHost): a new MoonSharp coroutine is
+        /// ~1 MB, and a pass every 50 ms made one each time (2026-11-30: a script's 20/s window,
+        /// then a script stopped by the memory guard). 50 good passes take one worker; a pass
+        /// that runs too long, sleeps or errors drops its worker, and the next good pass still draws.
+        /// </summary>
+        private static void HudPassWorkers()
+        {
+            var plugin = new RynthLuaPlugin();
+            ScriptHud? hud = null;
+            var host = new LuaScriptHost(_ => { }, (s, h) => LibraryImGuiValues.Register(s));
+            var ctx = new ScriptContext("hud-workers", null, string.Empty, new ScriptManifest(), host);
+            hud = new ScriptHud(ctx, "Bench", "RynthLua/hud-workers/Bench", ctx.Event("Hud:Bench:OnRender"), ctx.Event("Hud:Bench:OnPreRender"));
+            HudsByHash(plugin)[hud.Hash] = hud;
+            Huds(plugin).Add(hud);
+            host.ResolveModule = (s, name) =>
+            {
+                if (name == "imgui") return CreateImGuiModule(plugin, s);
+                if (name != "views") return null;
+                var fake = new Table(s);
+                fake["OnRender"] = hud.OnRender.CreateTable(s);
+                var huds = new Table(s);
+                huds["CreateHud"] = DynValue.NewCallback((c, a) => DynValue.NewTable(fake));
+                var views = new Table(s);
+                views["Huds"] = DynValue.NewTable(huds);
+                return DynValue.NewTable(views);
+            };
+            host.Run(@"
+local ImGui = require('imgui'); local views = require('views')
+mode, passes = 'ok', 0
+views.Huds.CreateHud('Bench').OnRender.Add(function()
+  passes = passes + 1
+  if mode == 'long' then local x = 0 for i = 1, 10000000 do x = x + i end end
+  if mode == 'sleep' then sleep(10) end
+  if mode == 'error' then error('bad pass') end
+  ImGui.Text('pass ' .. passes)
+end)", "hud-workers");
+            host.Tick(System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency);
+            Check(host.Loaded, "script loaded: " + host.ConsoleText());
+
+            int made0 = host.WorkersCreated;
+            long alloc0 = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 50; i++) RunPass(plugin, hud);
+            long allocMb = (GC.GetAllocatedBytesForCurrentThread() - alloc0) >> 20;
+            Check(hud.LastError == null, "50 passes ok: " + hud.LastError);
+            Check(host.WorkersCreated - made0 <= 1, $"50 passes, {host.WorkersCreated - made0} new worker(s)");
+            Check(allocMb < 40, $"50 passes allocated {allocMb} MB (a coroutine each was ~100 MB in a 64-bit test)");
+
+            foreach (string bad in new[] { "long", "sleep", "error" })
+            {
+                host.Lua!.Globals["mode"] = bad;
+                RunPass(plugin, hud);
+                Check(hud.LastError != null, $"{bad} pass fails: {hud.LastError}");
+                host.Lua!.Globals["mode"] = "ok";
+                RunPass(plugin, hud);
+                DisplayList l = ParseOne(hud);
+                double n = host.Lua!.Globals.Get("passes").Number;
+                Check(hud.LastError == null && l.OpCount > 0 && S(l, l.Ops[0].Str, l.Ops[0].StrLen) == "pass " + n,
+                    $"after a {bad} pass the next one draws 'pass {n}': {hud.LastError}");
+            }
+            Check(host.Loaded, "still running");
+            host.Stop();
         }
 
         // ── Lua harness for the imgui module ────────────────────────────
@@ -1643,6 +1709,19 @@ namespace RynthLua.ScriptWindowsTests
             r.Do("hud.ShowInBar = false");
             Check(!h.ShowInBar && h.PropsDirty && (h.HeaderFlags() & HudFormat.FlagShowInBar) == 0, "ShowInBar false clears the header bit");
 
+            // NoPopOut (header bit8: no ↗; the engine redocks a popped-out window when it turns on).
+            Check(!r.Eval("hud.NoPopOut").CastToBool() && (h.HeaderFlags() & HudFormat.FlagNoPopOut) == 0, "NoPopOut starts false");
+            h.PropsDirty = false;
+            r.Do("hud.NoPopOut = true");
+            Check(h.NoPopOut && h.PropsDirty && (h.HeaderFlags() & HudFormat.FlagNoPopOut) != 0 && r.Eval("hud.NoPopOut").CastToBool(), "NoPopOut true sets the header bit");
+            int rcPop = Parse(new[] { h }, out var wPop, out string errPop, out _);
+            Check(rcPop == 0 && (wPop[0].Flags & WindowFlags.NoPopOut) != 0 && HudFormat.FlagNoPopOut == WindowFlags.NoPopOut, "the engine reads NoPopOut " + errPop);
+            h.PropsDirty = false;
+            r.Do("hud.NoPopOut = true");
+            Check(!h.PropsDirty, "setting the same NoPopOut again changes nothing");
+            r.Do("hud.NoPopOut = false");
+            Check(!h.NoPopOut && h.PropsDirty && (h.HeaderFlags() & HudFormat.FlagNoPopOut) == 0, "NoPopOut false clears it");
+
             // Read-only members and the script's own fields.
             LuaFails(r, "hud.Name = 'x'", "read-only");
             LuaFails(r, "hud.LastError = 'x'", "read-only");
@@ -1820,10 +1899,13 @@ namespace RynthLua.ScriptWindowsTests
             int Renders() => (int)r.Eval("renders").Number;
             long f = System.Diagnostics.Stopwatch.Frequency;
 
+            // Each pass is timed between a stamp before and one after it, not from "now" after it: on a
+            // busy PC the gap after a pass can be longer than the 1/60 s being checked (2026-10-22).
+            long before = System.Diagnostics.Stopwatch.GetTimestamp();
             RunHudPasses(p);
+            long after = System.Diagnostics.Stopwatch.GetTimestamp();
             Check(Renders() == 1 && h.EverPassed && !h.FirstPassSinceShown && !h.PassNow, "just shown: a pass on the first tick");
-            long left = h.NextPassAt - System.Diagnostics.Stopwatch.GetTimestamp();
-            Check(left > 0 && left <= f / 20, "the next pass is one 20/s interval away");
+            Check(h.NextPassAt > before && h.NextPassAt <= after + f / 20, "the next pass is one 20/s interval away");
             RunHudPasses(p);
             Check(Renders() == 1, "no pass before the interval");
             h.NextPassAt = 0;
@@ -1837,13 +1919,14 @@ namespace RynthLua.ScriptWindowsTests
             Check(Renders() == 3 && h.NextPassAt == due + f / 20, "interval passes keep their cadence");
 
             r.Do("hud.RefreshRate = 60");
+            before = System.Diagnostics.Stopwatch.GetTimestamp();
             RunHudPasses(p);
-            left = h.NextPassAt - System.Diagnostics.Stopwatch.GetTimestamp();
-            Check(Renders() == 4 && left > 0 && left <= f / 60, "a new RefreshRate starts at once, 60/s");
+            after = System.Diagnostics.Stopwatch.GetTimestamp();
+            Check(Renders() == 4 && h.NextPassAt > before && h.NextPassAt <= after + f / 60, "a new RefreshRate starts at once, 60/s");
             r.Do("hud.RefreshRate = 1");
+            before = System.Diagnostics.Stopwatch.GetTimestamp();
             RunHudPasses(p);
-            left = h.NextPassAt - System.Diagnostics.Stopwatch.GetTimestamp();
-            Check(Renders() == 5 && left > f / 2, "1/s");
+            Check(Renders() == 5 && h.NextPassAt - before > f / 2, "1/s");
 
             // Input: a pass on the next tick whatever the rate.
             ApplyHudEvents(p, Ev(HudFormat.EvClicked, 1, h.Hash, Fnv("B", h.Hash), 1, 0));
@@ -2064,6 +2147,75 @@ namespace RynthLua.ScriptWindowsTests
             logged = log.Count;
             Check(!RynthLuaPlugin.WriteResumeFile(System.IO.Path.Combine(blocker, "resume.json"), new[] { "a" }, pid, now, log.Add) && log.Count == logged + 1,
                 "a failing write returns false with one log line");
+        }
+
+        /// <summary>
+        /// 2026-12-20: clients share the DataFolder, and one shared resume.json lost the scripts of all but the
+        /// last client to shut down when several reloaded together (threads on one client, three times).
+        /// </summary>
+        private static void ResumeFilePerClient()
+        {
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var log = new List<string>();
+            string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "rl-resume-" + Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(dir);
+            try
+            {
+                Check(RynthLuaPlugin.ResumeFileName(1234) == "resume.1234.json" && RynthLuaPlugin.ResumeFileName(1234) != RynthLuaPlugin.ResumeFileName(1235),
+                    "the file name carries the process id");
+
+                // Three clients shut down within a moment of each other: each keeps its own list.
+                string a = System.IO.Path.Combine(dir, RynthLuaPlugin.ResumeFileName(1001));
+                string b = System.IO.Path.Combine(dir, RynthLuaPlugin.ResumeFileName(1002));
+                string c = System.IO.Path.Combine(dir, RynthLuaPlugin.ResumeFileName(1003));
+                Check(RynthLuaPlugin.WriteResumeFile(a, new[] { "threads", "dungeon-hunt" }, 1001, now, log.Add)
+                      && RynthLuaPlugin.WriteResumeFile(b, Array.Empty<string>(), 1002, now + 50, log.Add)
+                      && RynthLuaPlugin.WriteResumeFile(c, new[] { "item-counter" }, 1003, now + 100, log.Add), "three clients write");
+                Check(System.IO.File.Exists(a) && System.IO.File.Exists(b) && System.IO.File.Exists(c), "no client's file overwrote another's");
+                List<string>? ra = RynthLua_Read(a, 1001, now + 3_000, log);
+                Check(ra != null && ra.SequenceEqual(new[] { "threads", "dungeon-hunt" }), "the first client gets its own scripts back: " + string.Join(",", ra ?? new()));
+                List<string>? rc = RynthLua_Read(c, 1003, now + 3_000, log);
+                Check(rc != null && rc.SequenceEqual(new[] { "item-counter" }), "the third client gets its own script back");
+                List<string>? rb = RynthLua_Read(b, 1002, now + 3_000, log);
+                Check(rb != null && rb.Count == 0, "the second client had none and gets none");
+
+                // A client never reads another client's file: its pid is in the name and in the file.
+                RynthLuaPlugin.WriteResumeFile(a, new[] { "threads" }, 1001, now, log.Add);
+                Check(RynthLua_Read(a, 1002, now, log) == null, "another client's file is ignored");
+
+                // The old shared resume.json (written by the generation that reloads into this build): taken when it is
+                // ours, left in place when it is another client's, so that client can still read it.
+                string shared = System.IO.Path.Combine(dir, RynthLuaPlugin.LegacyResumeFileName);
+                RynthLuaPlugin.WriteResumeFile(shared, new[] { "threads" }, 1001, now, log.Add);
+                Check(RynthLuaPlugin.ReadResumeFile(shared, 1002, now, log.Add, leaveOthers: true) == null && System.IO.File.Exists(shared),
+                    "the shared file of another client is left for its owner");
+                List<string>? rs = RynthLuaPlugin.ReadResumeFile(shared, 1001, now, log.Add, leaveOthers: true);
+                Check(rs != null && rs.SequenceEqual(new[] { "threads" }) && !System.IO.File.Exists(shared), "the shared file of this client is taken and deleted");
+                RynthLuaPlugin.WriteResumeFile(shared, new[] { "threads" }, 1001, now, log.Add);
+                Check(RynthLua_Read(shared, 1002, now, log) == null && !System.IO.File.Exists(shared), "without leaveOthers the old behaviour: another client's file is deleted");
+
+                // Tidy-up: the old shared file and the files of clients that closed, once they are old.
+                string legacy = System.IO.Path.Combine(dir, "resume.json");
+                string oldOther = System.IO.Path.Combine(dir, RynthLuaPlugin.ResumeFileName(2001));
+                string recentOther = System.IO.Path.Combine(dir, RynthLuaPlugin.ResumeFileName(2002));
+                string own = System.IO.Path.Combine(dir, RynthLuaPlugin.ResumeFileName(2003));
+                string oldTmp = System.IO.Path.Combine(dir, RynthLuaPlugin.ResumeFileName(2004) + ".tmp");
+                string unrelated = System.IO.Path.Combine(dir, "settings.json");
+                foreach (string f in new[] { legacy, oldOther, recentOther, own, oldTmp, unrelated }) System.IO.File.WriteAllText(f, "{}");
+                DateTime nowUtc = DateTime.UtcNow;
+                foreach (string f in new[] { legacy, oldOther, own, oldTmp, unrelated }) System.IO.File.SetLastWriteTimeUtc(f, nowUtc - TimeSpan.FromHours(2));
+                System.IO.File.SetLastWriteTimeUtc(recentOther, nowUtc - TimeSpan.FromMinutes(10));
+                int removed = RynthLuaPlugin.PruneResumeFiles(dir, own, nowUtc, log.Add);
+                Check(removed == 3 && !System.IO.File.Exists(legacy) && !System.IO.File.Exists(oldOther) && !System.IO.File.Exists(oldTmp),
+                    "the old shared file, an old closed client's file and an old .tmp are removed: " + removed);
+                Check(System.IO.File.Exists(recentOther) && System.IO.File.Exists(own) && System.IO.File.Exists(unrelated),
+                    "a recent file of another client, this client's own file and other files stay");
+                Check(RynthLuaPlugin.PruneResumeFiles(System.IO.Path.Combine(dir, "nope"), own, nowUtc, log.Add) == 0, "a missing folder is nothing");
+            }
+            finally
+            {
+                try { System.IO.Directory.Delete(dir, true); } catch { }
+            }
         }
 
         private static List<string>? RynthLua_Read(string path, int pid, long now, List<string> log)

@@ -34,6 +34,8 @@ internal sealed class AtlasRecall
     public string Name = "", In = "";
     public bool OnMap;
     public double Ns, Ew;
+    /// <summary>The cell it lands in ("" = not given): a landing in a dungeon is known by its landblock.</summary>
+    public string Cell = "";
 }
 
 internal sealed class Atlas
@@ -45,15 +47,63 @@ internal sealed class Atlas
     public string Generated { get; }
     public string Path { get; }
 
+    /// <summary>
+    /// The recalls' landing spots as places of type <see cref="RecallType"/> (2026-10-22), for
+    /// finding a place by name (<see cref="Search"/>, <see cref="FindBest"/>): the world database
+    /// names only the /telepoi towns, so "neft" found nothing while Lost City of Neftet Recall lands
+    /// there. Kept out of <see cref="Locations"/>, which the route planner reads. The engine's
+    /// Atlas panel lists the same places (RynthCore UI/Data/RynthNavAtlasRecalls.cs).
+    /// </summary>
+    public IReadOnlyList<AtlasLocation> RecallPlaces { get; }
+    public const string RecallType = "Recall";
+
     private readonly Dictionary<int, AtlasLocation> _byId = new();
 
     private Atlas(List<AtlasLocation> locations, List<AtlasRecall> recalls, string generated, string path)
     {
         Locations = locations;
         Recalls = recalls;
+        RecallPlaces = RecallPlacesOf(recalls);
         Generated = generated;
         Path = path;
         foreach (var l in locations) _byId[l.Id] = l;
+    }
+
+    /// <summary>This Atlas with more places (this server's learned vendors, CustomVendors.cs). The original is unchanged.</summary>
+    public Atlas With(IReadOnlyCollection<AtlasLocation> more)
+    {
+        var all = new List<AtlasLocation>(Locations.Count + more.Count);
+        all.AddRange(Locations);
+        all.AddRange(more);
+        return new Atlas(all, new List<AtlasRecall>(Recalls), Generated, Path);
+    }
+
+    private static List<AtlasLocation> RecallPlacesOf(List<AtlasRecall> recalls)
+    {
+        var places = new List<AtlasLocation>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var r in recalls)
+        {
+            string name = r.Name.Trim();
+            // A spell listed twice for one spot (Ulgrim's Recall) is one place.
+            string key = string.Create(CultureInfo.InvariantCulture, $"{name}|{r.OnMap}|{r.Ns:0.00}|{r.Ew:0.00}|{r.In}");
+            if (name.Length == 0 || !seen.Add(key)) continue;
+            places.Add(new AtlasLocation
+            {
+                Id = -r.SpellId,   // locations have positive ids
+                Name = name, Type = RecallType, OnMap = r.OnMap, Ns = r.Ns, Ew = r.Ew,
+                Place = r.OnMap ? "outdoor" : "dungeon",
+                Desc = r.In.Length > 0 ? "in " + r.In : "",
+            });
+        }
+        return places;
+    }
+
+    /// <summary>What a name search looks through: the locations, then the recall places.</summary>
+    private IEnumerable<AtlasLocation> Searchable()
+    {
+        foreach (var l in Locations) yield return l;
+        foreach (var l in RecallPlaces) yield return l;
     }
 
     public static Atlas Load(string path) => Parse(File.ReadAllText(path), path);
@@ -101,7 +151,7 @@ internal sealed class Atlas
         {
             foreach (JsonElement e in arr.EnumerateArray())
             {
-                var r = new AtlasRecall { SpellId = Int(e, "spell"), Name = Str(e, "name"), In = Str(e, "in") };
+                var r = new AtlasRecall { SpellId = Int(e, "spell"), Name = Str(e, "name"), In = Str(e, "in"), Cell = Str(e, "cell") };
                 r.OnMap = TryNum(e, "ns", out r.Ns) & TryNum(e, "ew", out r.Ew);
                 recalls.Add(r);
             }
@@ -133,6 +183,42 @@ internal sealed class Atlas
         }
         dungeon.ExceptWith(map);
         return dungeon;
+    }
+
+    /// <summary>
+    /// The best place INSIDE a dungeon for a name (2026-11-27): a person, a vendor, a lifestone or a landmark
+    /// in a dungeon cell, with no map position, whose name is the query or starts with it as whole words
+    /// ("Brannoc" for "Brannoc the Smith"). Never a portal or a dungeon (those are ways in, Entrance.cs). Ties: one
+    /// in <paramref name="hereLb"/> (the landblock you're in) first, then the exact name. Null when none answers.
+    /// The Atlas has about 3,100 such people and places; a go by their name used to say "no place on the map".
+    /// Spotted by SilentKelpie (Forgejo rynth PR #12); re-implemented here.
+    /// </summary>
+    public AtlasLocation? FindInside(string query, uint hereLb = 0)
+    {
+        string q = query.Trim();
+        if (q.Length < 3) return null;
+        AtlasLocation? best = null;
+        int bestScore = 0;
+        foreach (AtlasLocation l in Locations)
+        {
+            if (l.OnMap || !l.Place.Equals("dungeon", StringComparison.Ordinal)) continue;
+            if (l.Type.Equals("Portal", StringComparison.Ordinal) || l.Type.Equals("Dungeon", StringComparison.Ordinal)) continue;
+            if (!TryCell(l.Cell, out uint cell) || (cell & 0xFFFF) < 0x100) continue;
+            int s = l.Name.Equals(q, StringComparison.OrdinalIgnoreCase) ? 2
+                : l.Name.Length > q.Length && l.Name.StartsWith(q, StringComparison.OrdinalIgnoreCase) && !char.IsLetterOrDigit(l.Name[q.Length]) ? 1 : 0;
+            if (s == 0) continue;
+            if (hereLb != 0 && cell >> 16 == hereLb) s += 10;
+            if (s <= bestScore) continue;
+            best = l; bestScore = s;
+        }
+        return best;
+    }
+
+    /// <summary>An 8-digit hex cell ("009C0270").</summary>
+    public static bool TryCell(string text, out uint cell)
+    {
+        cell = 0;
+        return text.Length == 8 && uint.TryParse(text, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out cell);
     }
 
     private static bool TryLandblock(string cell, out uint lb)
@@ -185,6 +271,7 @@ internal sealed class Atlas
         "Town" => 0,
         "Dungeon" => 1,
         "Landmark" => 2,
+        RecallType => 2,
         "Lifestone" => 3,
         "Bindstone" => 4,
         "Portal" => 5,
@@ -205,7 +292,7 @@ internal sealed class Atlas
         AtlasLocation? best = null;
         int bestScore = 0, bestRank = int.MaxValue;
         double bestDist = double.MaxValue;
-        foreach (var l in Locations)
+        foreach (var l in Searchable())
         {
             if (!l.OnMap) continue;
             int s = MatchScore(l.Name, q);
@@ -229,7 +316,7 @@ internal sealed class Atlas
     {
         string q = query.Trim();
         var hits = new List<(AtlasLocation L, int S)>();
-        foreach (var l in Locations)
+        foreach (var l in Searchable())
         {
             if (!string.IsNullOrEmpty(type) && !l.Type.Equals(type, StringComparison.OrdinalIgnoreCase)) continue;
             int s = MatchScore(l.Name, q);

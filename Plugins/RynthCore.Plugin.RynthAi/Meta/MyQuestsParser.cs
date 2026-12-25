@@ -46,8 +46,9 @@ internal static class MyQuestsParser
 {
     // The name is lowercase and has no spaces in practice; allow anything up to " - N solves (".
     // The message is greedy up to the last '" ' so a quote inside it can't cut it short.
+    // Some servers put a space between the timestamp and the message: (1759276800) "Monthly stipend".
     private static readonly Regex QuestLine = new(
-        "^(?<name>\\S.*?) - (?<solves>-?\\d+) solves \\((?<last>\\d+)\\)\"(?<msg>.*)\" (?<max>-?\\d+) (?<delta>\\d+)$",
+        "^(?<name>\\S.*?) - (?<solves>-?\\d+) solves \\((?<last>\\d+)\\)\\s*\"(?<msg>.*)\" (?<max>-?\\d+) (?<delta>\\d+)$",
         RegexOptions.CultureInvariant);
 
     public const string EmptyText = "Quest list is empty.";

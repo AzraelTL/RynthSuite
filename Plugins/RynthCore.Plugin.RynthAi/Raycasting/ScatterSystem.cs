@@ -205,10 +205,14 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
         }
 
         /// <summary>
-        /// Generates scatter object bounding volumes for a landblock.
-        /// Replicates ACE's Landblock.get_land_scenes() algorithm.
+        /// The scenery of a landblock (trees, rocks) as AC collides with it, where the server puts it.
+        /// Replicates ACE's Landblock.get_land_scenes() algorithm, with the rules RynthNav.Baker's Scenery has:
+        /// nothing on a road, in a land cell with a building (<paramref name="buildingCells"/>: x * 8 + y), on
+        /// a slope the piece isn't for, or poking out of the landblock; AC's heading; the piece's own size.
+        /// Until 2026-12-21 each piece was a box 20 m up and 20 m down from the nearest terrain corner, which
+        /// refused open shots on hillsides (an outside patch, 2026-12-20).
         /// </summary>
-        public List<BoundingVolume> GetScatterVolumes(uint landblockKey, GeometryLoader geoLoader)
+        public List<BoundingVolume> GetScatterVolumes(uint landblockKey, GeometryLoader geoLoader, HashSet<int> buildingCells = null)
         {
             var volumes = new List<BoundingVolume>();
             if (!_initialized || _terrainTypes == null || _sceneTypes == null)
@@ -221,7 +225,6 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
                 if (lbData == null) return volumes;
 
                 ushort[] terrain = lbData.TerrainWords;
-                byte[] height = lbData.HeightIndices;
 
                 // Compute block offsets (global cell coordinates)
                 uint blockX = ((landblockKey >> 8) & 0xFF) * 8;
@@ -292,47 +295,22 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
                         if (lx < 0 || ly < 0 || lx >= BlockLength || ly >= BlockLength)
                             continue;
 
-                        // Get terrain height at this position
-                        float z = GetTerrainHeight(height, lx, ly);
+                        if (OnRoad(terrain, lx, ly)) continue;
+                        int landX = Math.Min((int)(lx / CellLength), BlockSide - 1), landY = Math.Min((int)(ly / CellLength), BlockSide - 1);
+                        if (buildingCells != null && buildingCells.Contains(landX * BlockSide + landY)) continue;
 
-                        // World coordinates
-                        float worldX = globalOffsetX + lx;
-                        float worldY = globalOffsetY + ly;
+                        Vector3 normal = TerrainNormal(lbData, lx, ly);
+                        if (!(normal.Z >= obj.MinSlope && normal.Z <= obj.MaxSlope)) continue;
 
-                        // Get bounding volume for this object
-                        var setupVolumes = geoLoader.GetSetupBoundingVolumesPublic(obj.ObjId);
-                        foreach (var vol in setupVolumes)
+                        var frame = new Frame
                         {
-                            // Create a frame for the scatter object
-                            var frame = new Frame
-                            {
-                                OriginX = lx, OriginY = ly, OriginZ = z,
-                                RotW = 1, RotX = 0, RotY = 0, RotZ = 0
-                            };
+                            OriginX = lx, OriginY = ly, OriginZ = RynthCore.TerrainData.TerrainSampler.GetTerrainZ(lbData, lx, ly),
+                            RotW = obj.BaseLocW, RotX = obj.BaseLocRX, RotY = obj.BaseLocRY, RotZ = obj.BaseLocRZ
+                        };
+                        ApplyScatterRotation(frame, obj, normal, globalCellX, globalCellY, j);
+                        if (!geoLoader.SceneryWithinBlock(obj.ObjId, frame)) continue;
 
-                            // Apply rotation from scatter algorithm
-                            ApplyScatterRotation(frame, obj, globalCellX, globalCellY, j);
-
-                            var transformed = TransformScatterVolume(vol, frame, globalOffsetX, globalOffsetY);
-                            if (transformed != null)
-                            {
-                                // Extend scatter volumes vertically to account for:
-                                // 1. Terrain height imprecision (nearest-vertex vs polygon, can be 10-15m off)
-                                // 2. Trees/rocks extend upward from ground level
-                                // Use generous range to ensure ray intersection works
-                                float extendBelow = 20.0f;
-                                float extendAbove = 20.0f;
-                                transformed.Min = new Vector3(transformed.Min.X, transformed.Min.Y, transformed.Min.Z - extendBelow);
-                                transformed.Max = new Vector3(transformed.Max.X, transformed.Max.Y, transformed.Max.Z + extendAbove);
-                                transformed.Center = new Vector3(transformed.Center.X, transformed.Center.Y, 
-                                    (transformed.Min.Z + transformed.Max.Z) * 0.5f);
-                                // Force AABB type so Min/Max Z extension is used by ray intersection
-                                transformed.Type = BoundingVolume.VolumeType.AxisAlignedBox;
-                                transformed.Dimensions = transformed.Max - transformed.Min;
-                                
-                                volumes.Add(transformed);
-                            }
-                        }
+                        geoLoader.AddPlacedCollision(obj.ObjId, frame, ScaleOf(obj, globalCellX, globalCellY, j), globalOffsetX, globalOffsetY, volumes);
                         scatterCount++;
                     }
                 }
@@ -380,96 +358,84 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
             return new Vector3(x, y, z);
         }
 
-        private void ApplyScatterRotation(Frame frame, ScatterObjectDesc obj, uint x, uint y, uint k)
+        // Which way the piece faces: down the slope when it is aligned to it, else a pseudo-random turn, else as
+        // the scene has it. AC's headings run clockwise from north, so the turn about Z is minus the heading.
+        private static void ApplyScatterRotation(Frame frame, ScatterObjectDesc obj, Vector3 normal, uint x, uint y, uint k)
         {
-            if (obj.MaxRotation > 0.0f)
+            float heading;
+            if (obj.Align != 0)
             {
-                float degrees = (float)((uint)(1813693831L * y - (k + 63127) * (1360117743L * y * x + 1888038839L) - 1109124029L * x) * 2.3283064e-10 * obj.MaxRotation);
-                float radians = degrees * (float)(Math.PI / 180.0);
-                float halfRad = radians * 0.5f;
-                frame.RotW = (float)Math.Cos(halfRad);
-                frame.RotZ = (float)Math.Sin(halfRad);
+                float len = (float)Math.Sqrt(normal.X * normal.X + normal.Y * normal.Y);
+                heading = len < 1e-6f ? 0f : (450f - (float)(Math.Atan2(-normal.Y / len, -normal.X / len) * 180.0 / Math.PI)) % 360f;
             }
+            else if (obj.MaxRotation > 0.0f)
+                heading = (float)((uint)(1813693831L * y - (k + 63127) * (1360117743L * y * x + 1888038839L) - 1109124029L * x) * 2.3283064e-10 * obj.MaxRotation);
+            else return;
+
+            double half = -heading * Math.PI / 360.0;
+            frame.RotW = (float)Math.Cos(half);
+            frame.RotX = 0;
+            frame.RotY = 0;
+            frame.RotZ = (float)Math.Sin(half);
         }
 
-        private float GetTerrainHeight(byte[] heights, float lx, float ly)
+        // The piece's size, pseudo-random between the scene's smallest and largest (ObjectDesc.ScaleObj).
+        private static float ScaleOf(ScatterObjectDesc obj, uint x, uint y, uint k)
         {
-            // Bilinear interpolation of height values
-            // LandHeightTable already contains actual in-game Z heights
-            // (the *2 factor from CellLandblock comments refers to raw bytes, not table values)
-            int ix = Math.Min((int)(lx / CellLength), BlockSide);
-            int iy = Math.Min((int)(ly / CellLength), BlockSide);
-
-            int idx = ix * VertexDim + iy;
-            if (idx >= 0 && idx < 81 && _landHeightTable != null)
-            {
-                byte h = heights[idx];
-                if (h < _landHeightTable.Length)
-                    return _landHeightTable[h];
-            }
-            return 0;
+            if (obj.MinScale == obj.MaxScale) return obj.MaxScale;
+            double t = (uint)(1813693831L * y - (k + 32593) * (1360117743L * y * x + 1888038839L) - 1109124029L * x) * 2.3283064e-10;
+            return (float)(Math.Pow(obj.MaxScale / obj.MinScale, t) * obj.MinScale);
         }
 
-        private BoundingVolume TransformScatterVolume(BoundingVolume localVol, Frame placement,
-                                                       float globalOffsetX, float globalOffsetY)
+        // Upward unit normal of the terrain triangle under (lx, ly), on the diagonal AC cuts that cell by.
+        private static Vector3 TerrainNormal(LandblockData land, float lx, float ly)
         {
-            if (localVol == null) return null;
-
-            try
+            int cx = Math.Min((int)(lx / CellLength), BlockSide - 1), cy = Math.Min((int)(ly / CellLength), BlockSide - 1);
+            float u = (lx - cx * CellLength) / CellLength, v = (ly - cy * CellLength) / CellLength;
+            var sw = new Vector3(0, 0, land.GetVertexZ(cx, cy));
+            var se = new Vector3(CellLength, 0, land.GetVertexZ(cx + 1, cy));
+            var nw = new Vector3(0, CellLength, land.GetVertexZ(cx, cy + 1));
+            var ne = new Vector3(CellLength, CellLength, land.GetVertexZ(cx + 1, cy + 1));
+            Vector3 a, b, c;
+            if (RynthCore.TerrainData.TerrainSampler.SwToNeCut(land.LandblockKey, cx, cy))
             {
-                Vector3 worldCenter = placement.TransformPoint(localVol.Center);
-                worldCenter.X += globalOffsetX;
-                worldCenter.Y += globalOffsetY;
-
-                if (localVol.Type == BoundingVolume.VolumeType.Sphere)
-                {
-                    float r = localVol.Dimensions.X;
-                    return new BoundingVolume
-                    {
-                        Type = BoundingVolume.VolumeType.Sphere,
-                        Center = worldCenter,
-                        Dimensions = localVol.Dimensions,
-                        Min = worldCenter - new Vector3(r, r, r),
-                        Max = worldCenter + new Vector3(r, r, r),
-                        IsDoor = false
-                    };
-                }
-
-                // For non-sphere: transform corners to get new AABB
-                Vector3[] corners = {
-                    new Vector3(localVol.Min.X, localVol.Min.Y, localVol.Min.Z),
-                    new Vector3(localVol.Max.X, localVol.Min.Y, localVol.Min.Z),
-                    new Vector3(localVol.Min.X, localVol.Max.Y, localVol.Min.Z),
-                    new Vector3(localVol.Max.X, localVol.Max.Y, localVol.Min.Z),
-                    new Vector3(localVol.Min.X, localVol.Min.Y, localVol.Max.Z),
-                    new Vector3(localVol.Max.X, localVol.Min.Y, localVol.Max.Z),
-                    new Vector3(localVol.Min.X, localVol.Max.Y, localVol.Max.Z),
-                    new Vector3(localVol.Max.X, localVol.Max.Y, localVol.Max.Z),
-                };
-
-                Vector3 newMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
-                Vector3 newMax = new Vector3(float.MinValue, float.MinValue, float.MinValue);
-
-                for (int c = 0; c < 8; c++)
-                {
-                    Vector3 w = placement.TransformPoint(corners[c]);
-                    w.X += globalOffsetX;
-                    w.Y += globalOffsetY;
-                    newMin = Vector3.Min(newMin, w);
-                    newMax = Vector3.Max(newMax, w);
-                }
-
-                return new BoundingVolume
-                {
-                    Type = BoundingVolume.VolumeType.AxisAlignedBox,
-                    Center = (newMin + newMax) * 0.5f,
-                    Dimensions = newMax - newMin,
-                    Min = newMin,
-                    Max = newMax,
-                    IsDoor = false
-                };
+                a = sw;
+                if (v <= u) { b = se; c = ne; } else { b = ne; c = nw; }
             }
-            catch { return null; }
+            else if (u + v <= 1f) { a = sw; b = se; c = nw; }
+            else { a = se; b = ne; c = nw; }
+            Vector3 n = Vector3.Cross(b - a, c - a);
+            float len = n.Length();
+            return len < 1e-6f ? new Vector3(0, 0, 1) : n / (n.Z < 0 ? -len : len);
+        }
+
+        // AC grows no scenery on a road: the road bits of the 24 m tile's four corners, a road 5 m wide
+        // (Landblock.OnRoad; the same as RynthNav.Baker's Scenery).
+        private static bool OnRoad(ushort[] terrain, float ox, float oy)
+        {
+            const float rMin = 5f, rMax = CellLength - rMin;
+            int x = (int)(ox / CellLength), y = (int)(oy / CellLength);
+            bool Road(int vx, int vy) => vx >= 0 && vx < VertexDim && vy >= 0 && vy < VertexDim && (terrain[vx * VertexDim + vy] & 3) != 0;
+            bool r0 = Road(x, y), r1 = Road(x, y + 1), r2 = Road(x + 1, y), r3 = Road(x + 1, y + 1);
+            if (!r0 && !r1 && !r2 && !r3) return false;
+            float dx = ox - x * CellLength, dy = oy - y * CellLength;
+            if (r0)
+            {
+                if (r1)
+                {
+                    if (r2) return r3 || dx < rMin || dy < rMin;
+                    return r3 ? (dx < rMin || dy > rMax) : dx < rMin;
+                }
+                if (r2) return r3 ? (dx > rMax || dy < rMin) : dy < rMin;
+                return r3 ? Math.Abs(dx - dy) < rMin : dx + dy < rMin;
+            }
+            if (r1)
+            {
+                if (r2) return r3 ? (dx > rMax || dy > rMax) : Math.Abs(dx + dy - CellLength) < rMin;
+                return r3 ? dy > rMax : CellLength + dx - dy < rMin;
+            }
+            if (r2) return r3 ? dx > rMax : CellLength - dx + dy < rMin;
+            return CellLength * 2f - dx - dy < rMin;
         }
 
         // ===================================================================

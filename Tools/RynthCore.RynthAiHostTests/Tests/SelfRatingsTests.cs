@@ -13,6 +13,7 @@ internal static class SelfRatingsTests
         r.Add("self ratings: totals, other ratings and lum augs in Item Info's tags", Totals);
         r.Add("self ratings: zeros are left out; nothing known still prints a header", Empty);
         r.Add("self ratings: not identified is flagged; one-line layout joins with |", NotIdentifiedOneLine);
+        r.Add("self ratings: Vitality (gear max health, 379) on the ratings line as Vit", Vitality);
     }
 
     private static System.Func<uint, int> Reader(Dictionary<uint, int> ints)
@@ -53,5 +54,18 @@ internal static class SelfRatingsTests
         Check.Eq(lines.Count, 1, "one line");
         Check.Eq(lines[0], "Me's ratings: D 7 (not identified - totals may be incomplete) | Lum augs (in the totals): SE +2",
                  "flag on the header, parts joined");
+    }
+
+    private static void Vitality()
+    {
+        var ints = new Dictionary<uint, int> { [307] = 41, [308] = 16, [379] = 23, [341] = 10 };
+        List<string> lines = SelfRatings.Build("Tester", Reader(ints), identified: true, oneLine: false);
+        Check.Eq(lines[0], "Tester's ratings: D 41, DR 16, Vit 23", "Vit after the combat ratings");
+        Check.Eq(lines[^1], "Lum augs (in the totals): V +10", "the lum aug stays on its own line");
+
+        List<string> only = SelfRatings.Build("Tester", Reader(new Dictionary<uint, int> { [379] = 5 }), true, false);
+        Check.Eq(only[0], "Tester's ratings: Vit 5", "Vitality alone is still a rating, not 'no combat ratings'");
+        List<string> none = SelfRatings.Build("Tester", Reader(new Dictionary<uint, int> { [307] = 3 }), true, false);
+        Check.True(!none[0].Contains("Vit"), "no Vitality: left out");
     }
 }

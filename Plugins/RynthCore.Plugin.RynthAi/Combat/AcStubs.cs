@@ -175,9 +175,26 @@ public class WorldObject
         if (o != null)
         {
             if (o.Doubles.TryGetValue((uint)key, out double v)) return v;
-            if (!o.LiveFallback) return defaultValue;
+            if (!o.LiveFallback) return SlayerBonusOr(key, defaultValue);
         }
-        return Cache?.GetDoubleProperty(Id, (uint)key, defaultValue) ?? defaultValue;
+        double live = Cache?.GetDoubleProperty(Id, (uint)key, defaultValue) ?? defaultValue;
+        return SlayerBonusOr(key, live);
+    }
+
+    /// <summary>
+    /// SlayerDamageBonus (float 138) from the weapon's text when the server sent none: ACE never sends it, servers
+    /// built on ACECustom write "- Shadow Slayer: 1.5x Damage" (2026-11-27, RynthCore.Loot.SlayerText). A sent value
+    /// wins; any other key reads <paramref name="value"/>.
+    /// </summary>
+    private double SlayerBonusOr(DoubleValueKey key, double value)
+    {
+        if ((int)key != RynthCore.Loot.SlayerText.SlayerDamageBonusKey) return value;
+        try
+        {
+            return RynthCore.Loot.SlayerText.Resolve((int)key, value,
+                () => new string?[] { Values(StringValueKey.LongDesc, string.Empty), Values(StringValueKey.Use, string.Empty) });
+        }
+        catch { return value; }
     }
 }
 
@@ -555,14 +572,52 @@ public class EnchantmentInfo
 
 public class PlayerVitalsCache
 {
-    public uint MaxHealth { get; set; }
-    public uint CurrentHealth { get; set; }
+    private uint _maxHealth, _currentHealth;
+
+    public uint MaxHealth
+    {
+        get => _maxHealth;
+        set { if (value != _maxHealth) ServerFullHealth = 0; _maxHealth = value; }
+    }
+
+    public uint CurrentHealth
+    {
+        get => _currentHealth;
+        set { if (ServerFullHealth != 0 && value > ServerFullHealth) ServerFullHealth = 0; _currentHealth = value; }
+    }
+
     public uint MaxMana { get; set; }
     public uint CurrentMana { get; set; }
     public uint MaxStamina { get; set; }
     public uint CurrentStamina { get; set; }
 
-    public int HealthPct => MaxHealth > 0 ? (int)(CurrentHealth * 100u / MaxHealth) : 100;
+    /// <summary>
+    /// The health a heal spell found full ("... and restore 0 points of your health") while the max
+    /// reading was higher: the server's own max. 0 = none. Dropped when the max reading changes or
+    /// health reads above it (then it wasn't the max). R-20261210-201829-8231: health read 92% of a
+    /// max the server never healed to, Top Off HP 95% cast Heal Self V for 0 points 20 times in a row.
+    /// </summary>
+    public uint ServerFullHealth { get; private set; }
+
+    /// <summary>A heal spell restored 0 points of health: health as read now is full. False when the reading already says so.</summary>
+    public bool NoteHealthFull()
+    {
+        if (_maxHealth == 0 || _currentHealth == 0 || _currentHealth >= _maxHealth) return false;
+        ServerFullHealth = _currentHealth;
+        return true;
+    }
+
+    /// <summary>The max health percentages are read against: the server's own when a 0-point heal showed it.</summary>
+    public uint EffectiveMaxHealth => ServerFullHealth != 0 ? ServerFullHealth : _maxHealth;
+
+    public int HealthPct
+    {
+        get
+        {
+            uint max = EffectiveMaxHealth;
+            return max > 0 ? (int)(Math.Min(_currentHealth, max) * 100u / max) : 100;
+        }
+    }
     public int ManaPct => MaxMana > 0 ? (int)(CurrentMana * 100u / MaxMana) : 100;
     public int StaminaPct => MaxStamina > 0 ? (int)(CurrentStamina * 100u / MaxStamina) : 100;
 }

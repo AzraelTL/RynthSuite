@@ -5260,17 +5260,17 @@
 5331	Clouded Soul	8	Neutral	Other	225	ElectricRing	700	-1	War Magic	80	Shoots eight waves of nether outward from the caster. Each wave does 200-250 points of nether damage to the first thing it hits.
 5332	Bael'zharon's Nether Streak	8	Projectile	Other	639	NetherStreak	700	-1	War Magic	80	Sends a bolt of nether streaking towards the target. The bolt does 125-200 points of nether damage to the first thing it hits.
 5333	Bael'zharon's Nether Arc	8	Neutral	Other	640	NetherMissile	700	-1	War Magic	40	Shoots a bolt of nether at the target. The bolt does 125-200 points of nether damage to the first thing it hits.
-5334	Bael'zharons Curse of Destruction	8	Buff	Other	636	NetherDamageOverTimeRaising	700	30	War Magic	80	The target loses 600 points of health over 30 seconds.
-5335	Bael'zharons Curse of Minor Destruction	8	Buff	Other	637	NetherDamageOverTimeRaising2	700	240	War Magic	80	The target loses 720 points of health over 120 seconds.
+5334	Bael'zharons Curse of Destruction	8	Debuff	Other	636	NetherDamageOverTimeRaising	700	30	War Magic	80	The target loses 600 points of health over 30 seconds.
+5335	Bael'zharons Curse of Minor Destruction	8	Debuff	Other	637	NetherDamageOverTimeRaising2	700	240	War Magic	80	The target loses 720 points of health over 120 seconds.
 5336	Bael'zharons Curse of Festering	8	Buff	Other	619	HealingResistRatingRaising	700	60	Life Magic	80	The heal rating of the target is decreased by 90.
-5337	Destructive Curse VII	7	Buff	Other	636	NetherDamageOverTimeRaising	325	30	Void Magic	70	The target loses 294 points of health over 30 seconds.
-5338	Incantation of Destructive Curse	8	Buff	Other	636	NetherDamageOverTimeRaising	400	30	Void Magic	80	The target loses 357 points of health over 30 seconds.
-5339	Destructive Curse I	1	Buff	Other	636	NetherDamageOverTimeRaising	25	30	Void Magic	10	The target loses 56 points of health over 30 seconds.
-5340	Destructive Curse II	2	Buff	Other	636	NetherDamageOverTimeRaising	75	30	Void Magic	20	The target loses 91 points of health over 30 seconds.
-5341	Destructive Curse III	3	Buff	Other	636	NetherDamageOverTimeRaising	125	30	Void Magic	30	The target loses 126 points of health over 30 seconds.
-5342	Destructive Curse IV	4	Buff	Other	636	NetherDamageOverTimeRaising	175	30	Void Magic	40	The target loses 154 points of health over 30 seconds.
-5343	Destructive Curse V	5	Buff	Other	636	NetherDamageOverTimeRaising	225	30	Void Magic	50	The target loses 189 points of health over 30 seconds.
-5344	Destructive Curse VI	6	Buff	Other	636	NetherDamageOverTimeRaising	275	30	Void Magic	60	The target loses 231 points of health over 30 seconds.
+5337	Destructive Curse VII	7	Debuff	Other	636	NetherDamageOverTimeRaising	325	30	Void Magic	70	The target loses 294 points of health over 30 seconds.
+5338	Incantation of Destructive Curse	8	Debuff	Other	636	NetherDamageOverTimeRaising	400	30	Void Magic	80	The target loses 357 points of health over 30 seconds.
+5339	Destructive Curse I	1	Debuff	Other	636	NetherDamageOverTimeRaising	25	30	Void Magic	10	The target loses 56 points of health over 30 seconds.
+5340	Destructive Curse II	2	Debuff	Other	636	NetherDamageOverTimeRaising	75	30	Void Magic	20	The target loses 91 points of health over 30 seconds.
+5341	Destructive Curse III	3	Debuff	Other	636	NetherDamageOverTimeRaising	125	30	Void Magic	30	The target loses 126 points of health over 30 seconds.
+5342	Destructive Curse IV	4	Debuff	Other	636	NetherDamageOverTimeRaising	175	30	Void Magic	40	The target loses 154 points of health over 30 seconds.
+5343	Destructive Curse V	5	Debuff	Other	636	NetherDamageOverTimeRaising	225	30	Void Magic	50	The target loses 189 points of health over 30 seconds.
+5344	Destructive Curse VI	6	Debuff	Other	636	NetherDamageOverTimeRaising	275	30	Void Magic	60	The target loses 231 points of health over 30 seconds.
 5345	Nether Streak V	5	Projectile	Other	639	NetherStreak	200	-1	Void Magic	50	Sends a bolt of nether streaking towards the target. The bolt does 35-88 points of nether damage to the first thing it hits.
 5346	Nether Streak VI	6	Projectile	Other	639	NetherStreak	250	-1	Void Magic	60	Sends a bolt of nether streaking towards the target. The bolt does 42-105 points of nether damage to the first thing it hits.
 5347	Nether Streak VII	7	Projectile	Other	639	NetherStreak	300	-1	Void Magic	70	Sends a bolt of nether streaking towards the target. The bolt does 84-130 points of nether damage to the first thing it hits.
@@ -5297,14 +5297,14 @@
 5368	Incantation of Nether Arc	8	Neutral	Other	640	NetherMissile	400	-1	Void Magic	40	Shoots a bolt of nether at the target. The bolt does 252-325 points of nether damage to the first thing it hits.
 5369	Nether Arc I	1	Neutral	Other	640	NetherMissile	1	-1	Void Magic	5	Shoots a bolt of nether at the target. The bolt does 21-52 points of nether damage to the first thing it hits.
 5370	Incantation of Nether Streak	8	Projectile	Other	246	ElectricStreak	400	-1	Void Magic	80	Sends a bolt of lighting streaking towards the target. The bolt does 42-57 points of electrical damage to the first thing it hits.
-5371	Festering Curse I	1	Buff	Other	643	NetherDamageHealingReductionRaising	25	30	Void Magic	10	The heal rating of the target is decreased by 5.
-5372	Festering Curse II	2	Buff	Other	643	NetherDamageHealingReductionRaising	75	30	Void Magic	20	The heal rating of the target is decreased by 10.
-5373	Festering Curse III	3	Buff	Other	643	NetherDamageHealingReductionRaising	125	30	Void Magic	30	The heal rating of the target is decreased by 15.
-5374	Festering Curse IV	4	Buff	Other	643	NetherDamageHealingReductionRaising	175	30	Void Magic	40	The heal rating of the target is decreased by 20.
-5375	Festering Curse V	5	Buff	Other	643	NetherDamageHealingReductionRaising	225	30	Void Magic	50	The heal rating of the target is decreased by 25.
-5376	Festering Curse VI	6	Buff	Other	643	NetherDamageHealingReductionRaising	275	30	Void Magic	60	The heal rating of the target is decreased by 30.
-5377	Festering Curse VII	7	Buff	Other	643	NetherDamageHealingReductionRaising	325	30	Void Magic	70	The heal rating of the target is decreased by 35.
-5378	Incantation of Festering Curse	8	Buff	Other	643	NetherDamageHealingReductionRaising	400	30	Void Magic	80	The heal rating of the target is decreased by 45.
+5371	Festering Curse I	1	Debuff	Other	643	NetherDamageHealingReductionRaising	25	30	Void Magic	10	The heal rating of the target is decreased by 5.
+5372	Festering Curse II	2	Debuff	Other	643	NetherDamageHealingReductionRaising	75	30	Void Magic	20	The heal rating of the target is decreased by 10.
+5373	Festering Curse III	3	Debuff	Other	643	NetherDamageHealingReductionRaising	125	30	Void Magic	30	The heal rating of the target is decreased by 15.
+5374	Festering Curse IV	4	Debuff	Other	643	NetherDamageHealingReductionRaising	175	30	Void Magic	40	The heal rating of the target is decreased by 20.
+5375	Festering Curse V	5	Debuff	Other	643	NetherDamageHealingReductionRaising	225	30	Void Magic	50	The heal rating of the target is decreased by 25.
+5376	Festering Curse VI	6	Debuff	Other	643	NetherDamageHealingReductionRaising	275	30	Void Magic	60	The heal rating of the target is decreased by 30.
+5377	Festering Curse VII	7	Debuff	Other	643	NetherDamageHealingReductionRaising	325	30	Void Magic	70	The heal rating of the target is decreased by 35.
+5378	Incantation of Festering Curse	8	Debuff	Other	643	NetherDamageHealingReductionRaising	400	30	Void Magic	80	The heal rating of the target is decreased by 45.
 5379	Weakening Curse I	1	Debuff	Other	642	NetherDamageRatingLowering	25	15	Void Magic	10	Decreases the target's damage rating by 1.
 5380	Weakening Curse II	2	Debuff	Other	642	NetherDamageRatingLowering	75	15	Void Magic	20	Decreases the target's damage rating by 2.
 5381	Weakening Curse III	3	Debuff	Other	642	NetherDamageRatingLowering	125	15	Void Magic	30	Decreases the target's damage rating by 4.
@@ -5313,22 +5313,22 @@
 5384	Weakening Curse VI	6	Debuff	Other	642	NetherDamageRatingLowering	275	15	Void Magic	60	Decreases the target's damage rating by 10.
 5385	Weakening Curse VII	7	Debuff	Other	642	NetherDamageRatingLowering	325	15	Void Magic	70	Decreases the target's damage rating by 12.
 5386	Incantation of Weakening Curse	8	Debuff	Other	642	NetherDamageRatingLowering	400	15	Void Magic	80	Decreases the target's damage rating by 15.
-5387	Corrosion I	1	Buff	Other	637	NetherDamageOverTimeRaising2	1	-1	Void Magic	5	Sends a bolt of corrosion towards the target. The bolt does 76 points of damage over 15 seconds.
-5388	Corrosion II	2	Buff	Other	637	NetherDamageOverTimeRaising2	50	-1	Void Magic	10	Sends a bolt of corrosion towards the target. The bolt does 116 points of damage over 15 seconds.
-5389	Corrosion III	3	Buff	Other	637	NetherDamageOverTimeRaising2	100	-1	Void Magic	15	Sends a bolt of corrosion towards the target. The bolt does 152 points of damage over 15 seconds.
-5390	Corrosion IV	4	Buff	Other	637	NetherDamageOverTimeRaising2	150	-1	Void Magic	20	Sends a bolt of corrosion towards the target. The bolt does 192 points of damage over 15 seconds.
-5391	Corrosion V	5	Buff	Other	637	NetherDamageOverTimeRaising2	200	-1	Void Magic	25	Sends a bolt of corrosion towards the target. The bolt does 204 points of damage over 15 seconds.
-5392	Corrosion VI	6	Buff	Other	637	NetherDamageOverTimeRaising2	250	-1	Void Magic	30	Sends a bolt of corrosion towards the target. The bolt does 288 points of damage over 15 seconds.
-5393	Corrosion VII	7	Buff	Other	637	NetherDamageOverTimeRaising2	300	-1	Void Magic	35	Sends a bolt of corrosion towards the target. The bolt does 360 points of damage over 15 seconds.
-5394	Incantation of Corrosion	8	Buff	Other	637	NetherDamageOverTimeRaising2	400	-1	Void Magic	40	Sends a bolt of corrosion towards the target. The bolt does 448 points of damage over 15 seconds.
-5395	Corruption I	1	Buff	Other	638	NetherDamageOverTimeRaising3	1	-1	Void Magic	10	Sends 3 bolts of corruption outward from the caster. Each bolt does 56 points of damage over 30 seconds.
-5396	Corruption II	2	Buff	Other	638	NetherDamageOverTimeRaising3	50	-1	Void Magic	20	Sends 3 bolts of corruption outward from the caster. Each bolt does 91 points of damage over 30 seconds.
-5397	Corruption III	3	Buff	Other	638	NetherDamageOverTimeRaising3	100	-1	Void Magic	30	Sends 3 bolts of corruption outward from the caster. Each bolt does 126 points of damage over 30 seconds.
-5398	Corruption IV	4	Buff	Other	638	NetherDamageOverTimeRaising3	150	-1	Void Magic	40	Sends 3 bolts of corruption outward from the caster. Each bolt does 154 points of damage over 30 seconds.
-5399	Corruption V	5	Buff	Other	638	NetherDamageOverTimeRaising3	200	-1	Void Magic	50	Sends 3 bolts of corruption outward from the caster. Each bolt does 189 points of damage over 30 seconds.
-5400	Corruption VI	6	Buff	Other	638	NetherDamageOverTimeRaising3	250	-1	Void Magic	60	Sends 3 bolts of corruption outward from the caster. Each bolt does 231 points of damage over 30 seconds.
-5401	Corruption VII	7	Buff	Other	638	NetherDamageOverTimeRaising3	300	-1	Void Magic	70	Sends 5 bolts of corruption outward from the caster. Each bolt does 294 points of damage over 30 seconds.
-5402	Incantation of Corruption	8	Buff	Other	638	NetherDamageOverTimeRaising3	400	-1	Void Magic	80	Sends 5 bolts of corruption outward from the caster. Each bolt does 357 points of damage over 30 seconds.
+5387	Corrosion I	1	Debuff	Other	637	NetherDamageOverTimeRaising2	1	-1	Void Magic	5	Sends a bolt of corrosion towards the target. The bolt does 76 points of damage over 15 seconds.
+5388	Corrosion II	2	Debuff	Other	637	NetherDamageOverTimeRaising2	50	-1	Void Magic	10	Sends a bolt of corrosion towards the target. The bolt does 116 points of damage over 15 seconds.
+5389	Corrosion III	3	Debuff	Other	637	NetherDamageOverTimeRaising2	100	-1	Void Magic	15	Sends a bolt of corrosion towards the target. The bolt does 152 points of damage over 15 seconds.
+5390	Corrosion IV	4	Debuff	Other	637	NetherDamageOverTimeRaising2	150	-1	Void Magic	20	Sends a bolt of corrosion towards the target. The bolt does 192 points of damage over 15 seconds.
+5391	Corrosion V	5	Debuff	Other	637	NetherDamageOverTimeRaising2	200	-1	Void Magic	25	Sends a bolt of corrosion towards the target. The bolt does 204 points of damage over 15 seconds.
+5392	Corrosion VI	6	Debuff	Other	637	NetherDamageOverTimeRaising2	250	-1	Void Magic	30	Sends a bolt of corrosion towards the target. The bolt does 288 points of damage over 15 seconds.
+5393	Corrosion VII	7	Debuff	Other	637	NetherDamageOverTimeRaising2	300	-1	Void Magic	35	Sends a bolt of corrosion towards the target. The bolt does 360 points of damage over 15 seconds.
+5394	Incantation of Corrosion	8	Debuff	Other	637	NetherDamageOverTimeRaising2	400	-1	Void Magic	40	Sends a bolt of corrosion towards the target. The bolt does 448 points of damage over 15 seconds.
+5395	Corruption I	1	Debuff	Other	638	NetherDamageOverTimeRaising3	1	-1	Void Magic	10	Sends 3 bolts of corruption outward from the caster. Each bolt does 56 points of damage over 30 seconds.
+5396	Corruption II	2	Debuff	Other	638	NetherDamageOverTimeRaising3	50	-1	Void Magic	20	Sends 3 bolts of corruption outward from the caster. Each bolt does 91 points of damage over 30 seconds.
+5397	Corruption III	3	Debuff	Other	638	NetherDamageOverTimeRaising3	100	-1	Void Magic	30	Sends 3 bolts of corruption outward from the caster. Each bolt does 126 points of damage over 30 seconds.
+5398	Corruption IV	4	Debuff	Other	638	NetherDamageOverTimeRaising3	150	-1	Void Magic	40	Sends 3 bolts of corruption outward from the caster. Each bolt does 154 points of damage over 30 seconds.
+5399	Corruption V	5	Debuff	Other	638	NetherDamageOverTimeRaising3	200	-1	Void Magic	50	Sends 3 bolts of corruption outward from the caster. Each bolt does 189 points of damage over 30 seconds.
+5400	Corruption VI	6	Debuff	Other	638	NetherDamageOverTimeRaising3	250	-1	Void Magic	60	Sends 3 bolts of corruption outward from the caster. Each bolt does 231 points of damage over 30 seconds.
+5401	Corruption VII	7	Debuff	Other	638	NetherDamageOverTimeRaising3	300	-1	Void Magic	70	Sends 5 bolts of corruption outward from the caster. Each bolt does 294 points of damage over 30 seconds.
+5402	Incantation of Corruption	8	Debuff	Other	638	NetherDamageOverTimeRaising3	400	-1	Void Magic	80	Sends 5 bolts of corruption outward from the caster. Each bolt does 357 points of damage over 30 seconds.
 5403	Void Magic Mastery Other I	1	Buff	Other	645	VoidMagicRaising	1	1800	Creature Enchantment	10	Increases the target's Void Magic skill by 10 points.
 5404	Void Magic Mastery Other II	2	Buff	Other	645	VoidMagicRaising	50	1800	Creature Enchantment	20	Increases the target's Void Magic skill by 15 points.
 5405	Void Magic Mastery Other III	3	Buff	Other	645	VoidMagicRaising	100	1800	Creature Enchantment	30	Increases the target's Void Magic skill by 20 points.
@@ -6082,7 +6082,7 @@
 6154	Entering the Basement	3	Neutral	Item	214	PortalSending	125	-1	Item Enchantment	50	Entering the Basement
 6155	Earthen Stomp	8	Neutral	Other	223	BludgeoningRing	1200	-1	Life Magic	80	The stomp of these creatures creates powerful rings of destructive force.
 6156	Viridian Ring	8	Debuff	Other	80	HealthLowering	1200	-1	Life Magic	150	A powerful emanation that creates a ring of overwhelming life magic.
-6157	Withering Ring	8	Buff	Other	643	NetherDamageHealingReductionRaising	1200	-1	Life Magic	150	A terrible emanation that destroys the victim's ability to heal wounds.
+6157	Withering Ring	8	Debuff	Other	643	NetherDamageHealingReductionRaising	1200	-1	Life Magic	150	A terrible emanation that destroys the victim's ability to heal wounds.
 6158	Poison Breath	8	Neutral	Other	530	HealthDoT	1200	-1	Life Magic	40	A deadly cone of poison.
 6159	Thorn Volley	8	Projectile	Other	136	PiercingBurst	600	-1	Life Magic	40	A cone of thorns and quill like projectiles.
 6160	Thorns	8	Neutral	Other	122	PiercingMissile	400	-1	War Magic	40	Shoots a cluster of sharp thorns at the target. The cluster does 142-204 points of piercing damage to the first thing it hits.

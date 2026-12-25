@@ -9,7 +9,7 @@
 // Right-click on the remote: "Character" (Spells, Pets, Crafting, RynthOracle's Character, Quests,
 // Quest Timers and Fellowship, Skills, Inventory, Item Count, Inventory HUDs: windows every server
 // has), then "Server: <name>", i.e. the installed server plugins' windows for the world you're on,
-// which RynthCore sends (ServerMenuModel), or a link to RynthCore's Options > Diagnostics (where a
+// which RynthCore sends (ServerMenuModel), or a link to RynthCore's Settings > Game Client (where a
 // server is forced) when none matches. The Options button opens RynthAi Settings (/rc ui open
 // Settings); the small gear next to it, or a right-click on Options, holds the Mini Remote's own
 // settings (sections, layout, slot size), and so does a click on Options when there is no chat parser.
@@ -21,11 +21,13 @@
 //   Target   the creature combat is attacking: name, health bar, distance
 //   Pet      the summon that is out (health bar, time left), else (while a server plugin is active)
 //            the next combat essence and whether it is ready
+//   Loot     the loot profile in use, a dropdown of LootProfiles that switches it (the dashboard
+//            pickers' list and path; chat says which profile is in use)
 //   Slots    5 × 6 quick-use item grid; click uses the item (an empty slot takes the selected
 //            pack item), right-click assigns / clears, and items dragged from the game's
 //            inventory or the RynthCore Inventory window drop straight into a slot. Ctrl+wheel
 //            over the grid (or Options > Slot size) grows / shrinks the boxes.
-//   Toggles  macro and subsystem switches (same as the dashboard buttons; not in the drawer)
+//   Toggles  macro and subsystem switches, Patrol and Hunt (same as the dashboard buttons; not in the drawer)
 //   Rebuff   force rebuff / cancel rebuff
 //   Translate chat translator on/off and the receive <-> send language swap
 //   + the server plugin's Remote sections around them (RynthILT: Bank, Guardian answer; their
@@ -74,6 +76,7 @@ internal sealed class MiniRemoteHud
     private bool _columnOpen; // horizontal layout: a column was already started this frame (next one goes SameLine)
     private bool _embedded;   // true only inside RenderEmbedded (an engine surface)
     private bool _inWindow;   // with _embedded: the engine's Mini Remote window, not the dashboard drawer
+    private bool _popped;     // with _embedded: the engine popped that surface out into a floating window (":popout")
     // A tab switch asked for by a command or the engine (any thread), applied by the next tab bar;
     // null = none. Starts as the saved tab so the first tab bar restores it.
     private string? _pendingTab;
@@ -122,7 +125,7 @@ internal sealed class MiniRemoteHud
         ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(4, 3));
         bool visible = ImGui.Begin("Mini Remote##rynthminiremote", ref open, flags);
         ImGui.PopStyleVar();
-        if (!open) s.ShowMiniRemote = false;
+        if (!open) { s.ShowMiniRemote = false; _hud.RequestSave(); }
         if (!visible) { ImGui.End(); return; }
         UiPlacement.RescueOncePerShow(ref _rescueChecked);
 
@@ -144,12 +147,13 @@ internal sealed class MiniRemoteHud
     /// themselves from the result) instead of a window of their own. Returns the content size it
     /// wants: the selected tab's width, and the height drawn.
     /// </summary>
-    public Vector2 RenderEmbedded(bool window = false, bool tabs = true)
+    public Vector2 RenderEmbedded(bool window = false, bool tabs = true, bool popped = false)
     {
         var s = _hud.State;
         _slotMenuIndex = -1;
         _embedded = true;
         _inWindow = window;
+        _popped = popped;
         float startY = ImGui.GetCursorPosY();
         ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(4, 3));
         try
@@ -171,6 +175,7 @@ internal sealed class MiniRemoteHud
             _slotMenuIndex = -1;
             _embedded = false;
             _inWindow = false;
+            _popped = false;
         }
     }
 
@@ -309,7 +314,7 @@ internal sealed class MiniRemoteHud
         if (!s.MiniRemoteHorizontal) return colW;
         int cols = 0;
         if (s.MiniShowStats || s.MiniShowTarget || s.MiniShowPet) cols++;
-        if (s.MiniShowGems || ShowToggles(s)) cols++;
+        if (s.MiniShowGems || s.MiniShowLootProfile || ShowToggles(s)) cols++;
         if (s.MiniShowRebuff || s.MiniShowTranslate || _serverEconomyDrawn) cols++;
         cols = Math.Max(1, cols);
         return cols * colW + (cols - 1) * ImGui.GetStyle().ItemSpacing.X;
@@ -324,16 +329,20 @@ internal sealed class MiniRemoteHud
     private void RenderHeaderRow(HudState s)
     {
         if (ImGui.Button((s.MiniRemoteHorizontal ? "H" : "V") + "##mrlayout", new Vector2(MiniRemoteHeader.LayoutButtonWidth, 0)))
+        {
             s.MiniRemoteHorizontal = !s.MiniRemoteHorizontal;
+            _hud.RequestSave();
+        }
         if (ImGui.IsItemHovered())
             SafeImGui.SetTooltip(s.MiniRemoteHorizontal ? "Horizontal: sections in columns. Click to stack them." : "Vertical: sections stacked. Click to lay them out in columns.");
         ImGui.SameLine();
-        // Left-click: RynthAi Settings (the engine's "Settings" panel); without a chat parser, and on a
-        // right-click, the Mini Remote popup (RenderOptions: this row sits inside the Remote tab, whose
-        // ID the popup must not get, so the popup opens at window level through _openOptions).
+        // Left-click: RynthAi Settings (the engine's "Settings" panel). Popped out, without a chat parser,
+        // and on a right-click: the Mini Remote popup (RenderOptions: this row sits inside the Remote tab,
+        // whose ID the popup must not get, so the popup opens at window level through _openOptions).
+        // Popped out, Settings is an entry inside the popup (Silentkelpie's Forgejo rynth/RynthSuite PR #12).
         if (ImGui.Button("Options##mropts", new Vector2(MiniRemoteHeader.OptionsButtonWidth, 0)))
         {
-            string? command = MiniRemoteHeader.OptionsLeftClickCommand(_hud.Host.HasInvokeChatParser);
+            string? command = MiniRemoteHeader.OptionsLeftClickCommand(_hud.Host.HasInvokeChatParser, undocked: _popped);
             if (command != null) _hud.RunEngineCommand(command);
             else _openOptions = true;
         }
@@ -341,9 +350,10 @@ internal sealed class MiniRemoteHud
         {
             _headerRightClick = true;   // the remote's right-click menu stays closed over this button
             if (ImGui.IsMouseClicked(ImGuiMouseButton.Right)) _openOptions = true;
-            SafeImGui.SetTooltip(_hud.Host.HasInvokeChatParser
-                ? "Open RynthAi Settings (Advanced Settings).\nRight-click: Mini Remote sections, layout, slot size."
-                : "Mini Remote settings: sections, layout, slot size.");
+            SafeImGui.SetTooltip(_popped || !_hud.Host.HasInvokeChatParser
+                ? "Mini Remote settings: sections, layout, slot size."
+                    + (_hud.Host.HasInvokeChatParser ? "\n(RynthAi Settings is listed inside.)" : string.Empty)
+                : "Open RynthAi Settings (Advanced Settings).\nRight-click: Mini Remote sections, layout, slot size.");
         }
         ImGui.SameLine();
         if (ImGui.Button("##mrgear", new Vector2(MiniRemoteHeader.GearButtonWidth, 0))) _openOptions = true;
@@ -390,7 +400,7 @@ internal sealed class MiniRemoteHud
             RenderStatusSections(s, remote);
             ImGui.EndChild();
         }
-        if (s.MiniShowGems || ShowToggles(s))
+        if (s.MiniShowGems || s.MiniShowLootProfile || ShowToggles(s))
         {
             BeginColumn("##mrcolactions", colW);
             RenderActionSections(s);
@@ -431,8 +441,13 @@ internal sealed class MiniRemoteHud
     /// Grows (+) or shrinks (-) the slot boxes within the saved range (huds.json picks it up on
     /// the next SaveIfDirty, like every other HUD setting).
     /// </summary>
-    private static void ResizeSlots(HudState s, float delta) =>
-        s.MiniRemoteSlotSize = Math.Clamp(SlotSize(s) + delta, HudState.MinMiniRemoteSlotSize, HudState.MaxMiniRemoteSlotSize);
+    private void ResizeSlots(HudState s, float delta)
+    {
+        float next = Math.Clamp(SlotSize(s) + delta, HudState.MinMiniRemoteSlotSize, HudState.MaxMiniRemoteSlotSize);
+        if (next == s.MiniRemoteSlotSize) return;
+        s.MiniRemoteSlotSize = next;
+        _hud.RequestSave();
+    }
 
     private void RenderStatusSections(HudState s, MiniRemoteController? remote)
     {
@@ -445,6 +460,7 @@ internal sealed class MiniRemoteHud
 
     private void RenderActionSections(HudState s)
     {
+        if (s.MiniShowLootProfile) RenderLootProfile(s);
         if (s.MiniShowGems) RenderSlots(s);
         if (ShowToggles(s)) RenderToggles(_hud.Dashboard.Settings);
     }
@@ -472,6 +488,12 @@ internal sealed class MiniRemoteHud
         ImGui.TextUnformatted(value);
     }
 
+    /// <summary>The time to the next level at the session's XP rate (XpReport.NextLevelEta); "--" until the level is read.</summary>
+    private string LevelEtaText(RynthCore.Plugin.Shared.SessionStatsView v)
+        => _hud.SessionStats is { } t
+            ? RynthCore.Plugin.Shared.XpReport.NextLevelEta(v, t.Level, t.CharacterXp)
+            : "--";
+
     /// <summary>
     /// Session stats on every world: the shared SessionStats (RynthTracker's code, so these match the
     /// Tracker panel), plus the server plugin's own rate lines (RynthILT's coins and pyreals).
@@ -481,6 +503,11 @@ internal sealed class MiniRemoteHud
         var v = _hud.SessionStats?.View ?? RynthCore.Plugin.Shared.SessionStatsView.Empty;
         Stat("Time:", MiniRemoteText.Duration(TimeSpan.FromSeconds(SessionClock(v))));
         Stat("XP:", HudDraw.Compact(v.XpPerHour) + "/h");
+        if (_hud.State.MiniShowLevelEta)
+        {
+            Stat("Next lvl:", LevelEtaText(v));
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Time to the next level at this session's XP per hour (as /ra xp says).");
+        }
         Stat("Lum:", HudDraw.Compact(v.LumPerHour) + "/h");
         Stat("Lum 5m:", HudDraw.Compact(v.LumLast5Min));
         if (ImGui.IsItemHovered()) ImGui.SetTooltip("Luminance earned in the last five minutes.");
@@ -491,6 +518,9 @@ internal sealed class MiniRemoteHud
         }
         Stat("Kills:", HudDraw.Compact(v.KillsPerHour) + "/h");
         remote?.ServerHub.RenderSection(RynthServerHub.SectionRemoteStats);
+        // RynthAi's version: it was in the dashboard's footer, which shows the rates now (2026-12-04,
+        // report R-20261201-172835-d875).
+        SafeImGui.TextDisabled("RynthAi " + RynthPluginInfo.Version);
     }
 
     /// <summary>
@@ -513,6 +543,8 @@ internal sealed class MiniRemoteHud
             ImGui.TableSetupColumn("Per hour", ImGuiTableColumnFlags.WidthStretch, 1f);
             ImGui.TableHeadersRow();
             SessionRow("XP", HudDraw.Compact(v.Xp), HudDraw.Compact(v.XpPerHour));
+            if (_hud.State.MiniShowLevelEta)
+                SessionRow("Next level", LevelEtaText(v), string.Empty, "Time to the next level at this session's XP per hour (as /ra xp says).");
             SessionRow("Luminance", HudDraw.Compact(v.Lum), HudDraw.Compact(v.LumPerHour));
             // The last five minutes' luminance, and that pace for an hour.
             SessionRow("  last 5 min", HudDraw.Compact(v.LumLast5Min), HudDraw.Compact(v.LumLast5Min * 12.0));
@@ -524,6 +556,13 @@ internal sealed class MiniRemoteHud
             ImGui.EndTable();
         }
         RenderStatButtons(_hud.Remote());
+        // Combat per kind of monster since login: the fallback Monster Stats window, only on an engine whose
+        // Damage panel doesn't show the numbers (RynthAiPlugin.MonsterStats.cs; null otherwise).
+        if (_hud.ToggleMonsterStats is Action toggle)
+        {
+            if (ImGui.Button("Monster stats", new Vector2(Math.Max(ImGui.GetContentRegionAvail().X, 140f), 0))) toggle();
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Evades, resists, hits and kills per kind of monster since login (/ra mstats).");
+        }
     }
 
     /// <summary>One Session Stats row: label, session total, per hour (and an optional tooltip on the label).</summary>
@@ -719,7 +758,10 @@ internal sealed class MiniRemoteHud
         // Ctrl+wheel over the grid: bigger / smaller boxes (the window / drawer refits to them).
         var io = ImGui.GetIO();
         if (io.KeyCtrl && io.MouseWheel != 0f && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem))
+        {
             ResizeSlots(s, io.MouseWheel > 0f ? SlotSizeStep : -SlotSizeStep);
+            io.MouseWheel = 0f;   // the boxes took it: not the panel's size too
+        }
     }
 
     /// <summary>
@@ -774,17 +816,65 @@ internal sealed class MiniRemoteHud
         ImGui.EndPopup();
     }
 
+    // The Loot row's list while its dropdown is open (a copy of the dashboard's, taken each frame it shows).
+    private string[] _lootList = Array.Empty<string>();
+
+    /// <summary>
+    /// The Loot row: the loot profile in use, and a dropdown of LootProfiles (*.utl, *.json; the
+    /// dashboard's list, which follows the folder within 3 s). A pick switches it on the pump thread
+    /// through the dashboard pickers' own path (SelectProfileAtIndex), which saves it and says so in chat.
+    /// </summary>
+    private void RenderLootProfile(HudState s)
+    {
+        var dash = _hud.Dashboard;
+        string shown = Loot.LootProfileList.ShownName(dash.Settings.CurrentLootPath);
+        SafeImGui.TextColored(ColLabel, "Loot:");
+        float labelW = ImGui.GetItemRectSize().X + ImGui.GetStyle().ItemSpacing.X;
+        ImGui.SameLine();
+        // A fixed width (the column's), so the auto-resizing window can't grow from it.
+        ImGui.SetNextItemWidth(Math.Max(80f, ColumnWidth(s) - labelW));
+        bool open = ImGui.BeginCombo("##mrloot", shown, ImGuiComboFlags.HeightLarge);
+        if (!open && ImGui.IsItemHovered())
+            SafeImGui.SetTooltip("The loot profile in use: " + shown + "\nPick another to switch to it (chat says so).\n" +
+                                 "Lists RynthAi\\LootProfiles; a file copied in shows within a few seconds.");
+        if (!open) return;
+        _lootList = dash.LootProfileNames();
+        for (int i = 0; i < _lootList.Length; i++)
+        {
+            string name = _lootList[i];
+            bool selected = string.Equals(name, shown, StringComparison.OrdinalIgnoreCase);
+            ImGui.PushID(i);
+            if (ImGui.Selectable(name, selected))
+                _hud.Post(() => dash.SelectLootProfileByName(name));
+            if (selected) ImGui.SetItemDefaultFocus();
+            ImGui.PopID();
+        }
+        ImGui.EndCombo();
+    }
+
     private void RenderToggles(LegacyUiSettings settings)
     {
         var dash = _hud.Dashboard;
         if (!ImGui.BeginTable("##mrtoggles", 3, ImGuiTableFlags.SizingStretchSame)) return;
-        Toggle("Macro", settings.IsMacroRunning, _ => dash.TogglePanelMacro());
+        Toggle("Macro", settings.IsMacroRunning, _ => dash.TogglePanelMacro("the Mini Remote's Macro toggle"));
         Toggle("Combat", settings.EnableCombat, on => dash.SetSubsystemEnabled(0, on));
         Toggle("Buff", settings.EnableBuffing, on => dash.SetSubsystemEnabled(1, on));
         Toggle("Nav", settings.EnableNavigation, on => dash.SetSubsystemEnabled(2, on));
         Toggle("Loot", settings.EnableLooting, on => dash.SetSubsystemEnabled(3, on));
         Toggle("Meta", settings.EnableMeta, on => dash.SetSubsystemEnabled(4, on));
         Toggle("Pet", settings.SummonPets, on => { settings.SummonPets = on; dash.SaveSettings(); });
+        // The dashboard's Patrol and Hunt. Patrol on builds this dungeon's patrol and starts it; off stops navigation,
+        // as the Nav switch does. Each is lit while it runs.
+        if (_hud.StartPatrol is Action startPatrol)
+        {
+            Toggle("Patrol", _hud.PatrolActive?.Invoke() ?? false, on => { if (on) startPatrol(); else dash.SetSubsystemEnabled(2, false); });
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Patrol this dungeon (the dashboard's Patrol). Off stops navigation.");
+        }
+        if (_hud.ToggleHunt is Action toggleHunt)
+        {
+            Toggle("Hunt", _hud.HuntActive?.Invoke() ?? false, _ => toggleHunt());
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Hunt outdoors around where you stand (the dashboard's Hunt). Off stops the hunt.");
+        }
         ImGui.EndTable();
     }
 
@@ -824,8 +914,12 @@ internal sealed class MiniRemoteHud
         if (!ImGui.BeginPopup(OptionsPopup)) return;
         ImGui.TextDisabled("Mini Remote sections");
         Flag("Session stats", ref s.MiniShowStats);
+        Flag("Time to next level", ref s.MiniShowLevelEta);
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("A Next lvl row in Session stats: the time to the next level at this session's XP per hour.");
         Flag("Attack target", ref s.MiniShowTarget);
         Flag("Pet / summon", ref s.MiniShowPet);
+        Flag("Loot profile", ref s.MiniShowLootProfile);
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("A Loot row: the loot profile in use, and a dropdown to switch it.");
         Flag("Item slots", ref s.MiniShowGems);
         // The drawer's dashboard has these switches already; the setting is for the windows.
         if (!InDrawer) Flag("Toggles", ref s.MiniShowToggles);
@@ -838,6 +932,10 @@ internal sealed class MiniRemoteHud
         RenderSlotSizeSlider(s);
         if (embedded && _inWindow)
         {
+            // Popped out, a left-click on Options opens this popup, so RynthAi Settings is listed here.
+            if (_popped && _hud.Host.HasInvokeChatParser
+                && ImGui.MenuItem("RynthAi Settings...", MovedTabs.Settings))
+                _hud.RunEngineCommand(MovedTabs.Settings);
             if (ImGui.MenuItem("Inventory HUDs setup...")) s.ShowSetup = true;
         }
         else if (embedded)
@@ -850,23 +948,34 @@ internal sealed class MiniRemoteHud
         {
             Flag("Lock position", ref s.MiniRemoteLocked);
             if (ImGui.MenuItem("Inventory HUDs setup...")) s.ShowSetup = true;
-            if (ImGui.MenuItem("Hide Mini Remote")) s.ShowMiniRemote = false;
+            if (ImGui.MenuItem("Hide Mini Remote"))
+            {
+                s.ShowMiniRemote = false;
+                _hud.RequestSave();
+            }
         }
         ImGui.EndPopup();
     }
 
     /// <summary>"Slot size" slider plus a reset, the menu twin of Ctrl+wheel over the slots.</summary>
-    private static void RenderSlotSizeSlider(HudState s)
+    private void RenderSlotSizeSlider(HudState s)
     {
         float size = SlotSize(s);
         ImGui.SetNextItemWidth(120f);
         if (ImGui.SliderFloat("Slot size##mrslotsize", ref size, HudState.MinMiniRemoteSlotSize, HudState.MaxMiniRemoteSlotSize, "%.0f px"))
+        {
             s.MiniRemoteSlotSize = MathF.Round(size);
+            _hud.RequestSave();
+        }
         if (ImGui.IsItemHovered()) ImGui.SetTooltip("Item slot box size (or Ctrl+wheel over the slots).");
         ImGui.SameLine();
         bool isDefault = s.MiniRemoteSlotSize == HudState.DefaultMiniRemoteSlotSize;
         if (isDefault) ImGui.BeginDisabled();
-        if (ImGui.SmallButton("Default##mrslotsize")) s.MiniRemoteSlotSize = HudState.DefaultMiniRemoteSlotSize;
+        if (ImGui.SmallButton("Default##mrslotsize"))
+        {
+            s.MiniRemoteSlotSize = HudState.DefaultMiniRemoteSlotSize;
+            _hud.RequestSave();
+        }
         if (isDefault) ImGui.EndDisabled();
     }
 
@@ -975,11 +1084,11 @@ internal sealed class MiniRemoteHud
 
         ImGui.Separator();
         ImGui.TextDisabled("Server: no installed server plugin matches this world");
-        // Forcing a server lives in one place since 2026-10-13: RynthCore's Options > Diagnostics.
-        if (_hud.Host.HasInvokeChatParser && ImGui.MenuItem("Force a server... (Options > Diagnostics)##mrforce", MovedTabs.Diagnostics))
+        // Forcing a server lives in one place since 2026-10-13: RynthCore's Settings > Game Client (Diagnostics until 2026-11-11).
+        if (_hud.Host.HasInvokeChatParser && ImGui.MenuItem("Force a server... (Settings > Game Client)##mrforce", MovedTabs.Diagnostics))
             _hud.RunEngineCommand(MovedTabs.Diagnostics);
         if (ImGui.IsItemHovered())
-            SafeImGui.SetTooltip("RynthCore's server selection (Options > Diagnostics) shows a server's windows here anyway.\n"
+            SafeImGui.SetTooltip("RynthCore's server selection (Settings > Game Client) shows a server's windows here anyway.\n"
                                  + "It only says which world this is: the server still decides which features exist.");
     }
 
@@ -999,9 +1108,12 @@ internal sealed class MiniRemoteHud
         return false;
     }
 
-    private static void Flag(string label, ref bool value)
+    private void Flag(string label, ref bool value)
     {
         bool v = value;
-        if (ImGui.Checkbox(label, ref v)) value = v;
+        if (!ImGui.Checkbox(label, ref v)) return;
+        value = v;
+        // Write huds.json now: the 5 s tick save is easy to miss on a quick relog or plugin reload.
+        _hud.RequestSave();
     }
 }

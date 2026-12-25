@@ -150,13 +150,10 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
         // ===================================================================
         // Triangle-exact terrain Z
         //
-        // Each 24 m cell is split by the SW→NE diagonal into two triangles
-        // (matching the fixed split ScatterSystem uses for passability checks):
-        //   SE triangle (below diagonal, fy ≤ fx): SW, SE, NE
-        //   NW triangle (above diagonal, fy > fx): SW, NE, NW
-        // AC's client uses a per-cell PRNG to pick between SE/NW and NE/SW diagonals;
-        // we don't hash yet, so expect a few cm of divergence from the client's exact Z
-        // in cells where the PRNG would have picked NE/SW.
+        // Each 24 m cell is cut into two triangles along one of its diagonals, which one by the
+        // client's own per-cell hash (TerrainSampler.SwToNeCut). Until 2026-12-23 both routines
+        // here cut every cell SW→NE: on half the uneven cells that is the wrong ground, metres
+        // off on a steep one, so line of sight saw hills that aren't there and missed ones that are.
         // ===================================================================
 
         /// <summary>
@@ -164,27 +161,7 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
         /// </summary>
         public float GetTerrainZLocal(float lx, float ly)
         {
-            if (lx < 0f) lx = 0f; else if (lx > BlockLength) lx = BlockLength;
-            if (ly < 0f) ly = 0f; else if (ly > BlockLength) ly = BlockLength;
-
-            int cx = (int)(lx / CellLength);
-            int cy = (int)(ly / CellLength);
-            if (cx >= BlockSide) cx = BlockSide - 1;
-            if (cy >= BlockSide) cy = BlockSide - 1;
-
-            float fx = lx - cx * CellLength;
-            float fy = ly - cy * CellLength;
-            float u = fx / CellLength;
-            float v = fy / CellLength;
-
-            float hSW = HeightsZ[cx,     cy];
-            float hSE = HeightsZ[cx + 1, cy];
-            float hNW = HeightsZ[cx,     cy + 1];
-            float hNE = HeightsZ[cx + 1, cy + 1];
-
-            if (fy <= fx)
-                return hSW + u * (hSE - hSW) + v * (hNE - hSE);
-            return hSW + v * (hNW - hSW) - u * (hNW - hNE);
+            return RynthCore.TerrainData.TerrainSampler.GetTerrainZ(this, lx, ly);
         }
 
         /// <summary>
@@ -263,16 +240,19 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
                 Vector3 vNE = new Vector3(x1, y1, HeightsZ[cx + 1, cy + 1]);
                 Vector3 vNW = new Vector3(x0, y1, HeightsZ[cx,     cy + 1]);
 
-                if (RayTriangle(localOrigin, dir, vSW, vSE, vNE, out float tSE) && tSE < bestT)
+                // SW-SE-NE and SW-NE-NW, or SW-SE-NW and SE-NE-NW.
+                bool swToNe = RynthCore.TerrainData.TerrainSampler.SwToNeCut(LandblockKey, cx, cy);
+                Vector3 end1 = swToNe ? vNE : vNW, start2 = swToNe ? vSW : vSE;
+                if (RayTriangle(localOrigin, dir, vSW, vSE, end1, out float t1) && t1 < bestT)
                 {
-                    bestT = tSE;
-                    bestNormal = TriangleUpNormal(vSW, vSE, vNE);
+                    bestT = t1;
+                    bestNormal = TriangleUpNormal(vSW, vSE, end1);
                     found = true;
                 }
-                if (RayTriangle(localOrigin, dir, vSW, vNE, vNW, out float tNW) && tNW < bestT)
+                if (RayTriangle(localOrigin, dir, start2, vNE, vNW, out float t2) && t2 < bestT)
                 {
-                    bestT = tNW;
-                    bestNormal = TriangleUpNormal(vSW, vNE, vNW);
+                    bestT = t2;
+                    bestNormal = TriangleUpNormal(start2, vNE, vNW);
                     found = true;
                 }
 

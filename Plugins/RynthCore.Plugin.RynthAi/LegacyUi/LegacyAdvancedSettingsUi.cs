@@ -16,6 +16,14 @@ internal sealed class LegacyAdvancedSettingsUi
 
     private static readonly string[] AttackHeights = { "Low", "Medium", "High" };
 
+    /// <summary>Loot Nearby Chests' tooltip (the engine's Settings row says the same).</summary>
+    internal const string NearbyChestsTooltip =
+        "While the macro runs with Looting on and you're not fighting, walks to a chest within loot range\n" +
+        "(Corpse Max range), opens it and loots it by your loot profile, then leaves it alone until it resets\n" +
+        "(it locks again, or the chest relock wait passes). A locked chest: a key you carry that fits is used;\n" +
+        "else a lockpick, if your Lockpick skill gives you at least 50% against its lock; else it's skipped\n" +
+        "and tried again in 10 minutes. Corpses come first. Off by default. Status: /ra chests.";
+
     /// <summary>
     /// The environment-impact throttle's shared numbers (one set for missiles and magic), drawn
     /// under each response combo. <paramref name="id"/> keeps the two copies' ImGui ids apart.
@@ -40,6 +48,7 @@ internal sealed class LegacyAdvancedSettingsUi
         ImGui.Unindent();
     }
     private static readonly string[] NavLabelModeNames = { "Off", "Numbers", "Numbers and names" };
+    private static readonly string[] NavRingStyleNames = { "Flat", "Band" };
     private const string NavResumeNearestTip =
         "On: starting the macro, loading a Circular or Linear route, and carrying on after a fight, loot, buff or door\n" +
         "that moved you 10 yd or more all head for the closest waypoint on the route. A waypoint you have already\n" +
@@ -47,6 +56,11 @@ internal sealed class LegacyAdvancedSettingsUi
         "Off: nav carries on to the waypoint it was heading for, and a loaded route starts at its first point.";
     private static readonly string[] TargetSelectionNames = { "Lowest health", "Closest", "Farthest", "Least turning" };
     private static readonly string[] LootOwnershipModes = { "My Kills Only", "Fellowship Kills", "All Corpses" };
+    private const string OpenFellowOnCreateTip =
+        "A fellowship RynthAi creates (/mt fellow create, or a meta's /fellowship create) is opened\n" +
+        "as soon as you lead it, so every member can recruit, not just the leader. AC makes a new\n" +
+        "fellowship closed.\n" +
+        "Only right after RynthAi creates it: one you made or closed by hand is left alone.";
 
     public LegacyAdvancedSettingsUi(LegacyUiSettings settings)
     {
@@ -54,6 +68,10 @@ internal sealed class LegacyAdvancedSettingsUi
     }
 
     public void SetMissileCraftingManager(MissileCraftingManager mgr) => _missileCraftingManager = mgr;
+
+    /// <summary>The loot profile files ("None" first) and picking one: Settings > Looting's Loot Profile.</summary>
+    public Func<string[]>? LootProfiles { get; init; }
+    public Action<int>? SelectLootProfile { get; init; }
 
     private Func<string>? _autoVendorStatus;
     public void SetAutoVendorStatusProvider(Func<string> status) => _autoVendorStatus = status;
@@ -68,6 +86,10 @@ internal sealed class LegacyAdvancedSettingsUi
     }
 
     private Func<string>? _autoTradeStatus;
+    private Func<string>? _buffBotStatus;
+    public void SetBuffBotStatusProvider(Func<string> status) => _buffBotStatus = status;
+    private string _buffBotAllowText = "", _buffBotBuffsText = "";
+    private bool _buffBotTextLoaded;
     public void SetAutoTradeStatusProvider(Func<string> status) => _autoTradeStatus = status;
     private string _newAutoAcceptPattern = "";
 
@@ -149,10 +171,76 @@ internal sealed class LegacyAdvancedSettingsUi
             _settings.AutoVendorTriesTime = Math.Clamp(_settings.AutoVendorTriesTime, 500, 30000);
 
         ImGui.Spacing();
-        ImGui.TextDisabled("Never sold: equipped, attuned, bonded, retained, tinkered, imbued,");
-        ImGui.TextDisabled("inscribed, rare, zero value, packs, or anything a Keep rule could match.");
+        ImGui.TextDisabled("Never sold: equipped, attuned, retained, tinkered, imbued, inscribed,");
+        ImGui.TextDisabled("rare, zero value, packs, or anything a Keep rule could match.");
+        ImGui.TextDisabled("Bonded items sell. Salvage bags sell unless a Keep rule matches.");
 
         RenderAutoTrade();
+    }
+
+    /// <summary>Buffing > Buff bot: players tell a keyword and get buffed (RynthAiPlugin.BuffBot.cs).</summary>
+    private void RenderBuffBot()
+    {
+        var b = _settings.BuffBot ??= new BuffBot.BuffBotSettings();
+        if (!_buffBotTextLoaded)
+        {
+            _buffBotAllowText = string.Join(", ", b.AllowList ?? new());
+            _buffBotBuffsText = string.Join(", ", b.Buffs ?? new());
+            _buffBotTextLoaded = true;
+        }
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Text("Buff bot");
+        SafeImGui.TextDisabled("Status: " + (_buffBotStatus?.Invoke() ?? "not logged in"));
+
+        ImGui.Checkbox("Buff players who ask by tell##bb_on", ref b.Enabled);
+        if (ImGui.IsItemHovered())
+            SafeImGui.SetTooltip("A player in range tells you the keyword and is queued, told their place, and buffed\n" +
+                                 "in turn with the other-cast versions of your buffs; told when it's done or why not.\n" +
+                                 "Waits while the macro fights, and never casts on someone who walked away. Off by default.");
+        ImGui.SetNextItemWidth(160);
+        ImGui.InputText("Keyword##bb_kw", ref b.Keyword, 32);
+        if (ImGui.IsItemHovered()) SafeImGui.SetTooltip("The whole tell that asks for buffs (any case; a leading ! is fine). Default: buffs.");
+        ImGui.SetNextItemWidth(160);
+        ImGui.SliderFloat("Range (m)##bb_range", ref b.RangeMeters, BuffBot.BuffBotSettings.MinRangeMeters,
+            BuffBot.BuffBotSettings.MaxRangeMeters, "%.0f");
+        ImGui.SetNextItemWidth(160);
+        ImGui.SliderInt("Most in line##bb_queue", ref b.MaxQueue, 1, BuffBot.BuffBotSettings.MaxQueueLimit);
+
+        ImGui.Checkbox("Anyone may ask##bb_any", ref b.AnyoneMayAsk);
+        if (!b.AnyoneMayAsk)
+        {
+            ImGui.Indent();
+            ImGui.Checkbox("My fellowship##bb_fellow", ref b.AllowFellowship);
+            ImGui.Checkbox("My allegiance##bb_alleg", ref b.AllowAllegiance);
+            if (ImGui.IsItemHovered())
+                SafeImGui.SetTooltip("Players with the same monarch, when the client knows it (it may not for everyone).");
+            ImGui.SetNextItemWidth(300);
+            if (ImGui.InputText("Allowed names##bb_allow", ref _buffBotAllowText, 1000))
+                b.AllowList = SplitNames(_buffBotAllowText);
+            if (ImGui.IsItemHovered()) SafeImGui.SetTooltip("Comma-separated character names that may ask.");
+            ImGui.Unindent();
+        }
+
+        ImGui.SetNextItemWidth(300);
+        if (ImGui.InputText("Buffs to cast##bb_buffs", ref _buffBotBuffsText, 2000))
+            b.Buffs = SplitNames(_buffBotBuffsText);
+        if (ImGui.IsItemHovered())
+            SafeImGui.SetTooltip("Blank: the buffs RynthAi casts on you. Or comma-separated buff names\n" +
+                                 "(Strength Self, Armor Self, ...) or spell names. Each is cast in its\n" +
+                                 "other-cast version; item spells and banes have none and are left out.");
+    }
+
+    private static System.Collections.Generic.List<string> SplitNames(string text)
+    {
+        var list = new System.Collections.Generic.List<string>();
+        foreach (string part in (text ?? "").Split(','))
+        {
+            string t = part.Trim();
+            if (t.Length > 0 && !list.Exists(x => string.Equals(x, t, StringComparison.OrdinalIgnoreCase))) list.Add(t);
+        }
+        return list;
     }
 
     private void RenderAutoTrade()
@@ -329,23 +417,47 @@ internal sealed class LegacyAdvancedSettingsUi
                 ImGui.Separator();
                 ImGui.Spacing();
 
-                ImGui.Checkbox("Auto Cram", ref _settings.EnableAutocram);
-                if (ImGui.IsItemHovered())
+                ImGui.BeginDisabled(_settings.AutoSortOn);
+                bool cramShown = _settings.EnableAutocram && !_settings.AutoSortOn;
+                if (ImGui.Checkbox("Auto Cram", ref cramShown)) _settings.EnableAutocram = cramShown;
+                ImGui.EndDisabled();
+                if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                 {
-                    ImGui.SetTooltip("Automatically moves items from your main pack into side packs.\nNote: recently used weapons stay in the main pack.");
+                    ImGui.SetTooltip(_settings.AutoSortOn
+                        ? "Off while RynthSort's auto-sort is on: RynthSort keeps your packs sorted, and the two fight."
+                        : "Automatically moves items from your main pack into side packs.\nNote: recently used weapons stay in the main pack.");
                 }
 
                 ImGui.Spacing();
-                ImGui.Checkbox("Peace Mode When Idle", ref _settings.PeaceModeWhenIdle);
+                bool peaceIdle = _settings.PeaceModeWhenIdle;
+                if (ImGui.Checkbox("Peace Mode When Idle", ref peaceIdle))
+                {
+                    SettingChangeLog.NoteSource(SettingChangeLog.SourceKind.Ui, "the Peace Mode When Idle checkbox in the RynthAi settings window");
+                    _settings.PeaceModeWhenIdle = peaceIdle;
+                }
                 ImGui.Checkbox("Weapons Back After Heals", ref _settings.RearmAfterVitals);
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip("After a heal, restam or remana spell with nothing to fight, put the last fight's weapons (main hand and off hand) back on.");
+                ImGui.Checkbox("Fast Weapon Swap", ref _settings.FastWeaponSwap);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Switch weapons through peace mode, every step the moment the server allows:\nthe wand is in hand about 0.2 s after the switch begins (4-7 s without),\nand the weapons go back as fast, also when a monster comes while the wand\nis out (swinging again in about 1 s). On by default. Peace mode costs your weapon's defense\nfor about half a second; the slow way goes without a weapon for about 3 s.");
                 ImGui.Checkbox("Start Macro On Login", ref _settings.StartMacroOnLogin);
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip("Automatically starts the macro when RynthAi loads.");
-                ImGui.Checkbox("Patrol On Login", ref _settings.PatrolOnLogin);
+                if (ImGui.Checkbox("Patrol On Login", ref _settings.PatrolOnLogin) && _settings.PatrolOnLogin)
+                    _settings.HuntOnLogin = false;   // one or the other (LoginAutoStart)
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip("Automatically starts dungeon patrol when RynthAi loads.");
+                if (ImGui.Checkbox("Hunt On Login", ref _settings.HuntOnLogin) && _settings.HuntOnLogin)
+                    _settings.PatrolOnLogin = false;
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(LoginAutoStart.HuntOnLoginTip);
+                ImGui.Checkbox("Keep Hunting After Death", ref _settings.KeepHuntingAfterDeath);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(AfterDeath.Tip);
+                ImGui.Checkbox("Resume Meta After Reload", ref _settings.ResumeMetaOnReload);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("After a hot reload the meta carries on in the same state, with its variables,\nfired rules and route. A real login still starts in Default.");
                 ImGui.Checkbox("Escape Acid and Lava", ref _settings.EscapeHazards);
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip("When acid or lava hurts you, stop everything (combat, buffs, healing, looting)\nand walk back out the way you came. The spot is remembered so the patrol avoids it.\nTurn off for a character that walks through acid on purpose.");
@@ -356,32 +468,23 @@ internal sealed class LegacyAdvancedSettingsUi
                 ImGui.Spacing();
                 ImGui.Text("Missile Arc Velocities (m/s)");
                 if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip("Per-weapon launch speed used for line-of-sight arc checks.\n" +
-                                     "Lower velocity = higher arc. Tune until LoS matches in-game hits\n" +
-                                     "(/ra lostest bow on a selected mob shows the arc and where it hits).\n" +
-                                     "Indoors the arc is checked against ceilings too.");
-                ImGui.Checkbox("Use Arcs for Missile LoS", ref _settings.UseArcs);
+                    ImGui.SetTooltip("Only used until the wielded weapon is appraised: then its own launch speed is,\n" +
+                                     "a fifth faster with the client's Use Fast Missiles on. Lower = higher arc\n" +
+                                     "(/ra lostest bow on a selected mob shows the arc and where it hits).");
+                ImGui.Indent();
+                ImGui.SetNextItemWidth(150);
+                ImGui.SliderFloat("Bow",      ref _settings.BowArcVelocity,      10.0f, 60.0f, "%.1f");
+                ImGui.SetNextItemWidth(150);
+                ImGui.SliderFloat("Crossbow", ref _settings.CrossbowArcVelocity, 10.0f, 80.0f, "%.1f");
+                ImGui.SetNextItemWidth(150);
+                ImGui.SliderFloat("Atlatl",   ref _settings.AtlatlArcVelocity,   10.0f, 60.0f, "%.1f");
+                ImGui.SetNextItemWidth(150);
+                ImGui.SliderFloat("Arc Clearance (m)", ref _settings.MissileArcClearance, 0.0f, 3.0f, "%.1f");
                 if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip("On: a missile target must pass the straight line AND the arc the\n" +
-                                     "missile flies (checked against ceilings in dungeons).\n" +
-                                     "Off: all missile LoS checks are a straight line (eye-to-eye).");
-                if (_settings.UseArcs)
-                {
-                    ImGui.Indent();
-                    ImGui.SetNextItemWidth(150);
-                    ImGui.SliderFloat("Bow",      ref _settings.BowArcVelocity,      10.0f, 60.0f, "%.1f");
-                    ImGui.SetNextItemWidth(150);
-                    ImGui.SliderFloat("Crossbow", ref _settings.CrossbowArcVelocity, 10.0f, 80.0f, "%.1f");
-                    ImGui.SetNextItemWidth(150);
-                    ImGui.SliderFloat("Atlatl",   ref _settings.AtlatlArcVelocity,   10.0f, 60.0f, "%.1f");
-                    ImGui.SetNextItemWidth(150);
-                    ImGui.SliderFloat("Arc Clearance (m)", ref _settings.MissileArcClearance, 0.0f, 3.0f, "%.1f");
-                    if (ImGui.IsItemHovered())
-                        ImGui.SetTooltip("Extra headroom the arc must have at mid-flight. Raise it if shots\n" +
-                                         "still hit ceilings; lower it if mobs the arrows can reach are skipped.\n" +
-                                         "Default 0.5.");
-                    ImGui.Unindent();
-                }
+                    ImGui.SetTooltip("Extra headroom the arc must have at mid-flight. Raise it if shots\n" +
+                                     "still hit ceilings; lower it if mobs the arrows can reach are skipped.\n" +
+                                     "Default 0.5.");
+                ImGui.Unindent();
                 ImGui.SetNextItemWidth(150);
                 ImGui.SliderFloat("Magic Arc", ref _settings.MagicArcVelocity, 10.0f, 60.0f, "%.1f");
                 if (ImGui.IsItemHovered())
@@ -393,6 +496,10 @@ internal sealed class LegacyAdvancedSettingsUi
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip("Log each in-range mob's LoS verdict ([LOS] lines: straight line or arc,\n" +
                                      "how high the arc rises, where it hits, distance and cells). For tuning.");
+                ImGui.SameLine();
+                ImGui.Checkbox("Show Line of Sight", ref _settings.ShowLosLine);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(LegacyUiSettings.ShowLosLineTip);
 
                 ImGui.Separator();
                 ImGui.Spacing();
@@ -480,9 +587,15 @@ internal sealed class LegacyAdvancedSettingsUi
                 SafeImGui.Text("Self Vitals (%)");
                 ImGui.SetNextItemWidth(120);
                 ImGui.SliderInt("Heal At", ref _settings.HealAt, 0, 100);
+                ImGui.Checkbox("##EmergencyHealOn", ref _settings.EmergencyHealOn);
+                if (ImGui.IsItemHovered()) SafeImGui.SetTooltip("Emergency heal on/off. Off keeps the % but never uses the emergency kit or potion, nor the HP failsafe that keys off it.");
+                ImGui.SameLine();
                 ImGui.SetNextItemWidth(120);
                 ImGui.SliderInt("Emergency Heal At", ref _settings.EmergencyHealAt, 0, 100);
                 if (ImGui.IsItemHovered()) SafeImGui.SetTooltip("At or under this health %, a healing kit goes first out of Magic mode,\nand a kit or potion is used while a cast is pending. 0 = off.");
+                ImGui.Checkbox("##StaminaToHealthOn", ref _settings.StaminaToHealthOn);
+                if (ImGui.IsItemHovered()) SafeImGui.SetTooltip("Stamina to Health on/off. Off keeps the % but never casts Stamina to Health Self.");
+                ImGui.SameLine();
                 ImGui.SetNextItemWidth(120);
                 ImGui.SliderInt("Stamina To Health At", ref _settings.StaminaToHealthAt, 0, 100);
                 if (ImGui.IsItemHovered()) SafeImGui.SetTooltip("At or under this health %, cast Stamina to Health Self ahead of Heal At\n(after a kit out of Magic mode). 0 = never cast it.");
@@ -507,13 +620,33 @@ internal sealed class LegacyAdvancedSettingsUi
                 ImGui.SliderInt("Top Mana", ref _settings.TopOffMana, 0, 100);
 
                 ImGui.Spacing();
-                SafeImGui.Text("Helper Settings (%)");
+                SafeImGui.Text("Heal Others (fellowship members)");
+                ImGui.Checkbox("Heal Others On", ref _settings.HealOthersOn);
+                if (ImGui.IsItemHovered()) SafeImGui.SetTooltip("Heal, re-stam and infuse fellowship members with Heal Other, Revitalize Other and\nInfuse Mana Other when they drop under the lines below. Your own vitals come first.\nAlso /ra healothers [on|off|status].");
                 ImGui.SetNextItemWidth(120);
-                ImGui.SliderInt("Heal Others", ref _settings.HealOthersAt, 0, 100);
+                ImGui.SliderInt("Heal Others At", ref _settings.HealOthersAt, 0, 100);
+                if (ImGui.IsItemHovered()) SafeImGui.SetTooltip("A member's health under this %: Heal Other. 0 = never.");
                 ImGui.SetNextItemWidth(120);
-                ImGui.SliderInt("Re-stam Others", ref _settings.RestamOthersAt, 0, 100);
+                ImGui.SliderInt("Re-stam Others At", ref _settings.RestamOthersAt, 0, 100);
+                if (ImGui.IsItemHovered()) SafeImGui.SetTooltip("A member's stamina under this %: Revitalize Other. 0 = never.");
                 ImGui.SetNextItemWidth(120);
-                ImGui.SliderInt("Infuse Others", ref _settings.InfuseOthersAt, 0, 100);
+                ImGui.SliderInt("Infuse Others At", ref _settings.InfuseOthersAt, 0, 100);
+                if (ImGui.IsItemHovered()) SafeImGui.SetTooltip("A member's mana under this %: Infuse Mana Other. 0 = never.");
+                ImGui.SetNextItemWidth(120);
+                ImGui.SliderInt("Infuse Only Over Own Mana", ref _settings.InfuseOthersMinOwnMana, 0, 100);
+                if (ImGui.IsItemHovered()) SafeImGui.SetTooltip("Infuse Mana Other gives away a quarter of your mana: only while yours is over this %.");
+                ImGui.SetNextItemWidth(120);
+                ImGui.SliderInt("Heal Others Range (m)", ref _settings.HealOthersRange, 1, 200);
+                if (ImGui.IsItemHovered()) SafeImGui.SetTooltip("A member further than this, or out of sight, is left alone.");
+                ImGui.SetNextItemWidth(120);
+                ImGui.SliderInt("Heal Others Top Off To", ref _settings.HealOthersTo, 0, 100);
+                if (ImGui.IsItemHovered()) SafeImGui.SetTooltip("Top off: once a member's health dipped under Heal Others At and was healed, keep healing\nthat member until health reaches this %. 0, or not above Heal Others At = off (one heal per dip).");
+                ImGui.SetNextItemWidth(120);
+                ImGui.SliderInt("Re-stam Others Top Off To", ref _settings.RestamOthersTo, 0, 100);
+                if (ImGui.IsItemHovered()) SafeImGui.SetTooltip("Top off: keep Revitalize Other going on a member who dipped under Re-stam Others At\nuntil stamina reaches this %. 0, or not above the line = off.");
+                ImGui.SetNextItemWidth(120);
+                ImGui.SliderInt("Infuse Others Top Off To", ref _settings.InfuseOthersTo, 0, 100);
+                if (ImGui.IsItemHovered()) SafeImGui.SetTooltip("Top off: keep Infuse Mana Other going on a member who dipped under Infuse Others At\nuntil mana reaches this %. 0, or not above the line = off.");
                 break;
 
             case "Melee Combat":
@@ -620,11 +753,35 @@ internal sealed class LegacyAdvancedSettingsUi
                     ImGui.SetTooltip("A target at or under this health is finished with the weapon in hand\n" +
                                      "(same kind of weapon only). A swap under way always completes. 0 = off.");
                 ImGui.SetNextItemWidth(150);
+                ImGui.SliderInt("Weapon Swaps Per Minute", ref _settings.WeaponSwapsPerMinute, 0, 30);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Past this many, it keeps the weapon in hand. 0 = no limit.");
+                ImGui.SetNextItemWidth(150);
                 ImGui.SliderInt("Weakness Swap Min Gain %", ref _settings.WeaponSwapMinGainPct, 0, 200);
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip("Auto (weakness) picks only: swap to another element only when it does at least this\n" +
                                      "much more damage than the weapon in hand. A launcher swap with other ammo costs about 4 s.\n" +
                                      "Damage tab, slayer and Monsters rule picks always swap. 0 = off.");
+                ImGui.Checkbox("Slayer Must Match Element", ref _settings.SlayerMatchesElement);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("A slayer of the monster is used only when its element is the one wanted: the Monsters\n" +
+                                     "rule's damage type, else the weakest element a listed weapon has. With no slayer of it,\n" +
+                                     "the weapon of that element. A slayer of another element only when no weapon of that\n" +
+                                     "element exists. Off: a slayer is always used first. Default off.");
+
+                ImGui.Spacing();
+                ImGui.Text("Debuffs With a Weapon");
+                ImGui.Checkbox("Swap to a wand for debuffs", ref _settings.DebuffWithWandInMelee);
+                if (ImGui.IsItemHovered())
+                    SafeImGui.SetTooltip(LegacyUiSettings.DebuffWithWandInMeleeTip);
+                if (_settings.DebuffWithWandInMelee)
+                {
+                    ImGui.Indent();
+                    ImGui.Checkbox("Not while a monster is hitting you", ref _settings.DebuffWandSkipWhenHit);
+                    if (ImGui.IsItemHovered())
+                        SafeImGui.SetTooltip(LegacyUiSettings.DebuffWandSkipWhenHitTip);
+                    ImGui.Unindent();
+                }
 
                 ImGui.Separator();
                 ImGui.Spacing();
@@ -636,6 +793,14 @@ internal sealed class LegacyAdvancedSettingsUi
                 ImGui.Checkbox("Summon Pets", ref _settings.SummonPets);
                 ImGui.SetNextItemWidth(120);
                 ImGui.InputInt("Pet Min Monsters", ref _settings.PetMinMonsters);
+                ImGui.SetNextItemWidth(120);
+                if (ImGui.InputInt("Pet Refill At Charges", ref _settings.PetRefillAtCharges))
+                    _settings.PetRefillAtCharges = Math.Clamp(_settings.PetRefillAtCharges, 0, 999);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Refill an essence with an Encapsulated Spirit once it holds this many charges or fewer.\n0 = only when it is empty.");
+                ImGui.Checkbox("Pet Refill While Manual", ref _settings.PetRefillWhileManual);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Keep refilling the listed essences while the bot is off, only when the character is idle. Never summons.");
                 break;
 
             case "Spell Combat":
@@ -672,10 +837,12 @@ internal sealed class LegacyAdvancedSettingsUi
                 ImGui.Checkbox("HP Failsafe Recall", ref _settings.HpFailsafeRecall);
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip(
-                        "At or under Emergency Heal At with heals failing: break the\n" +
-                        "stuck cast with a jump and heal again; if that fails too,\n" +
-                        "recall to the lifestone. Off by default; only a character that\n" +
-                        "can heal (a heal spell, kit or potion) is ever recalled.");
+                        "At or under Emergency Heal At with no heal landing for 5 s:\n" +
+                        "break the stuck cast with a jump and cast Lifestone Recall at\n" +
+                        "once (the spell, not /ls). The macro waits while it casts and\n" +
+                        "comes back on if the recall can't go. Needs the spell and its\n" +
+                        "mana; only a character that can heal (a heal spell, kit or\n" +
+                        "potion) is ever recalled. Off: the jump only, after 7.5 s.");
 
                 ImGui.SetNextItemWidth(180);
                 ImGui.SliderInt("Attack Spell Delay (ms)", ref _settings.AttackSpellIntervalMs, 0, 5000);
@@ -688,6 +855,17 @@ internal sealed class LegacyAdvancedSettingsUi
 
                 ImGui.Spacing();
                 ImGui.Checkbox("Cast Dispel Self", ref _settings.CastDispelSelf);
+                ImGui.Checkbox("Auto Fellowship Management", ref _settings.AutoFellowMgmt);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("VTank's Auto Fellow Mgmt., saved with the profile. Metas read it (AutoFellowMgmt).");
+                if (_settings.AutoFellowMgmt)
+                {
+                    ImGui.Indent();
+                    ImGui.Checkbox("Open fellowship on create", ref _settings.OpenFellowOnCreate);
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip(OpenFellowOnCreateTip);
+                    ImGui.Unindent();
+                }
 
                 ImGui.Spacing();
                 ImGui.Text("Ring Spell Override");
@@ -764,7 +942,22 @@ internal sealed class LegacyAdvancedSettingsUi
                     ImGui.SetTooltip("Which monster to attack, among those of the highest priority inside Monster Range.\nLeast turning: the one needing the smallest turn to face. Unknown health counts as full.");
                 ImGui.Checkbox("Target Lock", ref _settings.TargetLock);
                 if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip("On: keeps the target it picked until it dies, leaves Monster Range, or a higher-priority monster shows up.\nOff: switches whenever another monster is clearly better by the Targeting rule.");
+                    ImGui.SetTooltip("On: keeps the target it picked until it dies or leaves Monster Range, even when a higher-priority monster shows up.\nWith Targeting on Closest, a monster that reaches you (within 5 yd) takes over from a target more than 6.5 m off.\nOff: a higher-priority monster in range takes over at once, and it switches whenever another monster is clearly better by the Targeting rule.");
+                ImGui.Checkbox("Fight the monster I select", ref _settings.FightSelectedTarget);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(LegacyUiSettings.FightSelectedTargetTip);
+                ImGui.Checkbox("Melee through walls", ref _settings.MeleeThroughWalls);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(LegacyUiSettings.MeleeThroughWallsTip);
+                ImGui.Checkbox("Debuff every monster in range before attacking", ref _settings.DebuffAllBeforeAttacking);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(LegacyUiSettings.DebuffAllBeforeAttackingTip);
+                ImGui.Checkbox("Debuffs only (no attack spells)", ref _settings.DebuffsOnly);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(LegacyUiSettings.DebuffsOnlyTip);
+                ImGui.Checkbox("Vulned monsters first", ref _settings.VulnedFirst);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(LegacyUiSettings.VulnedFirstTip);
 
                 ImGui.Spacing();
                 ImGui.Text("Corpse Acquisition (Yards)");
@@ -773,10 +966,15 @@ internal sealed class LegacyAdvancedSettingsUi
                 ImGui.InputDouble("Corpse Max (yd)", ref _settings.CorpseApproachRangeMax, 0.5, 1.0, "%.1f");
                 ImGui.SetNextItemWidth(180);
                 ImGui.InputDouble("Corpse Min (yd)", ref _settings.CorpseApproachRangeMin, 0.5, 1.0, "%.1f");
+                ImGui.Checkbox("Walk to Corpse Min before opening", ref _settings.WalkToCorpseMin);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(LegacyUiSettings.WalkToCorpseMinTip);
                 break;
 
             case "Navigation":
                 ImGui.Checkbox("Boost Nav Priority", ref _settings.BoostNavPriority);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("While a nav route runs (a loaded route or a follow), RynthAi only follows it: no hunting, no looting, no fighting back. With no route, at the end of a Once route, or during Outdoor Hunt it hunts and loots as usual. Buffing and healing always run.");
                 ImGui.SetNextItemWidth(120);
                 ImGui.InputFloat("Nav point reach (yd)", ref _settings.FollowNavMin, 0.1f, 1.0f, "%.1f");
                 _settings.FollowNavMin = LegacyUiSettings.ClampFollowNavMin(_settings.FollowNavMin);
@@ -785,6 +983,10 @@ internal sealed class LegacyAdvancedSettingsUi
 
                 ImGui.Spacing();
                 ImGui.Text("Nav Marker Display");
+                ImGui.SetNextItemWidth(120);
+                ImGui.Combo("Ring Style", ref _settings.NavRingStyle, NavRingStyleNames, NavRingStyleNames.Length);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Flat: thin rings lying on the floor, the same in every client. Band: the client's own ring.");
                 ImGui.SetNextItemWidth(120);
                 ImGui.SliderFloat("Ring Thickness", ref _settings.NavRingThickness, 1.0f, 16.0f, "%.0f");
                 ImGui.SetNextItemWidth(120);
@@ -826,7 +1028,24 @@ internal sealed class LegacyAdvancedSettingsUi
 
                     ImGui.Checkbox("Auto-Unlock Doors", ref _settings.AutoUnlockDoors);
                     if (ImGui.IsItemHovered())
-                        ImGui.SetTooltip("If a door is locked, try to use a lockpick from your Consumable Items list.");
+                        ImGui.SetTooltip("If a door is locked, try the keys you carry first (up to 4, one at a time), then a lockpick from your Consumable Items list.");
+                }
+
+                ImGui.Spacing();
+                ImGui.Separator();
+                ImGui.Text("Use When Passing");
+
+                ImGui.SetNextItemWidth(240);
+                ImGui.InputTextWithHint("Objects##navuse", "e.g. Crystal, Lever", ref _settings.NavUseNames, 256);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("While a nav route runs, an object with one of these names (the whole name, any case; separate names with commas) within reach is used once: the route stops, waits up to 4 s for the use, then goes on. The same object is used again only after a minute. Empty = off.\nFor Crystalline dungeons' Crystals, levers and switches.");
+                if (!string.IsNullOrWhiteSpace(_settings.NavUseNames))
+                {
+                    ImGui.SetNextItemWidth(80);
+                    ImGui.InputFloat("Use Reach (yd)", ref _settings.NavUseReachYards, 0.5f, 1f, "%.1f");
+                    _settings.NavUseReachYards = NavUseWhenPassing.ClampReach(_settings.NavUseReachYards);
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip("How close a listed object must be (and about the same height) to be used.");
                 }
 
                 ImGui.Spacing();
@@ -921,6 +1140,26 @@ internal sealed class LegacyAdvancedSettingsUi
             case "Buffing":
                 ImGui.Checkbox("Enable Buffing", ref _settings.EnableBuffing);
                 ImGui.Checkbox("Rebuff When Idle", ref _settings.RebuffWhenIdle);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(
+                        "Top buffs off early between fights. When the bot is idle (no target, no\n" +
+                        "monster within Monster Range, no corpse to loot), it rebuffs as soon as a\n" +
+                        "buff has 'Rebuff With' + 'Idle Margin' left, instead of waiting for\n" +
+                        "'Rebuff With'. So fewer buffs run out in the next fight.\n" +
+                        "It never stops a rebuff: a buff under 'Rebuff With' (or dispelled) is\n" +
+                        "recast as always, in a fight too. An early top-off never starts in a\n" +
+                        "fight, and one under way stops when a fight starts.");
+                if (_settings.RebuffWhenIdle)
+                {
+                    ImGui.SetNextItemWidth(180);
+                    ImGui.SliderInt("Idle Margin (minutes)", ref _settings.RebuffIdleMarginMinutes, 0, 60);
+                    if (_settings.RebuffIdleMarginMinutes < 0) _settings.RebuffIdleMarginMinutes = 0;
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip(
+                            "How much earlier than 'Rebuff With' an idle top-off may start.\n" +
+                            "Default 2: with 'Rebuff With' 300 s, an idle bot rebuffs at 7 minutes\n" +
+                            "left instead of 5. 0 = Rebuff When Idle adds nothing.");
+                }
 
                 ImGui.Spacing();
                 ImGui.SetNextItemWidth(180);
@@ -955,6 +1194,13 @@ internal sealed class LegacyAdvancedSettingsUi
                         "without waiting for the cast's recoil animation to end.\n" +
                         "A refused cast turns it off for the rest of that buff pass.\n" +
                         "On by default. Off = every buff waits for the animation.");
+                ImGui.Checkbox("Recast dispelled buffs in a fight", ref _settings.RecastDispelledInFight);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(
+                        "On: a buff a monster dispels is recast at once, fight or not.\n" +
+                        "Off: it waits until no monster is within Monster Range (a melee character\n" +
+                        "doesn't put its weapon away mid-fight for it). A buff at 'Rebuff With'\n" +
+                        "still goes in the fight, and takes the dispelled one along. On by default.");
                 ImGui.Checkbox("Skip buffs this character can't use", ref _settings.SkipUnusableBuffs);
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip(
@@ -966,6 +1212,16 @@ internal sealed class LegacyAdvancedSettingsUi
                 string skipped = _buffSkips?.Invoke() ?? "";
                 if (_settings.SkipUnusableBuffs && skipped.Length > 0)
                     SafeImGui.TextWrapped("Skipping: " + skipped);
+                ImGui.Checkbox("Use fellowship buffs in a fellowship", ref _settings.UseFellowshipBuffs);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(
+                        "In a fellowship, a buff with a fellowship version casts that version instead\n" +
+                        "(the Conclave attributes, the Clutch defenses, the Chants masteries, the Wards,\n" +
+                        "the Winds, the Endless Well), so every member gets it. Never a lower level than\n" +
+                        "the self buff it replaces. Solo it never applies. Off by default.");
+                ImGui.Checkbox("Buff with the best melee-defense wand", ref _settings.BuffWandPrefersDefense);
+                if (ImGui.IsItemHovered())
+                    SafeImGui.SetTooltip(LegacyUiSettings.BuffWandPrefersDefenseTip);
 
                 ImGui.Spacing();
                 if (ImGui.Button("Force Buff##forceBuff") && _forceBuff != null) _forceBuff();
@@ -1001,6 +1257,13 @@ internal sealed class LegacyAdvancedSettingsUi
                     }
                     ImGui.EndTable();
                 }
+                ImGui.Checkbox("Buff the shield", ref _settings.BuffShield);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(
+                        "Cast the ticked Impenetrability and Banes on your shield too, after\n" +
+                        "the armor, renewed with it. The shield is the one in the Items list\n" +
+                        "(Shield) that you wear: buffing puts it in a pack for the wand, so it\n" +
+                        "is buffed there. On by default. No shield listed: nothing changes.");
 
                 ImGui.Spacing();
                 ImGui.Separator();
@@ -1028,21 +1291,70 @@ internal sealed class LegacyAdvancedSettingsUi
                 ImGui.InputInt("Level 7##Buff", ref _settings.BuffMinSkillLevelTier7);
                 ImGui.SetNextItemWidth(120);
                 ImGui.InputInt("Level 8##Buff", ref _settings.BuffMinSkillLevelTier8);
+
+                RenderBuffBot();
                 break;
 
             case "Looting":
+                // The loot profile picker first (the dashboard's LOOT list, the same switch), then Loot
+                // Mode, which decides whether that profile is used at all.
+                string[]? lootFiles = LootProfiles?.Invoke();
+                if (lootFiles != null && lootFiles.Length > 0 && SelectLootProfile != null)
+                {
+                    int lootIdx = Math.Clamp(_settings.LootProfileIdx, 0, lootFiles.Length - 1);
+                    ImGui.SetNextItemWidth(240);
+                    if (ImGui.Combo("Loot Profile", ref lootIdx, lootFiles, lootFiles.Length) && lootIdx != _settings.LootProfileIdx)
+                        SelectLootProfile(lootIdx);
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip(Loot.LootModes.IsRares(_settings.LootMode)
+                            ? "The loot profile. Not used while Loot Mode is Rares and needed mana stones only."
+                            : "The loot profile: what corpses, chests and ground items give up.\n" +
+                              "The same list as the dashboard's Loaded files (LOOT) and the Mini Remote's Loot row.");
+                }
                 ImGui.Checkbox("Enable Looting", ref _settings.EnableLooting);
+                _settings.LootMode = Loot.LootModes.Clamp(_settings.LootMode);
+                ImGui.SetNextItemWidth(240);
+                ImGui.Combo("Loot Mode", ref _settings.LootMode, Loot.LootModes.Labels, Loot.LootModes.Labels.Length);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Profile: the loot profile picked on the dashboard (LOOT), with RynthAi's built-in keeps.\n" +
+                                     "Rares and needed mana stones only: the loot profile is not used. Every rare is looted, and\n" +
+                                     "mana stones while you have fewer than the Items panel's keep count (Mana Stone Tapping);\n" +
+                                     "nothing else (no salvage, no Learn Unknown Spells, no Mana Tap). Recover My Corpse still works.\n" +
+                                     "Also /ra loot mode profile|rares, and the meta setting LootMode (0 or 1).");
                 ImGui.Checkbox("Boost Loot Priority", ref _settings.BoostLootPriority);
-                // "Loot Only Rare Corpses" is hidden: nothing reads LootOnlyRareCorpses.
+                ImGui.Checkbox("Loot Only Rare Corpses", ref _settings.LootOnlyRareCorpses);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Only a corpse that generated a rare is opened (its description says \"This corpse\n" +
+                                     "generated a rare item!\"); every other corpse is left closed, for rare farming.\n" +
+                                     "With Loot Mode \"Rares and needed mana stones only\" the rare is all it takes.\n" +
+                                     "Your own corpse (Recover My Corpse) is always recovered.");
                 ImGui.Checkbox("Learn Unknown Spells", ref _settings.ReadUnknownScrolls);
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip("Loots scrolls of spells you don't know and can learn (magic school trained or\nspecialized, skill high enough), and reads them when it's safe. Scrolls already\nin your pack are read too.");
-                ImGui.Checkbox("Jump When Looting", ref _settings.LootJumpEnabled);
-                if (_settings.LootJumpEnabled)
+                ImGui.Checkbox("Pickup with macro off", ref _settings.LootChestsMacroOff);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("A chest you open is looted by the loaded loot profile\neven with the macro or Looting off.\n" +
+                                     "If the game closes it before that's done because the character\nstepped out of its reach, it is opened once more. A chest you\nclose yourself, or leave for another, is not.");
+                if (_settings.LootChestsMacroOff)
                 {
-                    ImGui.SetNextItemWidth(120);
-                    ImGui.SliderInt("Jump Height", ref _settings.LootJumpHeight, 1, 100);
+                    ImGui.Indent();
+                    ImGui.Checkbox("Leave the chest open", ref _settings.LootChestsMacroOffLeaveOpen);
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip("When the pickup is done the chest stays open and chat says what was taken,\n" +
+                                         "so you can check it and take anything your profile missed. Untick it and\n" +
+                                         "RynthAi closes the chest when it's done (some chests lock again on close).\n" +
+                                         "A chest it took nothing from is always left open.");
+                    ImGui.Unindent();
                 }
+                ImGui.Checkbox("Loot Nearby Chests", ref _settings.LootNearbyChests);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(NearbyChestsTooltip);
+                ImGui.Checkbox("Jump When Looting", ref _settings.LootJumpEnabled);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Hop (the keyboard jump) just before each pickup, so the server skips the\n" +
+                                     "bend-down (ACE servers). The hop has a fixed height. Attacks and heals wait\n" +
+                                     "for the landing (the server refuses them in the air), so there is no hop\n" +
+                                     "with monsters near or health under Heal At.");
 
                 ImGui.Spacing();
                 ImGui.Text("Corpse Ownership");
@@ -1059,6 +1371,7 @@ internal sealed class LegacyAdvancedSettingsUi
                     _settings.ItemInfoSettings.ShowWindow = !_settings.ItemInfoSettings.ShowWindow;
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip("Open the RynthAi Item Info window (fields, ratings, click trigger, layout).");
+                LegacyItemInfoUi.RenderLootChat(_settings.ItemInfoSettings, "##advLoot");
                 ImGui.Checkbox("Travel Back To My Corpse", ref _settings.TravelToOwnCorpse);
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip("After a death, travel back to where you died with RynthNav (outdoors only),\nfighting on the way, recover the corpse, then carry on. Needs the macro running.");
@@ -1066,7 +1379,18 @@ internal sealed class LegacyAdvancedSettingsUi
                 ImGui.Spacing();
                 ImGui.Text("Inventory Management");
                 ImGui.Checkbox("Enable Autostack", ref _settings.EnableAutostack);
-                ImGui.Checkbox("Enable Autocram", ref _settings.EnableAutocram);
+                ImGui.BeginDisabled(_settings.AutoSortOn);
+                bool cramShown2 = _settings.EnableAutocram && !_settings.AutoSortOn;
+                if (ImGui.Checkbox("Enable Autocram", ref cramShown2)) _settings.EnableAutocram = cramShown2;
+                ImGui.EndDisabled();
+                if (_settings.AutoSortOn && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                    ImGui.SetTooltip("Off while RynthSort's auto-sort is on: RynthSort keeps your packs sorted, and the two fight.");
+                ImGui.Checkbox("Unbox Aetheria When Idle", ref _settings.UnboxAetheriaWhenIdle);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("With the macro on and nothing to fight or loot, uses an Aetheria Mana Stone on each\n" +
+                                     "Coalesced Aetheria in your pack, one at a time, to reveal its sigil. The server puts\n" +
+                                     "you in peace mode for the clap; combat takes its stance again for the next fight.\n" +
+                                     "The stone isn't used up. Also /ra aetheria unbox | status.");
                 ImGui.Checkbox("Combine Salvage Bags", ref _settings.EnableCombineSalvage);
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip("After the salvage queue empties, move same-name bags together so the server merges them.");
@@ -1076,6 +1400,9 @@ internal sealed class LegacyAdvancedSettingsUi
                 ImGui.Checkbox("Salvage Without The Panel", ref _settings.SalvageWithoutPanel);
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip("Salvage (and combine bags) by sending the salvage request to the server directly: AC's salvage panel never opens. A request that changes nothing is tried once through the panel. Needs an engine with plugin API v82.");
+                ImGui.Checkbox("Loot Salvage Without A UST", ref _settings.LootSalvageWithoutUst);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("With no UST (salvaging tool) in your pack, still take items only a Salvage rule wants and keep them in the pack, for a character that salvages elsewhere. Off: they stay on the corpse.");
 
                 ImGui.Spacing();
                 ImGui.Separator();

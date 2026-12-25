@@ -11,7 +11,7 @@ using RynthCore.Install;
 
 namespace RynthCore.Plugin.RynthAi.Meta;
 
-internal sealed class MetaManager
+internal sealed partial class MetaManager
 {
     private readonly LegacyUiSettings _settings;
     private readonly RynthCoreHost _host;
@@ -31,16 +31,16 @@ internal sealed class MetaManager
 
     // ── State tracking ───────────────────────────────────────────────────────
     private string _lastState = "";
-    private DateTime _stateStartTime = DateTime.Now;
+    private DateTime _stateStartTime = RynthClock.Now;
 
     /// <summary>Wall clock for seconds-in-state, the watchdog and the chat window. Tests swap it
     /// for a fake clock; the plugin never changes it.</summary>
-    internal Func<DateTime> Clock { get; set; } = static () => DateTime.Now;
+    internal Func<DateTime> Clock { get; set; } = static () => RynthClock.Now;
     private bool _lastMacroRunning;
     // PSecsInStateGE's clock: seconds spent in the current state. Restarts when the meta moves to
     // a different state or a meta is loaded; keeps running over a macro stop/start and a SetState
     // to the same state; pauses while the state has Called another and resumes on the Return.
-    private DateTime _statePStartTime = DateTime.Now;
+    private DateTime _statePStartTime = RynthClock.Now;
     // Seconds the calling state had on its P clock, one entry per _stateStack entry (null when the
     // Return goes to a different state than the one that called).
     private readonly Stack<double?> _statePPaused = new();
@@ -76,6 +76,22 @@ internal sealed class MetaManager
     private long _evalChatSeq;       // newest chat line its condition matched
     private Match? _lastChatMatch;
 
+    // ── Macro stop/start replay ──────────────────────────────────────────────
+    // Starting the macro re-arms every rule of the state it is in (so a meta puts back a
+    // route the player changed or cleared while it was stopped). The rules that had already
+    // fired in that state before the stop "replay" when they fire again. A replayed nav load
+    // (EmbedNav, /vt nav load, /ra nav load) of the route that is still loaded and unchanged
+    // keeps the route where it was: its waypoint, a Linear route's direction, a finished
+    // Once route finished; a replayed "/ra nav restart" is skipped. Reloading here restarted
+    // Once routes on every stop/start (2026-10-28). Cleared by the next real state entry; a
+    // rule that first fires after the start is not a replay, and its nav load starts the
+    // route fresh as before.
+    private readonly HashSet<MetaRule> _replayRules = new(ReferenceEqualityComparer.Instance);
+    private bool _replaying;   // the action running now belongs to a replayed rule
+
+    /// <summary>Where a meta's nav names are looked for as .nav files. Tests point it at a scratch folder.</summary>
+    internal string NavFolder { get; set; } = Path.Combine(RynthCore.Install.RynthInstallPaths.RynthAiDir, "NavProfiles");
+
     // ── Call stack (CallMetaState / ReturnFromCall) ──────────────────────────
     private readonly Stack<string> _stateStack = new();
 
@@ -85,9 +101,32 @@ internal sealed class MetaManager
     /// </summary>
     private void PushCall(string returnState)
     {
+        if (_stateStack.Count >= MaxCallDepth) DropOldestCall();
         _stateStack.Push(returnState);
         bool backHere = string.Equals(returnState, _settings.CurrentState, StringComparison.OrdinalIgnoreCase);
         _statePPaused.Push(backHere ? (Clock() - _statePStartTime).TotalSeconds : null);
+    }
+
+    /// <summary>
+    /// The most calls kept: a meta whose called states go on with Set Meta State instead of Return
+    /// grew the stack for as long as the macro ran. Past it the oldest is dropped, with one warning.
+    /// </summary>
+    internal const int MaxCallDepth = 1000;
+    private bool _callDepthWarned;
+
+    private void DropOldestCall()
+    {
+        string[] states = _stateStack.ToArray();      // newest first
+        double?[] paused = _statePPaused.ToArray();
+        _stateStack.Clear();
+        _statePPaused.Clear();
+        for (int i = Math.Min(states.Length, MaxCallDepth - 1) - 1; i >= 0; i--) _stateStack.Push(states[i]);
+        for (int i = Math.Min(paused.Length, MaxCallDepth - 1) - 1; i >= 0; i--) _statePPaused.Push(paused[i]);
+        if (_callDepthWarned) return;
+        _callDepthWarned = true;
+        string msg = $"[RynthAi] Meta: {MaxCallDepth} calls without a Return (state '{_settings.CurrentState}'). The oldest are dropped; does a called state end with Set Meta State instead of Return?";
+        _host.Log(msg);
+        _host.WriteToChat(msg, 2);
     }
 
     // ── Watchdog ─────────────────────────────────────────────────────────────
@@ -135,6 +174,16 @@ internal sealed class MetaManager
 
     public void SetMtCommandHandler(Func<string, bool> handler) => _mtCommandHandler = handler;
     public void SetRaCommandHandler(Action<string> handler) => _raCommandHandler = handler;
+
+    private CommandReply? _reply;
+
+    /// <summary>What /vt commands say back (CommandReply.cs). The plugin hands over its own, so a /vt
+    /// line answers like every other command; on its own (tests) a meta's action is the "sent by a meta" test.</summary>
+    internal CommandReply Reply
+    {
+        get => _reply ??= new CommandReply((text, color) => _host.WriteToChat(text, color), line => _host.Log(line), () => IsExecutingAction);
+        set => _reply = value;
+    }
 
     /// <summary>Embedded Nav Route's "Patrol" (any case): the dungeon patrol instead of a route,
     /// unless the meta or NavProfiles has a route by that name.</summary>
@@ -188,6 +237,60 @@ internal sealed class MetaManager
         if (_expressions != null) _expressions.CorpseOpenedByMe = check;
     }
 
+    // Combat's target count for ratargetcount[] (the last scan's candidates).
+    private Func<int>? _combatTargetCount;
+    public void SetCombatTargetCount(Func<int>? count)
+    {
+        _combatTargetCount = count;
+        if (_expressions != null) _expressions.CombatTargetCount = count;
+    }
+
+    // Combat's ghosts (GhostTracker: monsters the server no longer has for us), left out of the
+    // monster-distance conditions like the combat scan leaves them out.
+    private Func<int, bool>? _isGhostMonster;
+    public void SetGhostCheck(Func<int, bool>? isGhost) => _isGhostMonster = isGhost;
+
+    /// <summary>
+    /// A monster the monster-distance conditions count: alive or not yet known (no health update),
+    /// attackable, not a ghost. ACE sends a monster's health only once it is selected, appraised or
+    /// hit, so most monsters nearby have none; skipping those (2026-04-17 to 11-19) made "no monsters
+    /// within 30" hold the moment the last monster fought died, with others standing 7 m away
+    /// (R-20261119-123029-4bd1: a meta's clear-the-site state left and turned combat off). The combat
+    /// scan and Monster Priority Count have always counted them.
+    /// </summary>
+    private bool CountsAsLiveMonster(WorldObjectCache cache, WorldObject obj)
+    {
+        if (cache.GetHealthRatio(obj.Id) == 0f) return false;   // dead, pending reclassification
+        if (_host.HasObjectIsAttackable && !_host.ObjectIsAttackable(unchecked((uint)obj.Id))) return false;
+        return _isGhostMonster?.Invoke(obj.Id) != true;
+    }
+
+    // The last chest looted to the end, for ralastchestlooted[].
+    private Func<uint>? _lastChestLooted;
+    public void SetLastChestLooted(Func<uint>? lastChest)
+    {
+        _lastChestLooted = lastChest;
+        if (_expressions != null) _expressions.LastChestLooted = lastChest;
+    }
+
+    // The dungeon explore's state and rooms, for radunexplore[] / radunexplorerooms[] / radunexplorevisited[].
+    private Func<(int State, int Rooms, int Visited)>? _dunExploreStatus;
+    private Func<string>? _dunExploreInfo;
+    public void SetDunExploreStatus(Func<(int State, int Rooms, int Visited)>? status, Func<string>? info = null)
+    {
+        _dunExploreStatus = status;
+        _dunExploreInfo = info;
+        if (_expressions != null) { _expressions.DunExploreStatus = status; _expressions.DunExploreInfo = info; }
+    }
+
+    // actiontrygiveprofile[]'s give run in RynthAi's give queue (RynthAiCommands.StartMetaProfileGive).
+    private Func<string, uint, Func<IReadOnlyList<uint>?>, int>? _profileGive;
+    public void SetProfileGive(Func<string, uint, Func<IReadOnlyList<uint>?>, int>? give)
+    {
+        _profileGive = give;
+        if (_expressions != null) _expressions.ProfileGive = give;
+    }
+
     public void SetPlayerId(uint id)
     {
         _playerId = id;
@@ -228,6 +331,73 @@ internal sealed class MetaManager
             ? 0
             : FindNearestWaypoint(route);
 
+    /// <summary>
+    /// A replayed nav load (see <see cref="_replayRules"/>): true, and nothing reloaded, when
+    /// <paramref name="path"/> is the route loaded now and it still has the points of its source
+    /// <paramref name="source"/> (not edited, reversed or swapped for another since). The route
+    /// keeps its waypoint and a Linear route its direction (the engine sees the same route
+    /// object); nav is switched on as the load would, except for a finished Once route, which
+    /// stays finished. False: the caller loads the route fresh, as before.
+    /// </summary>
+    private bool KeepRunningRoute(string path, NavRouteParser source, string what)
+    {
+        var cur = _settings.CurrentRoute;
+        if (cur == null || cur.Points.Count == 0 || source.Points.Count == 0) return false;
+        if (!SameNavPath(_settings.CurrentNavPath, path)) return false;
+        if (!SameLines(cur.ToLines(), source.ToLines())) return false;
+
+        bool finished = _settings.NavRouteFinished();
+        if (!finished) _settings.EnableNavigation = true;
+        RynthLog.Write(LogCat.Meta, finished
+            ? $"[Meta] {what}: the macro started again on the same route, which is finished - it stays finished (/ra nav restart re-runs it)"
+            : $"[Meta] {what}: the macro started again on the same route - it carries on at [{_settings.ActiveNavIndex}] instead of starting over");
+        return true;
+    }
+
+    /// <summary>A replayed "/vt nav load" or "/ra nav load" of the .nav file that is still the loaded, unchanged route.</summary>
+    private bool KeepRunningNavFile(string rawName)
+    {
+        string name = NewProfileFiles.Tidy(rawName, NewProfileFiles.NavExtensions, out _);
+        if (NewProfileFiles.Validate(name) != null) return false;
+        string path = Path.Combine(NavFolder, name + ".nav");
+        if (!File.Exists(path)) return false;
+        return KeepRunningRoute(path, NavRouteParser.Load(path), $"nav load '{name}'");
+    }
+
+    /// <summary>
+    /// A replayed /ra nav command that would start the route over: "/ra nav load" of the running,
+    /// unchanged route, or "/ra nav restart". True: skipped, the nav stays where it was.
+    /// </summary>
+    private bool SkipReplayedNavCommand(string cmd)
+    {
+        string[] parts = cmd.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 3 || !parts[1].Equals("nav", StringComparison.OrdinalIgnoreCase)) return false;
+        if (parts[2].Equals("restart", StringComparison.OrdinalIgnoreCase))
+        {
+            RynthLog.Write(LogCat.Meta, "[Meta] /ra nav restart: not run again for the macro start (it ran when the rule first fired)");
+            return true;
+        }
+        return parts[2].Equals("load", StringComparison.OrdinalIgnoreCase) && parts.Length >= 4
+            && KeepRunningNavFile(string.Join(" ", parts, 3, parts.Length - 3));
+    }
+
+    private static bool SameNavPath(string? a, string? b)
+    {
+        if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
+        if (string.Equals(a, b, StringComparison.OrdinalIgnoreCase)) return true;
+        if (a.StartsWith('<') || b.StartsWith('<')) return false;   // "<embedded:...>" is not a file
+        try { return string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase); }
+        catch { return false; }
+    }
+
+    private static bool SameLines(List<string> a, List<string> b)
+    {
+        if (a.Count != b.Count) return false;
+        for (int i = 0; i < a.Count; i++)
+            if (!string.Equals(a[i], b[i], StringComparison.Ordinal)) return false;
+        return true;
+    }
+
     public ExpressionEngine Expressions => _expressions ??= CreateExpressionEngine();
 
     private ExpressionEngine CreateExpressionEngine()
@@ -241,6 +411,12 @@ internal sealed class MetaManager
         engine.SetCreatureStore(_creatureStore);
         engine.SetKillClock(_killClock);
         engine.CorpseOpenedByMe = _corpseOpenedByMe;
+        engine.CombatTargetCount = _combatTargetCount;
+        engine.LastChestLooted = _lastChestLooted;
+        engine.DunExploreStatus = _dunExploreStatus;
+        engine.DunExploreInfo = _dunExploreInfo;
+        engine.ProfileGive = _profileGive;
+        engine.BuffsDue = sec => _buffManager?.CountBuffsDue(sec) ?? -1;   // the buff manager may come later
         // vtsetsetting[] / vtgetsetting[] take VTank names and units, as '/vt opt set|get' does.
         engine.VtOptionSetter = TrySetVtOption;
         engine.VtOptionGetter = GetVtOption;
@@ -303,7 +479,10 @@ internal sealed class MetaManager
         // Macro just started — force reset so rules re-evaluate even if state
         // name matches where we stopped. Otherwise HasFired stays latched across
         // a stop/start cycle and IF:Always rules like EmbedNav never re-fire.
-        if (!_lastMacroRunning)
+        // The rules that had already fired replay (see _replayRules): a replayed nav
+        // load of the route still running keeps its place instead of starting it over.
+        bool macroStarted = !_lastMacroRunning;
+        if (macroStarted)
             _settings.ForceStateReset = true;
         _lastMacroRunning = true;
 
@@ -334,9 +513,21 @@ internal sealed class MetaManager
                 _statePStartTime = _statePResume is double resumed ? Clock().AddSeconds(-resumed) : Clock();
             _statePResume = null;
             _settings.ForceStateReset = false;
+            // A bare stop/start (no state entry, no meta load pending) replays the rules that
+            // had fired; any other reset is a real state entry and nothing is a replay.
+            bool replay = macroStarted && !realStateEntry && !metaReloaded;
             lock (_settings.MetaRulesLock)
-                foreach (var r in _settings.MetaRules) r.HasFired = false;
+            {
+                _replayRules.Clear();
+                foreach (var r in _settings.MetaRules)
+                {
+                    if (replay && r.HasFired) _replayRules.Add(r);
+                    r.HasFired = false;
+                }
+            }
         }
+        else if (stateChanged)
+            _replayRules.Clear();
         _lastState = _settings.CurrentState;
 
         double secondsInState = (Clock() - _stateStartTime).TotalSeconds;
@@ -397,6 +588,8 @@ internal sealed class MetaManager
                 RebuildStateIndex();
 
             _stateIndex.TryGetValue(_settings.CurrentState ?? "", out var bucket);
+            // A condition expression can set a setting too: it is the meta's (SettingChangeLog).
+            using var evalScope = LegacyUi.SettingChangeLog.MetaScope(_describeEvalRule ??= () => _evalRule == null ? "meta" : DescribeMetaForLog(_evalRule));
             foreach (var rule in bucket ?? _emptyRules)
             {
             if (rule.HasFired) continue;
@@ -425,7 +618,9 @@ internal sealed class MetaManager
                 if (_settings.MetaDebug)
                     _host.WriteToChat($"[Meta] {rule.State} | {DescribeCondition(rule)} → {DescribeAction(rule)}", 1);
 
-                ExecuteAction(rule);
+                _replaying = _replayRules.Contains(rule);
+                try { ExecuteAction(rule); }
+                finally { _replaying = false; }
 
                 // If state changed during this action, stop evaluating further rules this tick
                 if (_settings.CurrentState != _lastState || _settings.ForceStateReset)
@@ -621,10 +816,8 @@ internal sealed class MetaManager
                     {
                         if (obj.Id == pid) continue;
                         if (obj.ObjectClass != AcObjectClass.Monster) continue;
-                        float hp = _objectCache.GetHealthRatio(obj.Id);
-                        if (hp == 0f || hp < 0f) continue;
-                        if (_host.HasObjectIsAttackable && !_host.ObjectIsAttackable(unchecked((uint)obj.Id))) continue;
-                        if (_objectCache.Distance(obj.Id, pid) <= maxDist && rx.IsMatch(obj.Name))
+                        if (!CountsAsLiveMonster(_objectCache, obj)) continue;
+                        if (_objectCache.Distance(obj.Id, pid) <= maxDist && rx.SafeIsMatch(obj.Name))
                             matchCount++;
                     }
                     return matchCount >= minCount;
@@ -643,10 +836,7 @@ internal sealed class MetaManager
                 {
                     if (obj.Id == pid) continue; // never count self
                     if (obj.ObjectClass != AcObjectClass.Monster) continue;
-                    float hp = _objectCache.GetHealthRatio(obj.Id);
-                    if (hp == 0f) continue; // dead, pending reclassification
-                    if (hp < 0f) continue;  // never received a health update — stale/untracked
-                    if (_host.HasObjectIsAttackable && !_host.ObjectIsAttackable(unchecked((uint)obj.Id))) continue;
+                    if (!CountsAsLiveMonster(_objectCache, obj)) continue;
                     if (_objectCache.Distance(obj.Id, pid) <= maxD)
                         return false;
                 }
@@ -724,8 +914,15 @@ internal sealed class MetaManager
                 if (!int.TryParse(rule.ConditionData, out int threshold)) return false;
                 if (!_host.HasGetObjectIntProperty || _playerId == 0) return false;
                 if (!_host.TryGetObjectIntProperty(_playerId, 5u, out int encumbVal)) return false;
-                if (!_host.TryGetObjectIntProperty(_playerId, 96u, out int encumbCap) || encumbCap <= 0) return false;
-                return (encumbVal * 100 / encumbCap) >= threshold;
+                // Capacity: property 96 when the client has it; it usually doesn't (R-20261217-040940-ddcb:
+                // "burden % > 180" never fired, only the pack-slot half did), so then as ACE works it out,
+                // from Strength and the carrying capacity augmentations.
+                long cap = 0;
+                if (_host.TryGetObjectIntProperty(_playerId, 96u, out int encumbCap) && encumbCap > 0) cap = encumbCap;
+                else if (_host.HasGetObjectAttribute && _host.TryGetObjectAttribute(_playerId, 1u, 0, out uint str) && str > 0)
+                    cap = RynthAiPlugin.CarryCapacity(str, _host.TryGetObjectIntProperty(_playerId, 230u, out int augs) ? augs : 0);
+                if (cap <= 0) return false;
+                return (encumbVal * 100L / cap) >= threshold;
             }
 
             // ── Distance to nearest nav route point ───────────────────────────
@@ -841,11 +1038,24 @@ internal sealed class MetaManager
     // an expression action) is running. The plugin's MetaCommandActive reads it, so a command is
     // known to come from a running meta whichever way it reaches the plugin.
     private int _actionDepth;
+    private Func<string>? _describeEvalRule;
     internal bool IsExecutingAction => _actionDepth > 0;
+
+    /// <summary>The loaded meta, its state and the rule, in a few words, for the setting-change log.</summary>
+    private string DescribeMetaForLog(MetaRule rule)
+    {
+        string name = string.IsNullOrEmpty(_settings.CurrentMetaPath) ? "unsaved meta" : Path.GetFileNameWithoutExtension(_settings.CurrentMetaPath);
+        string act; try { act = DescribeAction(rule); } catch { act = "?"; }
+        return $"meta '{name}', state '{_settings.CurrentState}', rule: {act}";
+    }
 
     private void ExecuteAction(MetaRule rule)
     {
         _actionDepth++;
+        // A macro stop or start an action makes names the meta (LegacyUiSettings.MacroSource).
+        using var source = _settings.MacroSource($"the meta (state '{_settings.CurrentState}')");
+        // Setting changes made by this action are the meta's (SettingChangeLog: Peace Mode When Idle, R-20261212-213054-ffcc).
+        using var settingScope = LegacyUi.SettingChangeLog.MetaScope(() => DescribeMetaForLog(rule));
         try { ExecuteActionCore(rule); }
         finally { _actionDepth--; }
     }
@@ -879,7 +1089,10 @@ internal sealed class MetaManager
                         if (cmd.StartsWith("/ra ", StringComparison.OrdinalIgnoreCase)
                             || cmd.Equals("/ra", StringComparison.OrdinalIgnoreCase))
                         {
-                            _raCommandHandler?.Invoke(cmd);
+                            // A replayed "/ra nav load" of the route still running, or "/ra nav restart",
+                            // would start the route over: skipped.
+                            if (!(_replaying && SkipReplayedNavCommand(cmd)))
+                                _raCommandHandler?.Invoke(cmd);
                         }
                         else if (_host.HasInvokeChatParser)
                             _host.InvokeChatParser(cmd);
@@ -968,7 +1181,7 @@ internal sealed class MetaManager
                     // circular hunt through every cell of this dungeon, no nav file). The Meta panel
                     // offers it first in Embedded Nav Route's list. A real route called Patrol wins.
                     if (IsPatrolRoute(routeName) && !_settings.EmbeddedNavs.ContainsKey(routeName)
-                        && !File.Exists(Path.Combine(RynthCore.Install.RynthInstallPaths.RynthAiDir, "NavProfiles", routeName + ".nav")))
+                        && !File.Exists(Path.Combine(NavFolder, routeName + ".nav")))
                     {
                         _host.Log("[Meta] EmbedNav: Patrol -> /ra dunnav-patrol");
                         if (_raCommandHandler != null) _raCommandHandler("/ra dunnav-patrol");
@@ -993,27 +1206,29 @@ internal sealed class MetaManager
                     if (_settings.EmbeddedNavs.TryGetValue(routeName, out var embedded))
                     {
                         var newRoute = NavRouteParser.LoadFromLines(embedded);
+                        // The macro was started again: the route still running keeps its place.
+                        if (_replaying && KeepRunningRoute($"<embedded:{routeName}>", newRoute, $"EmbedNav '{routeName}'")) break;
                         _settings.CurrentNavPath   = $"<embedded:{routeName}>";
                         _settings.CurrentRoute     = newRoute;
                         _settings.ActiveNavIndex   = StartIndexForRoute(newRoute);
                         _settings.EnableNavigation = true;
                         RynthLog.Write(LogCat.Meta, $"[Meta] EmbedNav: loaded '{routeName}' ({newRoute.Points.Count} pts, was {priorPoints})");
-                        _host.WriteToChat($"[RynthAi Meta] Route \u2192 {routeName} ({newRoute.Points.Count} pts)", 1);
+                        RoutineChat.Write(_host, _settings.ChatStatus, $"[RynthAi Meta] Route \u2192 {routeName} ({newRoute.Points.Count} pts)");
                         break;
                     }
 
                     // Fallback: a standalone .nav file in NavProfiles.
-                    string navFolder = System.IO.Path.Combine(RynthCore.Install.RynthInstallPaths.RynthAiDir, "NavProfiles");
-                    string fullPath = Path.Combine(navFolder, routeName + ".nav");
+                    string fullPath = Path.Combine(NavFolder, routeName + ".nav");
                     if (File.Exists(fullPath))
                     {
                         var newRoute = NavRouteParser.Load(fullPath);
+                        if (_replaying && KeepRunningRoute(fullPath, newRoute, $"EmbedNav file '{routeName}'")) break;
                         _settings.CurrentNavPath   = fullPath;
                         _settings.CurrentRoute     = newRoute;
                         _settings.ActiveNavIndex   = StartIndexForRoute(newRoute);
                         _settings.EnableNavigation = true;
                         RynthLog.Write(LogCat.Meta, $"[Meta] EmbedNav: loaded file '{routeName}' ({newRoute.Points.Count} pts, was {priorPoints})");
-                        _host.WriteToChat($"[RynthAi Meta] Route \u2192 {routeName} ({newRoute.Points.Count} pts)", 1);
+                        RoutineChat.Write(_host, _settings.ChatStatus, $"[RynthAi Meta] Route \u2192 {routeName} ({newRoute.Points.Count} pts)");
                     }
                     else
                     {
@@ -1162,7 +1377,9 @@ internal sealed class MetaManager
         {
             string optName = parts[3].ToLower();
             string optVal = parts[4];
-            return TrySetVtOption(optName, optVal);
+            bool set = TrySetVtOption(optName, optVal);
+            ReplyVtOption(parts[3], optVal);
+            return set;
         }
 
         // /vt opt get <option> — show one option's value.
@@ -1170,7 +1387,7 @@ internal sealed class MetaManager
             parts[2].Equals("get", StringComparison.OrdinalIgnoreCase))
         {
             string optName = parts[3];
-            _host.WriteToChat($"[RynthAi] {optName} = {GetVtOption(optName) ?? "(not set)"}", 1);
+            Reply.Info($"[RynthAi] {optName} = {GetVtOption(optName) ?? "(not set)"}");
             return true;
         }
 
@@ -1182,11 +1399,11 @@ internal sealed class MetaManager
             foreach (string name in System.Linq.Enumerable.OrderBy(VtOptionMap.Keys, k => k, StringComparer.OrdinalIgnoreCase))
             {
                 string item = $"{name}={GetVtOption(name) ?? "?"}";
-                if (line.Length + item.Length > 180) { _host.WriteToChat("[RynthAi] " + line, 1); line.Clear(); }
+                if (line.Length + item.Length > 180) { Reply.Info("[RynthAi] " + line); line.Clear(); }
                 if (line.Length > 0) line.Append(", ");
                 line.Append(item);
             }
-            if (line.Length > 0) _host.WriteToChat("[RynthAi] " + line, 1);
+            if (line.Length > 0) Reply.Info("[RynthAi] " + line);
             return true;
         }
 
@@ -1218,8 +1435,8 @@ internal sealed class MetaManager
         // /vt tapjump — a quick jump with no charge.
         if (sub == "tapjump")
         {
-            if (!(_host.HasTapJump && _host.TapJump()))
-                _host.WriteToChat("[RynthAi] /vt tapjump: the engine's jump isn't available.", 1);
+            if (_host.HasTapJump && _host.TapJump()) Reply.Ok("[RynthAi] Tap jump.");
+            else Reply.Fail("[RynthAi] /vt tapjump: the engine's jump isn't available.");
             return true;
         }
 
@@ -1240,6 +1457,32 @@ internal sealed class MetaManager
             return true;
         }
 
+        // /vt meta save <name> — the loaded meta saved under that name, which is then its file (2026-12-01
+        // command audit: it answered with the usage). /ra meta saveas: the same file again saves it, another
+        // existing one is refused (a command never replaces a file).
+        if (sub == "meta" && parts.Length >= 4 &&
+            parts[2].Equals("save", StringComparison.OrdinalIgnoreCase))
+        {
+            _raCommandHandler?.Invoke("/ra meta saveas " + string.Join(" ", parts, 3, parts.Length - 3));
+            return true;
+        }
+
+        // /vt loot save <name> — a copy of the loot profile in use under that name, then looted with (as
+        // VTank's save does; 2026-12-01 command audit). The profile in use itself is already saved.
+        if ((sub == "loot" || sub == "lootprofile" || sub == "looting") && parts.Length >= 4 &&
+            parts[2].Equals("save", StringComparison.OrdinalIgnoreCase))
+        {
+            string name = string.Join(" ", parts, 3, parts.Length - 3).Trim().Trim('"');
+            string current = _settings.CurrentLootPath ?? string.Empty;
+            if (current.Length > 0 && IsLootProfileNamed(current, name))
+            {
+                Reply.Ok($"[RynthAi] {Path.GetFileName(current)} is the loot profile in use; it is saved (the Loot Editor saves its changes).");
+                return true;
+            }
+            _raCommandHandler?.Invoke("/ra loot saveas " + name);
+            return true;
+        }
+
         // /vt nav load <name> — load a nav route
         // It used to store only the bare name as the nav path, so nothing loaded.
         // /vt nav save <name> saves the current route under that name.
@@ -1248,6 +1491,12 @@ internal sealed class MetaManager
              || parts[2].Equals("save", StringComparison.OrdinalIgnoreCase)))
         {
             string name = string.Join(" ", parts, 3, parts.Length - 3);
+            // The macro was started again: the route still running keeps its place.
+            if (_replaying && parts[2].Equals("load", StringComparison.OrdinalIgnoreCase) && KeepRunningNavFile(name))
+            {
+                Reply.Ok($"[RynthAi] Nav '{name}' is the route already running; it keeps its place.");
+                return true;
+            }
             _raCommandHandler?.Invoke($"/ra nav {parts[2].ToLowerInvariant()} {name}");
             return true;
         }
@@ -1272,11 +1521,11 @@ internal sealed class MetaManager
             }
             if (!File.Exists(path))
             {
-                _host.WriteToChat($"[RynthAi] Loot profile not found: {name}", 1);
+                Reply.Fail($"[RynthAi] Loot profile not found: {name}");
                 return true;
             }
             _settings.CurrentLootPath = path;
-            _host.WriteToChat($"[RynthAi] Loot profile set: {Path.GetFileName(path)}", 1);
+            Reply.Ok($"[RynthAi] Loot profile set: {Path.GetFileName(path)}");
             return true;
         }
 
@@ -1286,24 +1535,35 @@ internal sealed class MetaManager
             string state = string.Join(" ", parts, 2, parts.Length - 2);
             _settings.CurrentState = state;
             _settings.ForceStateReset = true;
-            _host.WriteToChat($"[RynthAi] Meta state set: {state}", 1);
+            Reply.Ok($"[RynthAi] Meta state set: {state}");
             return true;
         }
 
-        // /vt settings loadchar|savechar <name> — RynthAi's settings profiles (/ra settings ...);
-        // universalremote.met switches profiles this way. Any other /vt settings verb is ignored.
+        // /vt settings loadchar|savechar|load|save <name> — RynthAi's settings profiles (/ra settings ...);
+        // universalremote.met switches profiles this way. VTank's load|save are its shared profiles and
+        // loadchar|savechar this character's; RynthAi's profiles are all the character's, so both pairs are
+        // the same here (load|save answered with the usage until the 2026-12-01 command audit).
         if (sub == "settings")
         {
-            if (parts.Length >= 4 && (parts[2].Equals("loadchar", StringComparison.OrdinalIgnoreCase)
-                                      || parts[2].Equals("savechar", StringComparison.OrdinalIgnoreCase)))
-                _raCommandHandler?.Invoke($"/ra settings {parts[2].ToLowerInvariant()} {string.Join(" ", parts, 3, parts.Length - 3)}");
+            string verb = parts.Length >= 4 ? parts[2].ToLowerInvariant() : "";
+            if (verb is "loadchar" or "load") verb = "loadchar";
+            else if (verb is "savechar" or "save") verb = "savechar";
+            else verb = "";
+            if (verb.Length > 0)
+                _raCommandHandler?.Invoke($"/ra settings {verb} {string.Join(" ", parts, 3, parts.Length - 3)}");
+            else
+                Reply.Ignored("[RynthAi] Usage: /vt settings load|save|loadchar|savechar <name> (other /vt settings verbs are VTank's own; ignored).");
             return true;
         }
 
         // /vt <option> <value> — an option written as a verb (DerethExploration: "/vt navclosestoprange
         // 0.005"): the same as /vt opt set, for the VTank options RynthAi maps.
         if (parts.Length == 3 && (VtOptionMap.ContainsKey(sub) || IsSpecialVtOption(sub)))
-            return TrySetVtOption(sub, parts[2]);
+        {
+            bool set = TrySetVtOption(sub, parts[2]);
+            ReplyVtOption(parts[1], parts[2]);
+            return set;
+        }
 
         // /vt <verb> aliases → existing /ra handlers (Phase 1.3 VTank-meta migration).
         // Re-dispatch through the /ra path (_raCommandHandler → HandleRaCommand).
@@ -1334,28 +1594,69 @@ internal sealed class MetaManager
                 _deleteMonsterLogged = true;
                 RynthLog.Write(LogCat.Meta, "[Meta] /vt deletemonster accepted and ignored (no RynthAi equivalent).");
             }
+            Reply.Ignored("[RynthAi] /vt deletemonster has no RynthAi equivalent; accepted and ignored.");
             return true;
         }
 
-        // /vt reverseroute — reverse the active nav route in place (shared settings;
-        // the engine re-reads CurrentRoute each tick, so the flip takes effect next tick).
+        // /vt reverseroute [true|false] — the route's direction (shared settings; the engine re-reads
+        // CurrentRoute each tick). VTank sets it from the argument: true = reversed, false = the file's own
+        // order, none = the other way. It flipped on every call before (2026-12-01 command audit: a meta
+        // sending "reverseroute true" on each state entry ran the route the wrong way every other time).
+        // A route newly loaded is the file's way round. /vt reverseroutequery says which way it is.
         if (sub == "reverseroute")
         {
             var route = _settings.CurrentRoute;
-            if (route?.Points != null && route.Points.Count > 0)
+            if (route?.Points == null || route.Points.Count == 0)
             {
-                int n = route.Points.Count;
+                Reply.Fail("[RynthAi] /vt reverseroute: no route is loaded.");
+                return true;
+            }
+            bool reversedNow = RouteReversed;
+            bool? asked = parts.Length >= 3 ? ParseVtBool(parts[2]) : null;
+            if (parts.Length >= 3 && asked == null)
+            {
+                Reply.Fail("[RynthAi] Usage: /vt reverseroute [true|false]");
+                return true;
+            }
+            bool want = asked ?? !reversedNow;
+            int n = route.Points.Count;
+            if (want != reversedNow)
+            {
                 route.Points.Reverse();
                 _settings.ActiveNavIndex = Math.Clamp(n - 1 - _settings.ActiveNavIndex, 0, n - 1);
-                _host.WriteToChat($"[RynthAi] Route reversed ({n} pts).", 1);
             }
+            _reversedRoute = route;
+            _routeReversed = want;
+            Reply.Ok(want == reversedNow
+                ? $"[RynthAi] Route already {(want ? "reversed" : "in its own order")} ({n} pts)."
+                : $"[RynthAi] Route {(want ? "reversed" : "back in its own order")} ({n} pts).");
+            return true;
+        }
+        // /vt addnavjump <heading> <shift true|false> <milliseconds> [...]: a jump step at the end of the route
+        // (VTank's form), as /ra nav addjump does with a given heading (2026-12-01 command audit).
+        if (sub == "addnavjump")
+        {
+            if (parts.Length < 5
+                || !float.TryParse(parts[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float jh)
+                || ParseVtBool(parts[3]) is not bool jshift
+                || !int.TryParse(parts[4], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int jms))
+            {
+                Reply.Fail("[RynthAi] Usage: /vt addnavjump <heading> <shift true|false> <milliseconds>");
+                return true;
+            }
+            _raCommandHandler?.Invoke(FormattableString.Invariant($"/ra nav addjump {Math.Clamp(jms, 0, 1000)}{(jshift ? " shift" : "")} heading {jh}"));
+            return true;
+        }
+        if (sub == "reverseroutequery")
+        {
+            Reply.Ok($"[RynthAi] Route reversed: {(RouteReversed ? "true" : "false")}.");
             return true;
         }
 
         // /vt echo <text> — local chat echo (no server send).
         if (sub == "echo" && parts.Length >= 3)
         {
-            _host.WriteToChat(string.Join(" ", parts, 2, parts.Length - 2), 1);
+            Reply.Info(string.Join(" ", parts, 2, parts.Length - 2));
             return true;
         }
 
@@ -1367,6 +1668,62 @@ internal sealed class MetaManager
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// After a /vt opt set (or "/vt &lt;option&gt; &lt;value&gt;"): the option's value now, and whether RynthAi
+    /// has a setting by that name (otherwise it is only kept for metas to read back).
+    /// </summary>
+    private void ReplyVtOption(string vtName, string asked)
+    {
+        bool known = IsSpecialVtOption(vtName) || VtOptionMap.ContainsKey(vtName)
+                     || Expressions.BuildSettingsMapPublic().ContainsKey(vtName);
+        string now = GetVtOption(vtName) ?? "(not set)";
+        // A switch asked for as true/false/on/off reads back as 1/0: shown the way it was asked.
+        if (asked.ToLowerInvariant() is "true" or "false" or "on" or "off" && now is "1" or "0" or "true" or "false")
+            now = now is "1" or "true" ? "True" : "False";
+        Reply.Ok($"[RynthAi] {vtName} = {now}"
+                 + (known ? "" : " (no RynthAi setting by that name: kept only as an option metas can read)"));
+    }
+
+    /// <summary>The /vt verbs RynthAi takes, for the usage line.</summary>
+    internal const string VtVerbList = "opt set|get|list, <option> <value>, start, stop, e, jump, tapjump, equipitemsfor, "
+        + "meta load|save, nav load|save, loot load|save, setmetastate, settings load|save|loadchar|savechar, setattackbar, forcebuff, "
+        + "cancelforcebuff, cancelbuff, addnavpt, addnavjump, mexec, clearbusy, testitem, propertydump, reverseroute [true|false], reverseroutequery, echo";
+
+    /// <summary>The usage line for a /vt line RynthAi didn't take (an unknown verb or the wrong arguments).</summary>
+    internal static string VtUsageFor(string line)
+    {
+        string[] w = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        string verb = w.Length > 1 ? w[1].ToLowerInvariant() : "";
+        string? usage = verb switch
+        {
+            "opt" => "/vt opt set <option> <value> | /vt opt get <option> | /vt opt list",
+            "meta" => "/vt meta load|save <name>",
+            "nav" => "/vt nav load <name> | /vt nav save <name>",
+            "loot" or "lootprofile" or "looting" => "/vt loot load|save <profile>",
+            "setmetastate" => "/vt setmetastate <state>",
+            "equipitemsfor" => "/vt equipitemsfor <monster name>",
+            "setattackbar" => "/vt setattackbar <0 to 1>",
+            "echo" => "/vt echo <text>",
+            _ => null,
+        };
+        return usage != null
+            ? "[RynthAi] Usage: " + usage
+            : $"[RynthAi] Unknown /vt command{(verb.Length > 0 ? $" '{verb}'" : "")}. RynthAi takes: {VtVerbList}.";
+    }
+
+    /// <summary>
+    /// <paramref name="path"/> is the loot profile <paramref name="name"/> names: its file name, or its file
+    /// name without the extension (any case).
+    /// </summary>
+    internal static bool IsLootProfileNamed(string path, string name)
+    {
+        string n = name.Trim().Trim('"');
+        if (n.Length == 0) return false;
+        string file = Path.GetFileName(path);
+        return file.Equals(Path.GetFileName(n), StringComparison.OrdinalIgnoreCase)
+            || Path.GetFileNameWithoutExtension(file).Equals(Path.GetFileName(n), StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>The RynthAi setting a VTank option name maps to (EnableNav → EnableNavigation).</summary>
@@ -1404,10 +1761,22 @@ internal sealed class MetaManager
         ["approachdistance"]          = "ApproachRange",
         ["navpriorityboost"]          = "BoostNavPriority",
         ["lootpriorityboost"]         = "BoostLootPriority",
+        ["pickupmacrooff"]            = "LootChestsMacroOff",   // Settings > Looting > Pickup with macro off
+        ["lootchestsmacrooff"]        = "LootChestsMacroOff",
+        ["meleethroughwalls"]         = "MeleeThroughWalls",    // Settings > Combat > Targeting > Melee through walls
+        ["debuffallbeforeattacking"]  = "DebuffAllBeforeAttacking",   // Settings > Combat > Targeting > Debuff every monster in range before attacking
+        ["debuffsonly"]  = "DebuffsOnly",   // Settings > Combat > Targeting > Debuffs only (no attack spells)
+        ["vulnedfirst"]  = "VulnedFirst",   // Settings > Combat > Targeting > Vulned monsters first
+        ["lootnearbychests"]          = "LootNearbyChests",     // Settings > Looting > Loot Nearby Chests
         ["dooropenrange"]             = "OpenDoorRange",
         ["autofellowmanagement"]      = "AutoFellowMgmt",
-        ["switchwandstodebuff"]       = "UseDispelItems",
-        ["lootonlyrarecorpses"]       = "MineOnly",
+        // "SwitchWandToDebuff" (VTank: switch to the monster's wand even just to debuff it) was mapped here, as
+        // "switchwandstodebuff", to UseDispelItems: a meta setting it turned dispel items on (2026-12-01 command
+        // audit). RynthAi has no such switch; the option is kept for metas to read back, nothing else.
+        // VTank's Loot Only Rare Corpses is RynthAi's setting of that name (2026-11-22). It was mapped to
+        // MineOnly, a setting nothing reads, so a meta asking for rare corpses only looted every corpse
+        // (2026-12-01 command audit).
+        ["lootonlyrarecorpses"]       = "LootOnlyRareCorpses",
         // Phase 1.2 VTank-meta migration aliases (targets verified in BuildSettingsMap)
         ["autocram"]                  = "EnableAutocram",
         ["autostack"]                 = "EnableAutostack",
@@ -1447,6 +1816,18 @@ internal sealed class MetaManager
         ["rebufftimeremainingseconds"] = "RebuffSecondsRemaining",  // VTank's spelling (the one above is a typo)
         ["petcustomrange"]            = "CustomPetRange",           // landblock units -> whole yards
         ["blacklistmonstertimeoutseconds"] = "BlacklistTimeoutSec",
+        // 2026-12-01 command audit: VTank options that were only stored though RynthAi has the same setting.
+        ["corpeapproachrange-min"]    = "CorpseApproachRangeMin",   // VTank's own spelling in its option list
+        ["blacklistmonsterattemptcount"] = "BlacklistAttempts",     // misses (no damage) before a monster is blacklisted
+        ["manachargeswhenoff"]        = "ManaTapMacroOff",          // stones keep worn gear filled with the macro off too
+        ["manatankminimummana"]       = "ManaTapMinMana",           // an item must hold this much mana to be drained into a stone
+        // Fellow vitals (Recharge-Helper-*): the Heal Others lines (BuffManager.HealOthers.cs); they act on
+        // fellowship members once Heal Others is on (HealOthersOn, /ra healothers on).
+        ["recharge-helper-hitp"]      = "HealOthersAt",
+        ["recharge-helper-stam"]      = "RestamOthersAt",
+        ["recharge-helper-mana"]      = "InfuseOthersAt",
+        // VTank's "help others" switch: /vt opt set dohelp true|false turns Heal Others on and off (2026-12-14).
+        ["dohelp"]                    = "HealOthersOn",
     };
 
     /// <summary>VTank options given in landblock units (x240 = yards) whose RynthAi setting is yards.
@@ -1455,6 +1836,7 @@ internal sealed class MetaManager
     {
         "attackdistance", "attackrange", "approachdistance", "dooropenrange", "opendoorrange", "ringdistance",
         "corpseapproachrange", "corpseapproachrange-max", "corpseapproachrange-min", "petcustomrange",
+        "corpeapproachrange-min",
     };
 
     /// <summary>RynthAi distance settings kept in whole yards (their setter refuses a decimal).</summary>
@@ -1488,17 +1870,33 @@ internal sealed class MetaManager
     /// <summary>VTank options handled by <see cref="TrySetSpecialVtOption"/> (no 1:1 RynthAi setting).</summary>
     private static bool IsSpecialVtOption(string vtName) => vtName.ToLowerInvariant() is
         "defaultmeleeattackheight" or "lootfellowcorpses" or "lootallcorpses" or "usearcs" or "minimumhealkitsuccesschance"
-        or "autoattackpower";
+        or "autoattackpower" or "targetselectmethod" or "debuffeachfirst";
 
     // The last /vt setattackbar power (percent), for AutoAttackPower false after it was on (-1 = none yet).
     private int _lastAttackBarPct = -1;
     private bool _deleteMonsterLogged;
 
+    // /vt reverseroute: the route the direction was set for, and whether it runs reversed. Another
+    // route loaded (a new object) is in its own order.
+    private NavRouteParser? _reversedRoute;
+    private bool _routeReversed;
+
+    /// <summary>The loaded route runs reversed (set by /vt reverseroute; a new route starts in its own order).</summary>
+    internal bool RouteReversed => _routeReversed && ReferenceEquals(_reversedRoute, _settings.CurrentRoute);
+
+    /// <summary>true/false, on/off, 1/0, yes/no (any case); null for anything else.</summary>
+    private static bool? ParseVtBool(string s) => s.Trim().ToLowerInvariant() switch
+    {
+        "true" or "on" or "1" or "yes" => true,
+        "false" or "off" or "0" or "no" => false,
+        _ => null,
+    };
+
     /// <summary>
     /// The VTank options whose value means something else in RynthAi:
     /// DefaultMeleeAttackHeight 1-3 (low/medium/high) is RynthAi's 0-2; LootFellowCorpses /
-    /// LootAllCorpses pick the loot-ownership mode (my kills / fellowship / all); UseArcs is a VTank
-    /// mode number (2, 3 in the metas) for RynthAi's on/off; MinimumHealKitSuccessChance is a
+    /// LootAllCorpses pick the loot-ownership mode (my kills / fellowship / all); UseArcs is taken
+    /// and does nothing (RynthAi has no such setting); MinimumHealKitSuccessChance is a
     /// percent (a fraction up to 1 is scaled). False when <paramref name="vtName"/> isn't one of them.
     /// </summary>
     private bool TrySetSpecialVtOption(string vtName, string value)
@@ -1522,12 +1920,26 @@ internal sealed class MetaManager
                 else if (_settings.LootOwnership == 2) _settings.LootOwnership = 0;
                 return true;
             case "usearcs":
-                if (!num) return true;
-                _settings.UseArcs = n != 0;
-                return true;
+                return true;   // taken and ignored: missiles always fly their arc (no setting since 2026-12-23)
             case "minimumhealkitsuccesschance":
                 if (!num) return true;
                 _settings.KitMinSuccessPct = Math.Clamp((int)Math.Round(n > 0 && n <= 1 ? n * 100 : n), 0, 100);
+                return true;
+            case "targetselectmethod":
+                // VTank 1 By Range, 2 By Angle, 3 Both (near by angle, far by range). RynthAi's Targeting has
+                // Closest (1) and Least turning (3); it has no "both", so 3 is only kept (2026-12-01 command audit).
+                if (!num) return true;
+                Expressions.SetOption("TargetSelectMethod", value);
+                if ((int)Math.Round(n) == 1) _settings.TargetSelection = 1;
+                else if ((int)Math.Round(n) == 2) _settings.TargetSelection = 3;
+                return true;
+            case "debuffeachfirst":
+                // VTank 1 One (debuff one, attack it), 2 Priority (debuff the same priority first), 3 All. RynthAi's
+                // Debuff every monster in range before attacking is All on, One off; Priority is only kept.
+                if (!num) return true;
+                Expressions.SetOption("DebuffEachFirst", value);
+                if ((int)Math.Round(n) == 1) _settings.DebuffAllBeforeAttacking = false;
+                else if ((int)Math.Round(n) == 3) _settings.DebuffAllBeforeAttacking = true;
                 return true;
             case "autoattackpower":
                 // On: RynthAi picks the power itself (-1, its "auto"). Off: the attack bar's value,
@@ -1556,11 +1968,21 @@ internal sealed class MetaManager
         "defaultmeleeattackheight" => (_settings.MeleeAttackHeight + 1).ToString(System.Globalization.CultureInfo.InvariantCulture),
         "lootfellowcorpses" => _settings.LootOwnership >= 1 ? "true" : "false",
         "lootallcorpses" => _settings.LootOwnership == 2 ? "true" : "false",
-        "usearcs" => _settings.UseArcs ? "true" : "false",
+        "usearcs" => "true",
         "minimumhealkitsuccesschance" => _settings.KitMinSuccessPct.ToString(System.Globalization.CultureInfo.InvariantCulture),
         "autoattackpower" => _settings.MeleeAttackPower < 0 ? "true" : "false",
+        // RynthAi's Targeting as VTank's number; another RynthAi choice reads the value a meta last set.
+        "targetselectmethod" => _settings.TargetSelection switch { 1 => "1", 3 => "2", _ => StoredVtOption("TargetSelectMethod") },
+        "debuffeachfirst" => _settings.DebuffAllBeforeAttacking ? "3" : StoredVtOption("DebuffEachFirst") == "2" ? "2" : "1",
         _ => null,
     };
+
+    /// <summary>A VTank option a meta set that is only kept, or null when none was.</summary>
+    private string? StoredVtOption(string name)
+    {
+        string v = Expressions.GetOption(name);
+        return v.Length == 0 || v == "0" ? null : v;
+    }
 
     /// <summary>A VTank option's current value (mapped setting, else a stored generic option).</summary>
     private string? GetVtOption(string vtName)
@@ -1583,6 +2005,8 @@ internal sealed class MetaManager
     {
         // Translate VTank bool strings to numeric
         string value = NormalizeVtValue(vtValue);
+        VtOptionMap.TryGetValue(vtName, out string? watchedName);
+        SettingChangeLog.NoteOption(vtName, watchedName, $"/vt opt set {vtName} {vtValue}");
 
         // Options whose value means something else in RynthAi (a scale, an offset, a mode).
         if (TrySetSpecialVtOption(vtName, value)) return true;

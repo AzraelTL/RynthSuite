@@ -66,7 +66,7 @@ public sealed class LootItemAttribute
 
 public static class LootItemAttributes
 {
-    public const string GroupItem = "Item", GroupGear = "Weapon / Armor", GroupRatings = "Ratings", GroupSpells = "Spells",
+    public const string GroupItem = "Item", GroupGear = "Weapon / Armor", GroupSpecials = "Weapon specials", GroupRatings = "Ratings", GroupSpells = "Spells",
         GroupPet = "Pet essence", GroupT11 = "T11", GroupRequirements = "Requirements";
 
     /// <summary>Cantrip tiers, lowest first: "Major Strength" is tier 2.</summary>
@@ -96,10 +96,17 @@ public static class LootItemAttributes
         new(GroupItem, 92, false, "Uses left", Cmp.Min),
         new(GroupItem, 91, false, "Max uses", Cmp.Min),
         new(GroupItem, 265, false, "Armor set", Cmp.Named, "The set id (the same set's pieces share it)."),
-        new(GroupItem, 353, false, "Imbue", Cmp.Named),
+        new(GroupItem, 179, false, "Imbue", Cmp.Named, "The item's imbues (ImbuedEffect, with ImbuedEffect2-5 folded in)."),
         new(GroupItem, 166, false, "Slayer", Cmp.Named),
         new(GroupItem, 45, false, "Damage type", Cmp.Named),
+        // ACE appraisal properties (2026-11-27; spotted by SilentKelpie, Forgejo rynth PR #12).
+        new(GroupItem, 171, false, "Times tinkered", Cmp.Max, "How many tinks it has had (fewer leaves more room)."),
+        new(GroupItem, 17, false, "Rare", Cmp.Min, "A rare's id; any rare: at least 1."),
+        new(GroupItem, 114, false, "Attuned", Cmp.Min, "1 when attuned (it can't be traded)."),
+        new(GroupItem, 33, false, "Bonded", Cmp.Min, "1 when bonded (it stays on death)."),
+        new(GroupItem, 319, false, "Max item level", Cmp.Min, "Items that level up (Aetheria, some keys and weapons)."),
 
+        new(GroupGear, 353, false, "Weapon type", Cmp.Named, "The weapon's mastery: sword, axe, bow, crossbow..."),
         new(GroupGear, LootItemRules.KeyWieldSkill, false, "Wield skill", Cmp.Named),
         new(GroupGear, LootItemRules.KeyWeaponSkill, false, "Weapon skill", Cmp.Named),
         new(GroupGear, LootItemRules.KeyDamage, false, "Max damage", Cmp.Min),
@@ -111,8 +118,17 @@ public static class LootItemAttributes
         new(GroupGear, 150, true, "Magic defense modifier", Cmp.Min),
         new(GroupGear, 144, true, "Mana conversion modifier", Cmp.Min),
         new(GroupGear, LootItemRules.KeyElementalDamageMod, true, "Elemental damage vs monsters", Cmp.Min),
+        new(GroupGear, 204, false, "Elemental damage bonus", Cmp.Min, "A caster's or launcher's flat elemental damage bonus."),
+        new(GroupGear, 159, true, "Absorb magic damage", Cmp.Min, "The share of magic damage absorbed (0.25 = 25%)."),
         new(GroupGear, LootItemRules.KeyEquipSlots, false, "Equip slots", Cmp.Named, "Where it is worn or wielded."),
         new(GroupGear, LootItemRules.KeyArmorLevel, false, "Armor level", Cmp.Min),
+
+        // A weapon's special properties, as the appraisal names them (2026-11-27).
+        new(GroupSpecials, 147, true, "Biting Strike", Cmp.Min, "Its critical chance (0.4 = 40%)."),
+        new(GroupSpecials, 136, true, "Crushing Blow", Cmp.Min, "Its critical damage multiplier."),
+        new(GroupSpecials, 155, true, "Armor Cleaving", Cmp.Min, "The share of armor it ignores (any: at least 0.01)."),
+        new(GroupSpecials, 157, true, "Resistance Cleaving", Cmp.Min, "The resistance it takes off its element."),
+        new(GroupSpecials, 292, false, "Cleaving", Cmp.Min, "How many targets a swing hits."),
 
         // The rating total comes first in this group (built separately); then each rating.
         new(GroupRatings, 370, false, "Damage rating", Cmp.Min),
@@ -124,6 +140,9 @@ public static class LootItemAttributes
         new(GroupRatings, 376, false, "Heal boost rating", Cmp.Min),
         new(GroupRatings, 377, false, "Nether resist rating", Cmp.Min),
         new(GroupRatings, 379, false, "Vitality rating", Cmp.Min),
+        new(GroupRatings, 378, false, "Life resist rating", Cmp.Min),
+        new(GroupRatings, 388, false, "Overpower rating", Cmp.Min),
+        new(GroupRatings, 389, false, "Overpower resist rating", Cmp.Min),
 
         new(GroupPet, KeyBond, false, "Bond level", Cmp.Min),
         new(GroupPet, KeyUseRequiresLevel, false, "Level", Cmp.Min),

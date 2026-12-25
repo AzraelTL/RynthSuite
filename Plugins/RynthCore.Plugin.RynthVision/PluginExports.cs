@@ -34,6 +34,60 @@ public static unsafe class PluginExports
                 Marshal.FreeHGlobal(old);
         }
         catch { }
+        try { ReleaseSections(); }
+        catch { }
+    }
+
+    // ── The Vision window (2026-10-27; RynthCore hosts it in its Vision panel's place, docs/PLUGIN_WINDOWS.md) ──
+
+    private static string? _sectionsJson;
+    private static IntPtr _sectionsPtr;
+
+    /// <summary>The sections manifest: just the Vision window, on an engine that hosts it (Ui/VisionManifest.cs).</summary>
+    [UnmanagedCallersOnly(EntryPoint = "RynthPluginGetSectionsJson", CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static IntPtr GetSectionsJson()
+    {
+        try
+        {
+            RynthVisionPlugin? plugin = Runtime.Plugin;
+            if (plugin == null) return IntPtr.Zero;
+            string json = plugin.SectionsJson;
+            if (json == _sectionsJson && _sectionsPtr != IntPtr.Zero) return _sectionsPtr;
+            _sectionsJson = json;
+            IntPtr fresh = Marshal.StringToCoTaskMemUTF8(json);
+            IntPtr old = Interlocked.Exchange(ref _sectionsPtr, fresh);
+            if (old != IntPtr.Zero) Marshal.FreeCoTaskMem(old);
+            return fresh;
+        }
+        catch { return IntPtr.Zero; }
+    }
+
+    private static void ReleaseSections()
+    {
+        IntPtr old = Interlocked.Exchange(ref _sectionsPtr, IntPtr.Zero);
+        if (old != IntPtr.Zero) Marshal.FreeCoTaskMem(old);
+        _sectionsJson = null;
+    }
+
+    /// <summary>
+    /// A window's body (AC's render thread): 1 drawn, 0 not this plugin's surface or not ready, -2 the
+    /// draw failed (RynthCore then says the window couldn't draw; docs/PLUGIN_WINDOWS.md).
+    /// </summary>
+    [UnmanagedCallersOnly(EntryPoint = "RynthPluginRenderEmbed", CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static int RenderEmbed(byte* surface, float width, float height, float* wantWidth, float* wantHeight)
+    {
+        try
+        {
+            if (surface == null) return 0;
+            string name = Marshal.PtrToStringUTF8((IntPtr)surface) ?? string.Empty;
+            if (name.EndsWith(":popout", StringComparison.Ordinal)) name = name[..^":popout".Length];
+            RynthVisionPlugin? plugin = Runtime.Plugin;
+            if (plugin == null || !plugin.RenderEmbed(name)) return 0;
+            if (wantWidth != null) *wantWidth = width;
+            if (wantHeight != null) *wantHeight = height;
+            return 1;
+        }
+        catch { return -2; }
     }
 
     [UnmanagedCallersOnly(EntryPoint = "RynthPluginOnLoginComplete", CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -69,10 +123,21 @@ public static unsafe class PluginExports
     [UnmanagedCallersOnly(EntryPoint = "RynthPluginTick", CallConvs = new[] { typeof(CallConvCdecl) })]
     public static void Tick() => Runtime.OnTick();
 
+    /// <summary>The world markers' names over the 3D view (AC's render thread; RynthVisionPlugin.Markers.cs).</summary>
+    [UnmanagedCallersOnly(EntryPoint = "RynthPluginRender", CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static void Render() => Runtime.OnRender();
+
+    /// <summary>The same while the engine's ImGui shell is off (every player's setup).</summary>
+    [UnmanagedCallersOnly(EntryPoint = "RynthPluginRenderOverlay", CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static void RenderOverlay() => Runtime.OnRender();
+
     [UnmanagedCallersOnly(EntryPoint = "RynthPluginOnChatBarEnter", CallConvs = new[] { typeof(CallConvCdecl) })]
     public static void OnChatBarEnter(IntPtr textUtf16, IntPtr eatFlag) => Runtime.OnChatBarEnter(textUtf16, eatFlag);
 
     // ── Settings bridge for the engine's Vision panels (UI/Data/VisionData.cs) ──
+    // Still used: the engine's own Vision panel on an engine that doesn't host
+    // RynthVision's window, and the Avalonia twin. RynthVision's own window
+    // doesn't go through here (RynthVisionPlugin.Ui.cs).
     // The engine calls these on the plugin pump thread (UiDataHub). The
     // pointer swap (alloc-new → swap → free-old) keeps the previous buffer
     // alive until the next call; the engine copies it immediately.

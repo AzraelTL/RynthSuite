@@ -22,6 +22,16 @@ internal sealed class NavMarkerRenderer
     private const uint ColorRed3D    = 0xFFFF4444;
     private const uint ColorLine3D   = 0xFF0088FF;
     private const uint ColorPortal3D = 0xFFFF44FF;  // magenta — live portal target
+    // Flat rings (Ring Style Flat): the route colours: green for the waypoint nav is on, cyan for the rest.
+    private const uint ColorFlatActive = 0xFF46FF82;
+    private const uint ColorFlatOther  = 0xFF50C8FF;
+
+    // 2026-12-15 (Mattekar): the engine's Nav3DAddRing is drawn there as a tall band that warps on slopes. Flat
+    // rings are made of Nav3D triangles, so they look the same in every client: FlatRingSegments segments, two
+    // triangles each, both windings. The engine's triangle buffer (8192 a frame) is shared with the other plugins; past
+    // FlatRingTriangleBudget in a frame the rest of the rings are drawn as bands.
+    internal const int FlatRingSegments = 16;
+    private const int FlatRingTriangleBudget = 4000;
 
     // Colors — ABGR format for ImGui fallback
     private const uint ColorCyanImGui = 0xFFFFFF00;
@@ -261,6 +271,9 @@ internal sealed class NavMarkerRenderer
         NavOverlayFrame overlay = BuildOverlay(route, px, py, pz, playerNS, playerEW, heightOffset);
         NavOverlay.EmitGuide(overlay, _sink ??= new HostNav3DSink(_host), lineThick);
 
+        bool flat = _settings.NavRingStyle == 0 && _host.HasNav3DTriangle;
+        int flatTris = 0;
+
         // ── Pass 1: Submit rings ─────────────────────────────────────
         // Arrays are indexed by window slot k (0..count), not absolute route
         // index — the absolute index can run far past count on a long route.
@@ -294,7 +307,10 @@ internal sealed class NavMarkerRenderer
             float thick = isActive ? ringThick * 1.3f : ringThick;
 
             float reach = pt.Doorway ? Math.Min(ringRadius, (float)NavigationEngine.DoorwayReachYd) : ringRadius;
-            _host.Nav3DAddRing(wx, wy, wz, reach, thick, color);
+            if (flat && flatTris + 4 * FlatRingSegments <= FlatRingTriangleBudget)
+                flatTris += FlatRing(_sink, wx, wy, wz, reach, thick, isActive ? ColorFlatActive : ColorFlatOther);
+            else
+                _host.Nav3DAddRing(wx, wy, wz, reach, thick, color);
 
         }
 
@@ -355,6 +371,31 @@ internal sealed class NavMarkerRenderer
         // ── Pass 4: waypoint labels (filled strokes, Nav3D triangles) ─
         if (overlay.Labels.Count > 0 && _host.HasNav3DTriangle)
             NavOverlay.EmitLabels(overlay, _sink);
+    }
+
+    /// <summary>
+    /// A flat ring lying at height <paramref name="y"/> (Nav3D frame: X east, Y up, Z north) round (x, z): radius to
+    /// the middle of its band, <paramref name="width"/> across. Two triangles per segment, each in both windings; returns
+    /// how many it drew.
+    /// </summary>
+    internal static int FlatRing(INav3DSink sink, float x, float y, float z, float radius, float width, uint color)
+    {
+        float rIn = Math.Max(0f, radius - width * 0.5f), rOut = radius + width * 0.5f;
+        int tris = 0;
+        for (int s = 0; s < FlatRingSegments; s++)
+        {
+            double a0 = 2.0 * Math.PI * s / FlatRingSegments, a1 = 2.0 * Math.PI * (s + 1) / FlatRingSegments;
+            float c0 = (float)Math.Cos(a0), s0 = (float)Math.Sin(a0), c1 = (float)Math.Cos(a1), s1 = (float)Math.Sin(a1);
+            float ix0 = x + c0 * rIn, iz0 = z + s0 * rIn, ox0 = x + c0 * rOut, oz0 = z + s0 * rOut;
+            float ix1 = x + c1 * rIn, iz1 = z + s1 * rIn, ox1 = x + c1 * rOut, oz1 = z + s1 * rOut;
+            // Both windings: Mattekar culls one side and showed none of them with one (new35); which it is isn't known.
+            sink.Triangle(ix0, y, iz0, ox1, y, oz1, ox0, y, oz0, color);
+            sink.Triangle(ix0, y, iz0, ix1, y, iz1, ox1, y, oz1, color);
+            sink.Triangle(ix0, y, iz0, ox0, y, oz0, ox1, y, oz1, color);
+            sink.Triangle(ix0, y, iz0, ox1, y, oz1, ix1, y, iz1, color);
+            tris += 4;
+        }
+        return tris;
     }
 
     // ── Labels and guide line ────────────────────────────────────────
@@ -452,8 +493,15 @@ internal sealed class NavMarkerRenderer
         uint cell = _frameCell;
         bool dungeon = (cell & 0xFFFF) >= 0x0100;
         float baseX = ((cell >> 24) & 0xFF) * 192f, baseY = ((cell >> 16) & 0xFF) * 192f;
-        System.Collections.Generic.List<Raycasting.BoundingVolume>? geometry = dungeon ? geo.GetLandblockGeometry(cell) : null;
-        if (dungeon && (geometry == null || geometry.Count == 0)) return null;
+        // 2026-12-15 (route lines along the tops of walls and ledges): in a dungeon, the walkable floor of the
+        // dungeon map nearest the line's own height, not the highest surface a down-ray from 2 m over it meets (a wall
+        // top, a ledge, a bridge).
+        DungeonGeometry? map = null;
+        if (dungeon)
+        {
+            try { map = DungeonPathfinder.GetGeometry(cell >> 16, geo.CellDat, geo.DungeonLOS); } catch { map = null; }
+            if (map == null) return null;
+        }
 
         int steps = Math.Clamp((int)MathF.Ceiling(run / FloorStep), 2, 64);
         var heights = new float[steps + 1];
@@ -463,7 +511,7 @@ internal sealed class NavMarkerRenderer
             float t = (float)s / steps;
             float lineY = ay + (by - ay) * t;               // straight-line height (already lifted)
             float gx = baseX + ax + dx * t, gy = baseY + az + dz * t;
-            float floor = dungeon ? DungeonFloor(geometry!, gx, gy, lineY - lift) : geo.GetTerrainZWorld(gx, gy);
+            float floor = dungeon ? MapFloor(map!, gx, gy, lineY - lift) : geo.GetTerrainZWorld(gx, gy);
             // Only snap to a floor near the straight line: never to a floor on another level.
             if (!float.IsNaN(floor) && MathF.Abs(floor + lift - lineY) < 4f)
             {
@@ -478,19 +526,9 @@ internal sealed class NavMarkerRenderer
         return anyFloor ? heights : null;
     }
 
-    /// <summary>Highest floor at or below (gx, gy, nearZ + 2): a down-ray against the dungeon's cell geometry.</summary>
-    private static float DungeonFloor(System.Collections.Generic.List<Raycasting.BoundingVolume> geometry, float gx, float gy, float nearZ)
-    {
-        var origin = new Raycasting.Vector3(gx, gy, nearZ + 2f);
-        var down = new Raycasting.Vector3(0, 0, -1);
-        float best = float.MaxValue;
-        foreach (var v in geometry)
-        {
-            if (v.IsDoor) continue;
-            if (v.RayIntersect(origin, down, 6f, out float d) && d < best) best = d;
-        }
-        return best == float.MaxValue ? float.NaN : origin.Z - best;
-    }
+    /// <summary>The walkable floor (dungeon map) at (gx, gy) nearest nearZ, within 4 m; NaN with none.</summary>
+    private static float MapFloor(DungeonGeometry map, float gx, float gy, float nearZ)
+        => map.TryFloorHeight(gx, gy, nearZ, 4.0, out double h) && map.OnWalkableFloor(gx, gy, h) ? (float)h : float.NaN;
 
     // ═══════════════════════════════════════════════════════════════════
     //  ImGui fallback path — 2D projected lines (original implementation)

@@ -5,6 +5,7 @@ using RynthCore.Loot;
 using RynthCore.Plugin.RynthAi;
 using RynthCore.Plugin.RynthAi.CreatureData;
 using RynthCore.Plugin.RynthAi.LegacyUi;
+using RynthCore.Plugin.Shared;
 using RynthCore.PluginSdk;
 using RynthCore.RynthAiHostTests.Fakes;
 using RynthCore.RynthAiTests.Harness;
@@ -51,7 +52,13 @@ internal static class CombatMathTests
         Check.Eq(Parse("You slash Banderling Scout for 12 points of slashing damage!"), 12, "a melee hit");
         Check.Eq(Parse("You frost the Olthoi Worker for 1 point with Frost Bolt I."), null,
             "\"1 point\" (singular) isn't read: the parser anchors on \"points\" (pinned)");
-        Check.Eq(Parse("You blast Tusker Guard for 999,999 points with Incantation of Force Bolt."), 999999, "just under the 1,000,000 cap");
+        Check.Eq(Parse("You blast Tusker Guard for 999,999 points with Incantation of Force Bolt."), 999999, "a big hit");
+        Check.Eq(Parse("You blast Tusker Guard for 1,000,001 points with Flame Bolt I."), 1000001, "past a million");
+        // InfiniteLeaftide shortens hits over 10,000 (R-20261224-221459-4613).
+        Check.Eq(Parse("Sneak Attack! You nick Ironclaw for 49.2K points with Incantation of Force Streak."), 49200, "49.2K");
+        Check.Eq(Parse("You nick Ursuin Ravager for 97K points with Incantation of Force Streak."), 97000, "97K");
+        Check.Eq(Parse("Critical hit! You smash Sporeling Battlemage for 1.25M points with Incantation of Shock Wave Streak."), 1250000, "1.25M");
+        Check.Eq(Parse("You smash Sporeling Battlemage for 9.9B points with Incantation of Shock Wave Streak."), CombatText.MaxAmount, "clamped, still a hit");
     }
 
     private static void NotOurDamage()
@@ -62,7 +69,8 @@ internal static class CombatMathTests
         Check.Eq(Parse("You gain 1,000 points of experience."), null, "experience");
         Check.Eq(Parse("You heal yourself for 64 points."), null, "a heal (no 'with'/'of ... damage')");
         Check.Eq(Parse("You blast Drudge Skulker for 0 points with Flame Bolt I."), null, "zero");
-        Check.Eq(Parse("You blast Drudge Skulker for 1,000,001 points with Flame Bolt I."), null, "over the sanity cap");
+        Check.Eq(Parse("You blast Drudge Skulker for K points with Flame Bolt I."), null, "a suffix alone");
+        Check.Eq(Parse("You blast Drudge Skulker for 1.2.3K points with Flame Bolt I."), null, "not a number");
         Check.Eq(Parse("You blast Drudge Skulker for many points with Flame Bolt I."), null, "no number");
         Check.Eq(Parse("Drudge Skulker evaded your attack."), null, "an evade");
         Check.Eq(Parse(""), null, "empty");

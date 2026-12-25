@@ -161,6 +161,18 @@ public partial class CombatManager : IDisposable
     // ── Native attack state ──────────────────────────────────────
     // StartAttackRequest auto-repeats — only call once per target.
     private uint _nativeAttackTargetId;
+    // Native attack wedge (2026-11-06, see NativeForThisAttack): the client's own attack state can
+    // be left stuck by a stance change mid-fight, and then every native attack sends nothing.
+    private bool     _nativeResetPending;                          // the next swing goes out as the regular attack
+    private DateTime _lastNativeAttackAt = DateTime.MinValue;
+    private DateTime _nativeQuietSince   = DateTime.MinValue;      // first native attack since the last hit, miss or kill
+    private int      _nativeQuietAttacks;
+    private int      _nativeFallbackTargetId;                      // regular attacks until the target changes
+    private bool     _nativeStanceSeen = true;                     // last tick was in Melee/Missile (WatchNativeStance)
+    internal const double NativeResetWindowMs  = 5000;   // a native attack this recent when the stance left = mid-fight
+    internal const double NativeFallbackMs     = 10_000; // native attacks with no hit, miss or kill this long = fall back
+    internal const int    NativeFallbackAttacks = 4;     // ... and at least this many of them
+    internal const double NativeQuietGapMs     = 5000;   // no native attack this long: the quiet clock starts over
 
     private bool _facingTarget;
     // True only on attack cycles where an OFFENSIVE damage spell was actually
@@ -237,7 +249,7 @@ public partial class CombatManager : IDisposable
     // counting it as an attack (no attack interval starts, so the wall goes once settled).
     private bool _wallFaceHeld;
     /// <summary>Tests: the clock the wall facing reads.</summary>
-    internal Func<DateTime> WallClock { get; set; } = () => DateTime.Now;
+    internal Func<DateTime> WallClock { get; set; } = () => RynthClock.Now;
 
     // ── Magic cast cadence guard ────────────────────────────────────────────
     // Don't issue the next combat cast until the previous one's server windup
@@ -255,7 +267,11 @@ public partial class CombatManager : IDisposable
     // Grace period: keep activeTargetId alive for this long after it disappears from scan,
     // so a single bad LOS result or scan gap doesn't hand control to navigation.
     private DateTime _targetLostScanTime = DateTime.MinValue;
+    // The last scan that left the fight target out for a wall in the way: the drop line says why
+    // (R-20261119-114214-b9ed: "scan grace expired" didn't say it was line of sight).
+    private DateTime _engagedLosBlockedAt = DateTime.MinValue;
     private const double TARGET_SCAN_GRACE_MS = 1500.0;
+    private const double WalledCancelMs = 400.0;   // out of sight this long: end the server's repeating attack
 
     // The locked target (see HandleCombatTrigger: with Target Lock on it is held until it dies,
     // leaves Monster Range or a higher-priority monster shows up). Prevents spinning caused by
@@ -294,9 +310,28 @@ public partial class CombatManager : IDisposable
     /// <summary>
     /// True = don't lock a new target yet. RynthAi answers true with Boost Loot Priority on while
     /// our kill's corpse forms or is looted (RynthAiPlugin.BoostLootHoldsNewTarget): one kill, one
-    /// loot. A monster within CloseAttackYards is still fought at once. Null = never hold.
+    /// loot. A monster within CloseAttackYards, or one in the scan hitting us, is still fought at
+    /// once. Null = never hold.
     /// </summary>
     public Func<bool>? HoldNewTarget { get; set; }
+    /// <summary>Why HoldNewTarget holds, for its one log line (null: Boost Loot Priority's words).</summary>
+    public Func<string>? HoldNewTargetWhy { get; set; }
+
+    /// <summary>
+    /// True = leave this monster (its id) out of the scan. The hunt fence answers true for a monster
+    /// outside its circle (RynthAiPlugin.FenceSkipsTarget). The target being fought and a forced one
+    /// are never asked. Null = never skip.
+    /// </summary>
+    public Func<int, bool>? SkipTarget { get; set; }
+
+    /// <summary>
+    /// True = a player (another character, ours) or someone's pet or summon: never a target, not even
+    /// the engaged or a forced one. The object cache files other players as Monster and players are
+    /// attackable, so the class and attackable checks let them through (R-20261206-211001-26f2: an
+    /// Allegiance Avatar was cast at, and other players were attacked). RynthAiPlugin.IsPlayerOrPet
+    /// answers it. Null = no check.
+    /// </summary>
+    public Func<int, bool>? IsPlayerOrPet { get; set; }
     private bool _newTargetHeldLogged;
 
     /// <summary>
@@ -404,6 +439,9 @@ public partial class CombatManager : IDisposable
     private DateTime _pendingJudgeCastAt = DateTime.MinValue;
     private int _pendingJudgeTargetId = 0;
     private bool _damageSincePendingCast;
+    // A "<name> resists your spell" in the window whose name another monster nearby shares: it may be
+    // a late bolt at that other one, so the cast is neither a hit nor a miss (NoteAttackReachedFromChat).
+    private bool _ambiguousReachSincePendingCast;
     private DateTime _targetLockedAt     = DateTime.MinValue;
     // The current lock replaced another live target (a switch), not a lock after a kill or drop.
     private bool     _lockWasSwitch;
@@ -484,6 +522,10 @@ public partial class CombatManager : IDisposable
     // the scanner would re-lock the dead-but-not-yet-corpse mob and burn another
     // cast on it. Self-prunes at the top of ScanNearbyTargets.
     private readonly Dictionary<int, DateTime> _recentlyKilled = new();
+    /// <summary>Attack spells already said in chat to lack components (once per spell per session).</summary>
+    private readonly HashSet<int> _noComponentsAnnounced = new();
+    /// <summary>An attack spell the server refused for components: (spell name, what RynthAi does instead). The plugin shows it (Huds/CastWarningHud).</summary>
+    internal Action<string, string>? NoComponentsWarning { get; set; }
     private readonly List<int> _killPruneScratch = new();
     private const double RECENTLY_KILLED_SUPPRESS_MS = 4000.0;  // confirmed kill
     private const double PREDICTED_SWAP_SUPPRESS_MS  = 2000.0;  // predicted kill (re-acquirable if it survived)
@@ -583,6 +625,62 @@ public partial class CombatManager : IDisposable
     private const double KILL_CONFIDENCE = 0.80; // predict kill if remaining HP <= avg cast damage * this
     private const int    KILL_MIN_SAMPLES = 3;    // need this many learned hits before trusting the avg
 
+    // A boss swapped off as dead with a third of its health left (report R-20261025-183343-727b,
+    // Conquest, 2026-10-25): "Predicted kill shot 0x80621EBC 'Curator of Torment' (cast#37
+    // hp~450250 dealt~294989)". Path A (casts-to-kill) fires on the cast COUNT alone: the learned
+    // average said ~37 Flame Bolts kill a Curator (kills other players helped with teach a low
+    // count), so cast #37 was "the kill" although the damage math said ~155,000 HP were left and
+    // one bolt does 5-12k, and the server's own health (34% on the re-lock) agreed. Now either
+    // prediction is called off when the evidence we have says this cast can't finish it: the
+    // fight target's fresh server health, or (once damage has landed) the HP pool minus the
+    // damage dealt, leaves more than KILL_VETO_REACH casts' worth: what is left after this cast
+    // must be under half a cast (the margin for the roll: earlier low rolls, this one high). So a
+    // normal mob's finishing cast still swaps, and a one-shot (nothing landed yet) keeps path A.
+    private const double KILL_VETO_REACH = 1.5;
+    private int _killShotVetoLoggedFor;            // fight target the "not predicted" line was logged for (once a fight)
+    // The fight target's last SERVER health (OnUpdateHealth via the plugin; ACE sends it only for
+    // the selected target) and when it came, and when our last hit on it landed: a reading older
+    // than the last hit doesn't count that hit, and one from before the fight isn't this fight's.
+    private float    _fightHealth = -1f;
+    private DateTime _fightHealthAt = DateTime.MinValue;
+    private DateTime _fightLastHitAt = DateTime.MinValue;
+    private const double FightHealthHitSlackMs = 500;   // health and the hit's chat line arrive in either order
+
+    // The armed cast's own hit (same report): the swap waits for the cast gesture to release,
+    // and a Flame Bolt's gesture released 800 ms AFTER its bolt had hit ("You singe Curator of
+    // Torment for 7883 points" at 58.107, swap at 58.920). ACE sends the killer the death
+    // message instead of a damage line on a killing blow, so a damage line on the armed target
+    // means it survived the cast that was to kill it: the swap is called off. A line under
+    // ArmedHitMinMs after the cast is the previous cast's projectile (no windup is that short).
+    private const double ArmedHitMinMs = 1000;
+
+    // A predicted kill whose death isn't confirmed yet still counts as a monster in range (same
+    // report): the swap hid the Curator from the scan for PREDICTED_SWAP_SUPPRESS_MS, the
+    // Rynthid it swapped to died at once, and with the scan empty HasTargets went false, so the
+    // corpse gate let looting claim a corpse and open it for 4.6 s while the live Curator, 1.9 m
+    // away, hit the player. Until the kill notice, health 0 or the corpse confirms its death,
+    // or the suppression ends and the scan has it again, it counts for HasTargets,
+    // HasCloseThreat (so HasEngageableTarget: combat keeps the tick, no corpse is claimed, no
+    // starved loot turn) and the idle peace-mode swap. id -> when it was swapped off (TargetClock).
+    // A kill notice matched by name to a monster other than the fight target is held here the
+    // same way (SuppressGuessedDeath): the name can match the wrong one of a same-named pack.
+    private readonly Dictionary<int, DateTime> _predictedDeathPending = new();
+    private readonly List<int> _predictedDeathScratch = new();
+
+    // A predicted kill that lived, and the bot not going back to it (R-20261127-144058-8cb2): the
+    // third Force Bolt at a Guardian Armoredillo was the predicted kill (hp~1800, dealt~1393), the
+    // swap locked a fresh Tamed Armoredillo, the bolt was resisted, and with Target Lock on the
+    // bot fought the fresh one to its death (13 s) before it finished the Guardian, at 23%. Now
+    // the predicted kill takes the lock back from the monster the swap locked once it is known to
+    // be alive (a damage, resist or evade line on it after the swap, or still alive when the swap's
+    // window ends), for ReclaimWindowMs after the swap. Fought again, it is never predicted again
+    // (PredictionFailed), so the two can't trade the lock.
+    private int _reclaimSurvivorId;          // swapped off as a predicted kill (0: none)
+    private int _reclaimFromId;              // the monster locked after that swap (0: none yet)
+    private DateTime _reclaimSwapAt = DateTime.MinValue;
+    private bool _reclaimReady;              // the survivor is known to be alive
+    internal const double ReclaimWindowMs = 10_000;
+
     internal void SetDamageStores(CreatureProfileStore? creatures, MonsterDamageStore? damage)
     {
         _creatureStore = creatures;
@@ -605,6 +703,31 @@ public partial class CombatManager : IDisposable
     // -1 = no scan has run yet this session.
     public int LastScanTotalMonsters { get; private set; } = -1;  // real monsters the client renders
     public int LastScanInRing { get; private set; } = -1;         // of those, within MonsterRange
+
+    /// <summary>
+    /// Monsters within Pet Range at the last scan, out past Monster Range too (2026-12-18: with Monster Range 8 and
+    /// Pet Range 20 the pet waited for a monster at 8, and then for a gap between attacks). Counted as the scan would fight them: not a player or pet, not on the never-attack
+    /// list or blacklisted, no ghost, attackable, alive, Priority above 0. Line of sight isn't checked.
+    /// </summary>
+    public int MonstersInPetRange { get; private set; }
+    /// <summary>The Pet Range <see cref="MonstersInPetRange"/> was counted with (-1: not counted). After the setting changes, the count is an answer to the old one until the next scan.</summary>
+    public double PetRangeCounted { get; private set; } = -1;
+    /// <summary>
+    /// The last scan is recent, so what it counted is still there. It stops while Combat or the bot is off and in
+    /// portal space; its last answer must not be acted on after that.
+    /// </summary>
+    public bool ScanIsFresh => (RynthClock.Now - _lastScanTime).TotalMilliseconds <= ScanFreshMs;
+    internal const int ScanFreshMs = 2_000;
+
+    private bool CountsForPets(WorldObject wo)
+    {
+        if (IsPlayerOrPet != null && IsPlayerOrPet(wo.Id)) return false;
+        if (IsUserBlacklistedName(wo.Name) || _blacklistManager.IsBlacklisted(wo.Id) || Ghosts.IsGhost(wo.Id)) return false;
+        if (_recentlyKilled.ContainsKey(wo.Id)) return false;
+        if (_host.HasObjectIsAttackable && !_host.ObjectIsAttackable((uint)wo.Id)) return false;
+        if (_worldFilter.GetHealthRatio(wo.Id) == 0f) return false;
+        return PriorityOf(wo.Id) > 0;
+    }
     public int LastScanPossible { get; private set; } = -1;       // survive all combat filters (= candidates)
     public int LastScanLosBlocked { get; private set; } = -1;     // in range + attackable but wall-blocked
 
@@ -647,6 +770,8 @@ public partial class CombatManager : IDisposable
     private List<MonsterRule>? _priorityCacheRules;
     private const double PriorityCacheMs = 1000;
     private int _lockedPriority;
+    private (int Locked, int Other) _lockHeldOverLogged;   // the last "Target Lock keeps" line (HandleCombatTrigger)
+    private bool _lockByPlayer;   // the lock came from the player's pick (TryLockForcedTarget), not the bot's
 
     /// <summary>With Target Lock off, an attack at the locked target this recent, with no
     /// damage landed since, is still on its way: no switch until it lands or this passes.
@@ -666,6 +791,18 @@ public partial class CombatManager : IDisposable
     /// <see cref="_lastAttackedTargetId"/>. Bounds the in-flight hold.</summary>
     private DateTime _lastAttackedAt = DateTime.MinValue;
 
+    /// <summary>The last offensive cast sent, at whom and when (TargetClock), before any judgement:
+    /// the in-flight hold's view of a cast that has just gone out.</summary>
+    private int _castSentTargetId;
+    private DateTime _castSentAt = DateTime.MinValue;
+
+    /// <summary>An offensive cast went out at <paramref name="targetId"/> (internal for tests).</summary>
+    internal void NoteCastSent(int targetId)
+    {
+        _castSentTargetId = targetId;
+        _castSentAt = TargetClock();
+    }
+
     // Incumbent continuity across scan gaps. ScanNearbyTargets drops a target on
     // a single bad LOS result or a transient miss — the candidate list has been
     // observed oscillating 14<->17 entries tick to tick. Picking only from what is
@@ -676,7 +813,7 @@ public partial class CombatManager : IDisposable
     private DateTime _lockedLastSeenInScan = DateTime.MinValue;
 
     /// <summary>Tests: the clock target selection reads (scan grace, in-flight hold).</summary>
-    internal Func<DateTime> TargetClock { get; set; } = () => DateTime.Now;
+    internal Func<DateTime> TargetClock { get; set; } = () => RynthClock.Now;
 
     public struct ScannedTarget
     {
@@ -699,8 +836,11 @@ public partial class CombatManager : IDisposable
     internal MonsterDamageStore?   DamageStore   => _damageStore;    // per-monster pet choice (PetManager)
     internal CreatureProfileStore? CreatureStore => _creatureStore;  // learned resists (PetManager)
 
-    /// <summary>True when combat has an active target or viable targets nearby. Used to block navigation.</summary>
-    public bool HasTargets => activeTargetId != 0 || _scannedTargets.Count > 0;
+    /// <summary>True when combat has an active target or viable targets nearby. Used to block navigation
+    /// and by the corpse gates. A predicted kill still alive in MonsterRange counts until its death is
+    /// confirmed (see <see cref="_predictedDeathPending"/>).</summary>
+    public bool HasTargets => activeTargetId != 0 || _scannedTargets.Count > 0
+                              || PredictedDeathPendingWithin(System.Math.Max(1, _settings.MonsterRange));
 
     // Monsters that passed range/attackable checks but were LOS-blocked by walls.
     // Non-zero means a monster is nearby but not yet visible — nav should stop.
@@ -715,11 +855,216 @@ public partial class CombatManager : IDisposable
     {
         for (int i = 0; i < _scannedTargets.Count; i++)
             if (_scannedTargets[i].Distance <= yd) return true;
+        return PredictedDeathPendingWithin(yd);
+    }
+
+    /// <summary>
+    /// True when a monster swapped off as a predicted kill is, as far as we know, still alive within
+    /// <paramref name="yd"/>: its death isn't confirmed (kill notice, health 0, corpse, deleted) and
+    /// the scan suppression from the swap hasn't ended (after that the scan itself has it again).
+    /// No side effects (the arbiter's pure path); ScanNearbyTargets prunes the map.
+    /// </summary>
+    private bool PredictedDeathPendingWithin(double yd)
+    {
+        if (_predictedDeathPending.Count == 0) return false;
+        DateTime now = TargetClock();
+        int me = unchecked((int)_playerId);
+        foreach (var kv in _predictedDeathPending)
+        {
+            if ((now - kv.Value).TotalMilliseconds > PREDICTED_SWAP_SUPPRESS_MS) continue;
+            if (!IsLiveMonster(kv.Key)) continue;
+            if (me == 0 || _worldFilter.Distance(me, kv.Key) > yd) continue;
+            return true;
+        }
         return false;
+    }
+
+    /// <summary>The object is a monster the server hasn't said is dead (health 0) and isn't a corpse.</summary>
+    private bool IsLiveMonster(int id)
+    {
+        var wo = _worldFilter[id];
+        return wo != null && (int)wo.ObjectClass == (int)AcObjectClass.Monster
+               && _worldFilter.GetHealthRatio(id) != 0f;
+    }
+
+    /// <summary>
+    /// ScanNearbyTargets: drop pending predicted kills that are confirmed dead or whose window is
+    /// over. One that is still alive at the end of its window is back in the scan from this tick
+    /// (its suppression ended), which the log says, so combat goes back to it at once.
+    /// </summary>
+    private void PrunePredictedDeaths()
+    {
+        if (_predictedDeathPending.Count == 0) return;
+        DateTime now = TargetClock();
+        _predictedDeathScratch.Clear();
+        foreach (var kv in _predictedDeathPending)
+        {
+            bool alive = IsLiveMonster(kv.Key);
+            bool over = (now - kv.Value).TotalMilliseconds > PREDICTED_SWAP_SUPPRESS_MS;
+            if (alive && !over) continue;
+            _predictedDeathScratch.Add(kv.Key);
+            bool guessed = _guessedDeaths.Contains(kv.Key);
+            if (!alive) continue;   // health 0 or the corpse: dead after all, nothing to say
+            // Alive at the end of the window: lift the swap's suppression now, whatever RynthClock
+            // says (TargetClock is that clock outside tests). A confirmed kill took the id out of
+            // this map in OnKillNotification, so its longer suppression is never lifted here.
+            _recentlyKilled.Remove(kv.Key);
+            NoteReclaimAlive(kv.Key);
+            _host.Log(guessed
+                ? $"[RynthAi] Kill notice matched by name to 0x{(uint)kv.Key:X8} '{_worldFilter[kv.Key]?.Name}' not confirmed " +
+                  $"{(now - kv.Value).TotalSeconds:0.0} s later and it is still alive: it is a target again."
+                : $"[RynthAi] Predicted kill of 0x{(uint)kv.Key:X8} '{_worldFilter[kv.Key]?.Name}' not confirmed " +
+                  $"{(now - kv.Value).TotalSeconds:0.0} s after the swap and it is still alive: it is a target again.");
+        }
+        for (int i = 0; i < _predictedDeathScratch.Count; i++)
+        {
+            _predictedDeathPending.Remove(_predictedDeathScratch[i]);
+            _guessedDeaths.Remove(_predictedDeathScratch[i]);
+        }
+    }
+
+    /// <summary>A predicted kill was hit after the swap (a damage line, which a killing blow never
+    /// sends): it is alive. Back in the scan now, not at the end of the suppression window.</summary>
+    private void NotePredictedKillSurvived(int id, int amount)
+    {
+        if (id == 0 || !_predictedDeathPending.Remove(id)) return;
+        _recentlyKilled.Remove(id);
+        bool guessed = _guessedDeaths.Remove(id);
+        NoteReclaimAlive(id);
+        _host.Log(guessed
+            ? $"[RynthAi] Kill notice matched by name to 0x{(uint)id:X8} '{_worldFilter[id]?.Name}', but it took a {amount}-point hit: " +
+              "it is alive, a target again."
+            : $"[RynthAi] Predicted kill of 0x{(uint)id:X8} '{_worldFilter[id]?.Name}' took a {amount}-point hit after the swap: " +
+              "it is alive, a target again.");
+    }
+
+    /// <summary>
+    /// "X resists your spell" or "X evaded your attack" (<paramref name="missed"/>: "resisted" or
+    /// "evaded"): the attack reached X and didn't kill it (R-20261127-144058-8cb2: the predicted
+    /// kill's bolt was resisted 640 ms after the swap). The armed swap whose own cast it is is
+    /// called off, as its hit does (NoteFightHit); a predicted kill already swapped off is alive.
+    /// Matched by name, so nothing is done when another monster of that name could be the one.
+    /// </summary>
+    private void NoteMissOnPredicted(string who, string missed)
+    {
+        if (_predictKillSwapArmed && _fightTargetId != 0 && _predictArmTargetId == _fightTargetId && NameIs(_fightTargetId, who))
+        {
+            double sinceCast = (RynthClock.Now - _predictArmCastAt).TotalMilliseconds;
+            if (sinceCast >= ArmedHitMinMs)
+            {
+                _predictKillSwapArmed = false;
+                _host.Log($"[RynthAi] Predicted kill shot 0x{(uint)_fightTargetId:X8} '{_worldFilter[_fightTargetId]?.Name}' called off: " +
+                          $"it {missed} the cast {sinceCast:0} ms after it went out and is still alive " +
+                          $"(cast#{_fightCastCount} hp~{_fightTargetMaxHp:0} dealt~{_fightDamage:0}).");
+            }
+            return;
+        }
+        if (_predictedDeathPending.Count == 0) return;
+        // The target's own miss (or can't tell): its name is the line's. The fight starts at the first
+        // cast, so the target just locked is checked too.
+        if (NameIs(_fightTargetId, who) || NameIs(activeTargetId, who) || NameIs(_lockedTargetId, who)) return;
+        int match = 0;
+        foreach (var kv in _predictedDeathPending)
+        {
+            if (!NameIs(kv.Key, who)) continue;
+            if (match != 0) return;   // two of that name pending: can't tell which
+            match = kv.Key;
+        }
+        if (match == 0) return;
+        _predictedDeathPending.Remove(match);
+        _recentlyKilled.Remove(match);
+        bool guessed = _guessedDeaths.Remove(match);
+        NoteReclaimAlive(match);
+        _host.Log(guessed
+            ? $"[RynthAi] Kill notice matched by name to 0x{(uint)match:X8} '{_worldFilter[match]?.Name}', but it {missed} an attack: " +
+              "it is alive, a target again."
+            : $"[RynthAi] Predicted kill of 0x{(uint)match:X8} '{_worldFilter[match]?.Name}' {missed} an attack after the swap: " +
+              "it is alive, a target again.");
+    }
+
+    /// <summary>The predicted kill swapped off last is alive: the selection may take the lock back to it.</summary>
+    private void NoteReclaimAlive(int id)
+    {
+        if (id == 0 || id != _reclaimSurvivorId) return;
+        if (ReclaimElapsedMs(TargetClock()) > ReclaimWindowMs) { ClearReclaim(); return; }
+        _reclaimReady = true;
+    }
+
+    // The reclaim window counts the time target selection runs, not time combat didn't have the
+    // tick (R-20261211-144156-c154): the survivor was known alive 2 s after the swap, then a heal
+    // hold kept combat off the tick for 22 s, the window ran out unseen, and the guard left at 9%
+    // waited 37 s while the bot fought the fresh one. A gap this long between two selections is
+    // a pause (selection runs every combat tick, tens of ms apart): the window is moved on by it.
+    private DateTime _lastSelectionAt = DateTime.MinValue;
+    internal const double SelectionPauseMs = 1500;
+
+    private void PauseReclaimWindowOverGap()
+    {
+        DateTime now = TargetClock();
+        if (_reclaimSurvivorId != 0 && _lastSelectionAt != DateTime.MinValue && _reclaimSwapAt != DateTime.MinValue)
+        {
+            TimeSpan gap = now - _lastSelectionAt;
+            if (gap.TotalMilliseconds > SelectionPauseMs && _lastSelectionAt >= _reclaimSwapAt)
+                _reclaimSwapAt += gap;
+        }
+        _lastSelectionAt = now;
+    }
+
+    /// <summary>Time since the predicted-kill swap that counts for the reclaim window: a pause in
+    /// target selection still going on (not yet moved past by PauseReclaimWindowOverGap) is left out.</summary>
+    private double ReclaimElapsedMs(DateTime now)
+    {
+        double elapsed = (now - _reclaimSwapAt).TotalMilliseconds;
+        if (_lastSelectionAt != DateTime.MinValue && _lastSelectionAt >= _reclaimSwapAt)
+        {
+            double idle = (now - _lastSelectionAt).TotalMilliseconds;
+            if (idle > SelectionPauseMs) elapsed -= idle;
+        }
+        return elapsed;
+    }
+
+    private void ClearReclaim()
+    {
+        _reclaimSurvivorId = 0;
+        _reclaimFromId = 0;
+        _reclaimReady = false;
+        _reclaimSwapAt = DateTime.MinValue;
+    }
+
+    /// <summary>
+    /// Target selection: the predicted kill swapped off last turned out alive, and the target is
+    /// still the monster that swap locked: the survivor, in the scan, inside Monster Range and of
+    /// at least the target's Priority, takes the lock back (Target Lock or not; not over a target
+    /// the player picked, and not while an attack at the target is on its way). Null: no switch.
+    /// </summary>
+    private string? ReclaimSurvivor(DateTime now, double acquireRange, out ScannedTarget back)
+    {
+        back = default;
+        if (_reclaimSurvivorId == 0) return null;
+        if (ReclaimElapsedMs(now) > ReclaimWindowMs) { ClearReclaim(); return null; }
+        if (!_reclaimReady || _lockByPlayer || _lockedTargetId == 0 || _lockedTargetId != _reclaimFromId) return null;
+        bool found = false;
+        foreach (var c in _scannedTargets)
+            if (c.Id == _reclaimSurvivorId) { back = c; found = true; break; }
+        if (!found || back.Distance > acquireRange || PriorityOf(back.Id) < _lockedPriority) return null;
+        if (_blacklistManager.IsBlacklisted(back.Id) || _recentlyKilled.ContainsKey(back.Id)) return null;
+        if (AttackInFlightAtLocked(now)) return null;
+        return $"the predicted kill 0x{(uint)back.Id:X8} '{_worldFilter[back.Id]?.Name}' survived: back to it, " +
+               $"{(now - _reclaimSwapAt).TotalSeconds:0.0} s after the swap";
     }
 
     /// <summary>True only when actively attacking a specific target. Unlike HasTargets, this is false between kills even when more monsters are scanned nearby.</summary>
     public bool IsActivelyEngaged => activeTargetId != 0;
+
+    /// <summary>
+    /// How long ago the current target was locked while its first attack or cast hasn't gone out
+    /// ([CombatLatency]'s pending engagement); -1 when there is none. The looter's starved turn holds
+    /// a corpse open for it (CorpseOpenController, StarvedOpenYieldsMs; 2026-11-15).
+    /// </summary>
+    public double FirstAttackPendingMs =>
+        _latency.Pending && activeTargetId != 0 && _targetLockedAt != DateTime.MinValue
+            ? Math.Max(0, (RynthClock.Now - _targetLockedAt).TotalMilliseconds)
+            : -1;
 
     /// <summary>Yards inside which a scanned mob counts as "on top of me".</summary>
     private const double CloseAttackYards = 5.0;
@@ -737,16 +1082,96 @@ public partial class CombatManager : IDisposable
     /// scan always runs and has no side effects, so a close-range scanned mob
     /// is the non-circular signal.
     /// </summary>
-    public bool IsUnderCloseAttack => IsActivelyEngaged || HasCloseThreat(CloseAttackYards);
+    public bool IsUnderCloseAttack => IsActivelyEngaged || HasCloseThreat(CloseAttackYards) || IsBeingHitByScanned;
 
     /// <summary>
-    /// HoldNewTarget says wait (Boost Loot Priority, a kill's corpse to loot) and no monster is
-    /// within CloseAttackYards. One log line per hold.
+    /// A monster in the scan (inside Monster Range, in sight, attackable) hit us, or swung and
+    /// missed, within HitTakenRecentMs (2026-11-22). "On top of me" was distance only: a monster
+    /// beyond CloseAttackYards that is hitting the character (an archer, a caster, a big monster
+    /// whose middle stands more than 5 yd off) counted as no fight, so with Boost Loot Priority the
+    /// looter kept the tick and combat locked nothing while it hit (#rynthsuite 11-15: "a mob
+    /// spawns and approaches me ... I just stand there and take hits"). A hit line names the monster,
+    /// not its object: any scanned monster of that name counts. No side effects (the arbiter's path).
+    /// </summary>
+    public bool IsBeingHitByScanned
+    {
+        get
+        {
+            if (_hitTakenAt.Count == 0 || _scannedTargets.Count == 0) return false;
+            DateTime now = TargetClock();
+            for (int i = 0; i < _scannedTargets.Count; i++)
+            {
+                string? name = _scannedTargets[i].Name;
+                if (!string.IsNullOrEmpty(name) && _hitTakenAt.TryGetValue(CombatText.WithoutThe(name), out DateTime at)
+                    && (now - at).TotalMilliseconds <= HitTakenRecentMs)
+                    return true;
+            }
+            return false;
+        }
+    }
+
+    /// <summary>A monster's hit or miss on us counts as "on me" this long (a swing every 1-3 s; a
+    /// bow or a spell a little slower).</summary>
+    internal const double HitTakenRecentMs = 4000;
+
+    // Monster name -> when its last hit or miss on us came (NoteHitTaken). Names are the hit lines'.
+    private readonly Dictionary<string, DateTime> _hitTakenAt = new(StringComparer.OrdinalIgnoreCase);
+
+    // "You evaded Olthoi Warrior!": the monster swung at us and missed.
+    private static readonly System.Text.RegularExpressions.Regex EvadedIncoming = new(
+        @"^You evaded (?:the )?(?<name>.+?)!",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>A combat chat line: a monster's hit on us ("X slashes your leg for N points of ...")
+    /// or its miss ("You evaded X!") is noted for <see cref="IsBeingHitByScanned"/>.</summary>
+    internal void NoteHitTaken(string text)
+    {
+        string? name = null;
+        if (text.StartsWith("You ", StringComparison.Ordinal))
+        {
+            var e = EvadedIncoming.Match(text);
+            if (e.Success) name = e.Groups["name"].Value.Trim();
+        }
+        else
+        {
+            var m = IncomingDamage.Match(text);
+            if (m.Success) name = m.Groups["name"].Value.Trim();
+        }
+        if (string.IsNullOrEmpty(name)) return;
+        DateTime now = TargetClock();
+        if (_hitTakenAt.Count >= 64)
+        {
+            _hitTakenPruneScratch.Clear();
+            foreach (var kv in _hitTakenAt)
+                if ((now - kv.Value).TotalMilliseconds > HitTakenRecentMs) _hitTakenPruneScratch.Add(kv.Key);
+            foreach (string k in _hitTakenPruneScratch) _hitTakenAt.Remove(k);
+        }
+        _hitTakenAt[CombatText.WithoutThe(name)] = now;
+        _lastHitTakenAt = now;   // any monster: the swap to peace waits (PeaceBlockedBy)
+    }
+    private readonly List<string> _hitTakenPruneScratch = new();
+
+    /// <summary>
+    /// Boost Loot Priority's "corpses first" (2026-11-22, RynthAiPlugin.BoostLootFirst.cs): true while the
+    /// hold below applies with a monster within CloseAttackYards too. Null or false: the old rule (a close
+    /// monster is fought at once).
+    /// </summary>
+    public Func<bool>? HoldNewTargetThroughThreat { get; set; }
+
+    /// <summary>
+    /// HoldNewTarget says wait (Boost Loot Priority, a kill's corpse to loot), no monster is
+    /// within CloseAttackYards and none in the scan is hitting us (IsBeingHitByScanned). One log
+    /// line per hold.
+    /// HoldNewTargetThroughThreat (Boost Loot Priority, corpses first) holds it through both.
     /// </summary>
     private bool NewTargetHeldForLoot()
     {
         bool held;
-        try { held = HoldNewTarget?.Invoke() == true && !HasCloseThreat(CloseAttackYards); }
+        try
+        {
+            held = HoldNewTarget?.Invoke() == true
+                   && ((!HasCloseThreat(CloseAttackYards) && !IsBeingHitByScanned) || HoldNewTargetThroughThreat?.Invoke() == true);
+        }
         catch { held = false; }
         if (!held)
         {
@@ -756,7 +1181,9 @@ public partial class CombatManager : IDisposable
         if (!_newTargetHeldLogged)
         {
             _newTargetHeldLogged = true;
-            _host.Log("[CombatTarget] next target waits: Boost Loot Priority loots the kill first");
+            string why = "Boost Loot Priority loots the kill first";
+            try { if (HoldNewTargetWhy?.Invoke() is { Length: > 0 } w) why = w; } catch { }
+            _host.Log("[CombatTarget] next target waits: " + why);
         }
         return true;
     }
@@ -903,9 +1330,9 @@ public partial class CombatManager : IDisposable
     /// </summary>
     public void ScanNearbyTargets()
     {
-        if ((DateTime.Now - _lastScanTime).TotalMilliseconds < SCAN_INTERVAL_MS)
+        if ((RynthClock.Now - _lastScanTime).TotalMilliseconds < SCAN_INTERVAL_MS)
             return;
-        _lastScanTime = DateTime.Now;
+        _lastScanTime = RynthClock.Now;
 
         // Raycast just became ready (warmup→ready edge, flagged on the bg
         // thread): one-time clean slate. Whatever got blacklisted or had its
@@ -929,7 +1356,7 @@ public partial class CombatManager : IDisposable
         // cleared lazily). Allocation-free: scratch list is reused.
         if (_recentlyKilled.Count > 0)
         {
-            DateTime now = DateTime.Now;
+            DateTime now = RynthClock.Now;
             _killPruneScratch.Clear();
             foreach (var kv in _recentlyKilled)
                 if (now >= kv.Value)            // Value = expiry time
@@ -937,10 +1364,17 @@ public partial class CombatManager : IDisposable
             for (int i = 0; i < _killPruneScratch.Count; i++)
                 _recentlyKilled.Remove(_killPruneScratch[i]);
         }
+        PrunePredictedDeaths();   // before the loop: a predicted kill still alive is scanned again this tick
 
         _scannedTargets.Clear();
+        _passedOver.Clear();
+        _beyondRange.Clear();
         _nearbyNoLos = 0;
+        BeginDoorScan();   // closed doors on the line (CombatManager.Doors.cs), read when first needed
         int scanTotal = 0, scanRing = 0;   // D2 telemetry, published after the loop
+        // Pet Range is its own ring (PetManager): a monster inside it brings the pet out though it is past Monster Range.
+        int petRing = 0;
+        double petRange = _settings.SummonPets ? Math.Max(1, _settings.CustomPetRange) : -1;
         int playerId = (int)_playerId;
         if (playerId == 0) return;
 
@@ -960,6 +1394,7 @@ public partial class CombatManager : IDisposable
             attackType = DetermineAttackTypeForLOS();
         bool losDebug = _settings.LosDebugLog;
         if (losDebug) LogLosDebugWeapon();
+        bool noteLos = BeginLosVerdicts();   // Show Line of Sight (CombatManager.LosVerdicts.cs)
 
         // The player's position once per scan: Distance(player, mob) re-read it for every
         // creature, two host reads per monster 20 times a second (2026-10-02 flood work).
@@ -972,6 +1407,7 @@ public partial class CombatManager : IDisposable
         {
             if (hasPlayerPos) Ghosts.OnPlayerLandblock(meCell >> 16);
             Ghosts.CheckMoved(TargetSpot);
+            Ghosts.ExpireSuspects(RynthClock.Now);
         }
 
         foreach (var wo in _worldFilter.GetLandscape())
@@ -990,11 +1426,12 @@ public partial class CombatManager : IDisposable
             // filters below — that's what distinguishes "out of range" from "all filtered out".
             scanTotal++;
             bool hasMobPos = false;
-            float tx = 0f, ty = 0f;
+            float tx = 0f, ty = 0f, tz = 0f;
             double dist = hasPlayerPos
-                ? _worldFilter.DistanceFrom(meCell, meX, meY, meZ, wo.Id, out hasMobPos, out tx, out ty)
+                ? _worldFilter.DistanceFrom(meCell, meX, meY, meZ, wo.Id, out hasMobPos, out tx, out ty, out tz)
                 : double.MaxValue;
             if (dist <= maxDist) scanRing++;
+            if (dist <= petRange && CountsForPets(wo)) petRing++;
 
             // Cache name->wcid (once per type) for AOE kill attribution (tier 5): a mob wiped
             // by an area cast we never directly fought is credited by matching its death message.
@@ -1021,26 +1458,69 @@ public partial class CombatManager : IDisposable
             // Target lock (/ra targetlock): the player picked this one; the name list and
             // Priority 0 don't keep it out (attackable, alive and LOS still do).
             bool isForced = wo.Id != 0 && wo.Id == ForcedTargetId;
-            if (dist > (isEngaged || isForced ? Math.Max(maxDist, DisengageDistance) : maxDist)) continue;
+            if (dist > (isEngaged || isForced ? Math.Max(maxDist, DisengageDistance) : maxDist))
+            {
+                // Just past Monster Range: noted (no other reads here) so the fight can say when a
+                // higher-priority monster is left only because of the Monster Range setting.
+                if (!isEngaged && dist <= maxDist + PassedOverBeyondRangeM)
+                    _beyondRange.Add(new PassedOverMonster { Id = wo.Id, Distance = dist, Why = "" });
+                continue;
+            }
+            // A player or a player's pet or summon is never fought, whatever the cache calls it.
+            if (IsPlayerOrPet != null && IsPlayerOrPet(wo.Id)) continue;
+            // The hunt fence (RynthAiPlugin.HuntFence.cs): a monster outside it is left alone. The one
+            // being fought is kept.
+            if (!isEngaged && !isForced && SkipTarget != null && SkipTarget(wo.Id)) continue;
+            // Left out below for a reason that can hide a monster worth fighting: noted for the
+            // lock line's "passed over" (CombatManager.PassedOver.cs). In range, not the target.
+            bool notePassed = !isEngaged && dist <= maxDist;
 
             // User-configured "never attack" list — excluded from acquisition
             // entirely (an already-engaged match drops out of _scannedTargets
             // here and is released by the scan-grace timer in Think).
-            if (!isForced && IsUserBlacklistedName(wo.Name)) continue;
+            if (!isForced && IsUserBlacklistedName(wo.Name))
+            {
+                if (notePassed) NotePassedOver(wo.Id, dist, PassedOverNeverAttack);
+                continue;
+            }
 
-            if (_blacklistManager.IsBlacklisted(wo.Id)) continue;
+            if (_blacklistManager.IsBlacklisted(wo.Id))
+            {
+                if (notePassed) NotePassedOver(wo.Id, dist, PassedOverBlacklisted);
+                continue;
+            }
 
             // A ghost (the server doesn't have it for us): skipped until it shows it is real.
-            if (Ghosts.IsGhost(wo.Id)) { _ghostsSkippedInScan++; continue; }
+            if (Ghosts.IsGhost(wo.Id))
+            {
+                _ghostsSkippedInScan++;
+                if (notePassed) NotePassedOver(wo.Id, dist, PassedOverGhost);
+                continue;
+            }
 
             // Left for hitting the environment (New target): skipped for EnvironmentSkipSec.
-            if (IsEnvironmentSkipped(wo.Id)) continue;
+            if (IsEnvironmentSkipped(wo.Id))
+            {
+                if (notePassed) NotePassedOver(wo.Id, dist, PassedOverEnvironment);
+                continue;
+            }
+
+            // Refused 'Out of Range!' and no nearer since (CombatManager.OutOfReach.cs).
+            if (IsOutOfReach(wo.Id, dist))
+            {
+                if (notePassed) NotePassedOver(wo.Id, dist, PassedOverOutOfReach);
+                continue;
+            }
 
             // Just killed (KillerNotification) but not yet a corpse — skip so we
             // don't re-lock and cast at it during its death animation.
             if (_recentlyKilled.ContainsKey(wo.Id)) continue;
 
-            if (_host.HasObjectIsAttackable && !_host.ObjectIsAttackable((uint)wo.Id)) continue;
+            if (_host.HasObjectIsAttackable && !_host.ObjectIsAttackable((uint)wo.Id))
+            {
+                if (notePassed) NotePassedOver(wo.Id, dist, PassedOverNotAttackable);
+                continue;
+            }
 
             // Dead but not yet reclassified as corpse — skip
             if (_worldFilter.GetHealthRatio(wo.Id) == 0f) continue;
@@ -1052,13 +1532,69 @@ public partial class CombatManager : IDisposable
             // ignored monster is not counted in either (it is dropped before the LOS check).
             if (!isForced && PriorityOf(wo.Id) <= 0) continue;
 
+            // On the floor above or below, or high on a ledge (2026-11-12): melee can't reach it from
+            // here. A test character locked golems 6 m up in a building and swung under them until they
+            // came down. Not counted as a monster nearby out of sight, so navigation (the hunt's walk up
+            // the stairs) isn't held for it.
+            if (hasMobPos && (OutOfMeleeReachUpOrDown(dist, tz - meZ) || OtherFloorInside(meCell, (uint)wo.Id, tz - meZ))
+                && MeleeIsTheAttackOn(wo, attackType))
+            {
+                if (notePassed) NotePassedOver(wo.Id, dist, PassedOverOtherLevel);
+                continue;
+            }
+
             bool losBlocked = false;
-            if (_settings.EnableRaycasting && RaycastInitialized && _raycastSystem?.TargetingFSM != null)
+            bool losTested = false;
+            TargetingFSM.LosDetail losDetail = default;
+            if (LosBlockedOverride != null)
+            {
+                losBlocked = LosBlockedOverride(wo.Id);
+                losTested = true;
+            }
+            else if (_settings.EnableRaycasting && RaycastInitialized && _raycastSystem?.TargetingFSM != null)
             {
                 RaycastCheckCount++;
-                losBlocked = _raycastSystem.TargetingFSM.IsTargetBlocked(_host, (uint)wo.Id, attackType, out var losDetail);
+                losBlocked = _raycastSystem.TargetingFSM.IsTargetBlocked(_host, (uint)wo.Id, attackType, out losDetail);
+                losBlocked |= losDetail.Unknown;   // no answer isn't "clear"
+                losTested = losDetail.Checked;
                 if (losBlocked) RaycastBlockCount++;
                 if (losDebug) LogLosDebug(wo, losBlocked, losDetail);
+            }
+            if (noteLos) NoteLosVerdict(wo.Id, losBlocked, losTested, in losDetail, dist, attackType);
+
+            // Melee reaches through walls, on both sides: a monster this close is a target when
+            // melee is, or is about to be, the attack (the owner, 2026-11-06). It was left out while
+            // hitting the character, who then read as having nothing to fight.
+            // Not through a building's wall (2026-11-13): Drakkon, outside, locked a sorcerer 3.6 m off
+            // inside a building and swung at the wall for 12 s with nothing landing either way. One of
+            // the two in a building's rooms and the other outside: left to the hunt (it walks in
+            // through a door), and, like the floor above, not counted as out of sight, so the walk to
+            // that door isn't held for it.
+            // A setting since 2026-11-15 (Melee through walls, on by default). Off: none of this; a
+            // blocked monster this close is out of sight like one farther off (counted below, so
+            // jump-looting waits; it isn't swung at, so it is never blacklisted for a wall; the hunt,
+            // which needs no line of sight, still walks round to it, and leaves it out if it can't).
+            if (losBlocked && _settings.MeleeThroughWalls && dist <= MeleeIgnoresLosWithin && MeleeIsTheAttackOn(wo, attackType))
+            {
+                if (hasPlayerPos && AcrossBuildingWall(meCell, (uint)wo.Id))
+                {
+                    if (notePassed) NotePassedOver(wo.Id, dist, PassedOverLos);
+                    continue;
+                }
+                if (noteLos) NoteLosMeleeThrough(wo.Id);
+                losBlocked = false;
+            }
+            losBlocked |= HeldAtWall(wo.Id);   // the last look before each attack keeps finding a wall (CombatManager.LastLook.cs)
+
+            // Through a window (2026-11-17: "it tries to run through windows as if they are openings"): one of
+            // the two in a building's rooms and the other outside, the line clear (a window, an opening the raycast
+            // sees through) and farther than melee reaches across a doorway: melee ran straight at the wall under the
+            // window. Left to the hunt, which walks in by a door; not counted as out of sight (the walk isn't held).
+            if (!losBlocked && hasPlayerPos && dist > MeleeAcrossDoorwayM && MeleeIsTheAttackOn(wo, attackType)
+                && AcrossBuildingWall(meCell, (uint)wo.Id))
+            {
+                if (notePassed) NotePassedOver(wo.Id, dist, PassedOverWindow);
+                continue;
             }
 
             // Don't blacklist from scan — just exclude from this result.
@@ -1066,7 +1602,27 @@ public partial class CombatManager : IDisposable
             if (losBlocked)
             {
                 _nearbyNoLos++; // in range + attackable but wall-blocked — still stops nav
+                if (isEngaged) _engagedLosBlockedAt = RynthClock.Now;
+                if (notePassed) NotePassedOver(wo.Id, dist, PassedOverLos);
                 continue;
+            }
+
+            // A closed door between (R-20261208-184141-bf95, R-20261208-184431-5b12): the raycast above sees only
+            // the dungeon's dat walls, where a doorway is an opening, so a monster behind a closed gate passed and
+            // was cast at, the bolts hitting the gate. Left out like one across a building's wall: not counted as
+            // out of sight, so the patrol isn't held and walks on (opening the doors on its path). Melee within
+            // reach through walls (the setting above) is left as it was. CombatManager.Doors.cs.
+            if (hasPlayerPos
+                && !(_settings.MeleeThroughWalls && dist <= MeleeIgnoresLosWithin && MeleeIsTheAttackOn(wo, attackType)))
+            {
+                if (ClosedDoorBetween(meCell, meX, meY, meZ, wo.Id, Math.Max(maxDist, DisengageDistance) + DoorSpan.HalfWidthMaxM, out uint doorId))
+                {
+                    if (isEngaged) _engagedDoorBlockedAt = RynthClock.Now;
+                    if (notePassed) NotePassedOver(wo.Id, dist, PassedOverClosedDoor);
+                    LogDoorSkip(wo, doorId, dist, isEngaged);
+                    continue;
+                }
+                ClearDoorSkip(wo.Id);
             }
 
             double angle = 180.0;
@@ -1096,8 +1652,12 @@ public partial class CombatManager : IDisposable
         // same pump thread before pushing them to the status feed).
         LastScanTotalMonsters = scanTotal;
         LastScanInRing = scanRing;
+        MonstersInPetRange = petRing;
+        PetRangeCounted = petRange;
         LastScanPossible = _scannedTargets.Count;
         LastScanLosBlocked = _nearbyNoLos;
+
+        ObserveDebuffPass();   // who is in range, for "Debuff every monster in range before attacking"
     }
 
     public CombatManager(RynthCoreHost host, LegacyUiSettings settings, WorldObjectCache worldFilter, SpellManager? spellManager = null)
@@ -1135,6 +1695,8 @@ public partial class CombatManager : IDisposable
     {
         int id = (int)objectId;
         _recentlyKilled.Remove(id);
+        _predictedDeathPending.Remove(id);   // gone (died and despawned, or out of view): not a monster in range
+        _guessedDeaths.Remove(id);
         _hitAt.Remove(id);
         _blacklistManager.ForgetTarget(id);
         Ghosts.NoteDeleted(id);
@@ -1148,6 +1710,7 @@ public partial class CombatManager : IDisposable
             _pendingDebuffTargetId = 0;
         }
         _debuffs.Forget(id);
+        _passState?.Forget(id);
     }
     public void SetPlayerId(uint playerId)
     {
@@ -1163,7 +1726,12 @@ public partial class CombatManager : IDisposable
             _inHandReadAt = DateTime.MinValue;
         }
         _playerId = playerId;
-        _monsterMatchEval = new MonsterMatchEvaluator(_worldFilter, playerId);
+        _monsterMatchEval = new MonsterMatchEvaluator(_worldFilter, playerId, wo =>
+        {
+            uint wcid = 0;
+            if (_host.HasGetObjectWcid) _host.TryGetObjectWcid(unchecked((uint)wo.Id), out wcid);
+            return CreatureTypeOf(wcid, wo.Name, wo.Id);
+        });
     }
     public void SetRaycastSystem(MainLogic raycast)
     {
@@ -1211,8 +1779,19 @@ public partial class CombatManager : IDisposable
     /// <summary>Casts the server refused 'too busy' that were kept out of the no-damage count (tests, status).</summary>
     internal int RefusedCastsNotJudged { get; private set; }
 
-    private void NoteOffensiveSeq()
+    /// <summary>The pending offensive cast went out with no target (a ring): its answer says nothing about the fight target.</summary>
+    private bool _pendingOffensiveUntargeted;
+
+    /// <summary>
+    /// The target id a shaped cast is sent with. A ring hits everything around the caster and in
+    /// retail needs no target, so it goes out untargeted (0) and the character does not turn to face
+    /// the fight target first (a 2026-12-16 #rynthsuite Discord ask). Every other shape keeps its target.
+    /// </summary>
+    internal static uint CastTargetFor(bool isRing, int fightTargetId) => isRing ? 0u : unchecked((uint)fightTargetId);
+
+    private void NoteOffensiveSeq(bool untargeted = false)
     {
+        _pendingOffensiveUntargeted = untargeted;
         _pendingOffensiveSeqAtSend = _host.HasUseDoneSeq ? _host.GetUseDoneSeq() : 0;
         _pendingOffensiveErr = -1;
     }
@@ -1221,12 +1800,49 @@ public partial class CombatManager : IDisposable
     private void ObserveOffensiveAnswer()
     {
         if (_pendingOffensiveErr >= 0 || !_host.HasUseDoneSeq) return;
+        uint answer;
         try
         {
-            if (_host.TryGetLastUseDone(out int seq, out uint err) && seq == _pendingOffensiveSeqAtSend + 1)
-                _pendingOffensiveErr = err;
+            if (!_host.TryGetLastUseDone(out int seq, out uint err) || seq != _pendingOffensiveSeqAtSend + 1) return;
+            _pendingOffensiveErr = answer = err;
         }
-        catch { }
+        catch { return; }
+        // An untargeted ring's answer is not the fight target's: no ghost count, no out-of-reach mark.
+        NoteOffensiveAnswer(_pendingOffensiveUntargeted ? 0 : _pendingOffensiveTargetId, answer);
+    }
+
+    // ── The server doesn't have the target (2026-11-15, R-20261115-172110-9e6a) ─────────────────
+    // A Carenzi Stalker 29.8 m off and 3.6 m up: every Blade Arc at it came back UseDone 0x42C
+    // (TargetNotAcquired: ACE's Player_Magic finds no such object on the landblock) about 70 ms
+    // after the send, and combat cast again at once, 13 casts in 0.85 s (the hourglass "going nuts"),
+    // then, after a 15 s 'too busy' latch, the same again. The target was never dropped: the ghost
+    // check only judges swings and no-damage casts, and a refused cast is neither. The server's own
+    // answer says it plainly, so NotAcquiredGhostAfter of them in a row at one target mark it a ghost.
+
+    /// <summary>ACE's TargetNotAcquired, as a UseDone error: the server has no such target.</summary>
+    internal const uint TargetNotAcquiredErr = 0x42C;
+    /// <summary>Casts at one target answered TargetNotAcquired in a row that make it a ghost.</summary>
+    internal const int NotAcquiredGhostAfter = 2;
+    private int _notAcquiredTarget, _notAcquiredCount;
+
+    /// <summary>The server answered the offensive cast at <paramref name="target"/> with <paramref name="err"/>.</summary>
+    private void NoteOffensiveAnswer(int target, uint err)
+    {
+        if (target == 0) return;
+        if (err == MissileOutOfRangeErr) NoteOutOfReach(target);   // CombatManager.OutOfReach.cs
+        if (err != TargetNotAcquiredErr)
+        {
+            // A 'too busy' says nothing about the target; any other answer means the server has it.
+            if (target == _notAcquiredTarget && err != ActionPacer.TooBusyErr) { _notAcquiredTarget = 0; _notAcquiredCount = 0; }
+            return;
+        }
+        if (target != _notAcquiredTarget) { _notAcquiredTarget = target; _notAcquiredCount = 0; }
+        if (++_notAcquiredCount < NotAcquiredGhostAfter) return;
+        _notAcquiredTarget = 0;
+        _notAcquiredCount = 0;
+        MarkGhost(target, _worldFilter[target]?.Name, ServerSilentMs(target, RynthClock.Now),
+                  $"the server answered {NotAcquiredGhostAfter} casts at it in a row 'target not acquired' (UseDone 0x{TargetNotAcquiredErr:X})",
+                  serverSaid: true);
     }
     private const double OFFENSIVE_NOCHAT_TIMEOUT_MS = 5000.0;
     // ACE doesn't emit "You cast X" chat for offensive war magic, so we infer
@@ -1255,11 +1871,20 @@ public partial class CombatManager : IDisposable
     private static readonly Dictionary<string, string[]> DebuffSpells = new(StringComparer.OrdinalIgnoreCase)
     {
         { "Fester",    new[] { "Fester Other",                    "Decrepitude's Grasp" } },
-        { "Broadside", new[] { "Missile Weapon Ineptitude Other", "Broadside of a Barn" } },
+        // Broadside of a Barn is level 7 of Defenselessness (missile defense, category 40). The other
+        // levels cast Missile Weapon Ineptitude (its bow skill) until 2026-12-21.
+        { "Broadside", new[] { "Defenselessness Other",           "Broadside of a Barn" } },
         { "Gravity",   new[] { "Vulnerability Other",             "Gravity Well" } },
         { "Imperil",   new[] { "Imperil Other",                   "Gossamer Flesh" } },
         { "Yield",     new[] { "Magic Yield Other",               "Yield" } },
     };
+
+    // The Void debuffs (2026-10-27): "{base} I".."VII" and "Incantation of {base}" in SpellData.txt,
+    // cast with Void Magic. Corrosion and Corruption are projectiles that put their Nether damage
+    // over time on what they hit (Corruption flies as a blast); Destructive Curse, Weakening Curse
+    // and Festering Curse land directly. Keyed "Void:{base}" in the debuff list.
+    internal static readonly string[] VoidDebuffBases =
+        { "Corrosion", "Corruption", "Destructive Curse", "Weakening Curse", "Festering Curse" };
 
     // Shape index into the SpellShapes / VoidSpellShapes rows. ShapeWall (2026-10-08) has no row:
     // walls have no tiered base names and are found by spell category (WallCategories).
@@ -1328,6 +1953,12 @@ public partial class CombatManager : IDisposable
         { "Bludgeon",  new[] { "Tectonic Rifts", "Tectonic Rifts II" } },
     };
 
+    /// <summary>The level-5 rings without a lore name (SpellData 3805-3808); Cold, Blade and Bludgeon have none.</summary>
+    private static readonly Dictionary<string, string> PlainRings = new(StringComparer.OrdinalIgnoreCase)
+    {
+        { "Fire", "Flame Ring" }, { "Acid", "Acid Ring" }, { "Pierce", "Force Ring" }, { "Lightning", "Lightning Ring" },
+    };
+
     private static readonly Dictionary<string, string[]> VoidSpellShapes = new(StringComparer.OrdinalIgnoreCase)
     {
         { "Nether", new[] { "Nether Arc", "Nether Ring", "Nether Streak", "Nether Bolt", "Nether Blast" } },
@@ -1384,7 +2015,7 @@ public partial class CombatManager : IDisposable
     /// </summary>
     // "Olthoi Swarm Harvester blisters your lower leg for 12 points of acid damage!"
     internal static readonly System.Text.RegularExpressions.Regex IncomingDamage = new(
-        @"^(?:Critical hit!\s*)?(?:The )?(?<name>.+?) \S+ (?:you|your [a-z ]+?) for (?<n>\d+) points? of (?<type>[a-z]+) damage",
+        @"^(?:Critical hit!\s*)?(?:The )?(?<name>.+?) \S+ (?:you|your [a-z ]+?) for (?<n>\d[\d,.]*[KMBT]?) points? of (?<type>[a-z]+) damage",
         System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
     internal static string ElementFromWord(string w) => w.ToLowerInvariant() switch
@@ -1404,7 +2035,8 @@ public partial class CombatManager : IDisposable
     private uint WcidForName(string name)
     {
         if (_seenMonsterNameToWcid.TryGetValue(name, out uint w)) return w;
-        if (_fightTargetWcid != 0 && name.Equals(_fightTargetName, StringComparison.OrdinalIgnoreCase)) return _fightTargetWcid;
+        if (_seenMonsterNameToWcid.TryGetValue("The " + name, out w)) return w;   // "The Blighted Battlemage", its "The" taken for an article
+        if (_fightTargetWcid != 0 && CombatText.SameName(name, _fightTargetName)) return _fightTargetWcid;
         return 0;
     }
 
@@ -1434,10 +2066,14 @@ public partial class CombatManager : IDisposable
         var m = IncomingDamage.Match(text);
         if (!m.Success) return;
         string name = m.Groups["name"].Value.Trim();
+        NoteHitOnMe(name);   // "on you" for the debuff pass
         uint src = WcidForName(name);
         if (src == 0) return;
-        if (int.TryParse(m.Groups["n"].Value, out int amount))
+        if (CombatText.TryParseAmount(m.Groups["n"].ValueSpan, out int amount))
+        {
             _damageStore!.RecordTaken(src, name, ElementFromWord(m.Groups["type"].Value), amount);
+            LearnTakenSplit(src, name, amount);   // by shield and facing (CombatManager.ShieldFacing.cs)
+        }
     }
 
     /// <summary>A chat line for the damage meter, the stall watchdog and the environment throttle.
@@ -1453,10 +2089,11 @@ public partial class CombatManager : IDisposable
         if (text.IndexOf(" evaded your attack", StringComparison.OrdinalIgnoreCase) > 0)
             NoteSwingEvidence("miss");
         NoteAttackReachedFromChat(text);
+        try { NoteHitTaken(text); } catch { }   // a monster hitting us is a fight (IsBeingHitByScanned)
         if (_damageStore == null) return;
         try { LearnFromCombatChat(text); } catch { }
 
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         bool critLine = text.IndexOf("critical", StringComparison.OrdinalIgnoreCase) >= 0;
         if (critLine) _lastCritChatAt = now;
 
@@ -1483,6 +2120,22 @@ public partial class CombatManager : IDisposable
             _dmgDbgCount++;
             _host.Log($"[DmgDbg] amt={amount} crit={crit} victim='{victim}' id=0x{(uint)victimId:X8} fight={(onFight ? 1 : onLastFight ? 2 : 0)} mode={CurrentCombatMode} text='{text}'");
         }
+
+        // A hit on the fight target is damage for the no-damage judge and the no-progress timer,
+        // as a hit on any other monster is (CreditHitToOther). The server sends health only for
+        // the client's selection: once the player selects something else (a corpse, themselves,
+        // an item), the fight target's health stops coming, and this line is the only sign a war
+        // spell landed. Without it, three casts that hit after the player clicked a corpse were
+        // "no damage": the live monster was blacklisted and combat stopped (2026-10-21, Conquest).
+        if (onFight && amount > 0)
+        {
+            ReportDamageOnTarget(_fightTargetId);
+            NoteFightHit(amount);   // the kill-shot health check's clock; calls off a swap the hit disproves
+        }
+        // A damage line is never a killing blow's (ACE sends the death message then), so a hit on
+        // a monster we swapped off as a predicted kill says it is alive (R-20261025-183343-727b).
+        if (amount > 0 && victimId != 0 && victimId != _fightTargetId)
+            NotePredictedKillSurvived(victimId, amount);
 
         if (!onFight && !onLastFight)
         {
@@ -1530,12 +2183,26 @@ public partial class CombatManager : IDisposable
         if (string.IsNullOrEmpty(name)) return 0;
         PruneHits(now);
         int fight = _fightTargetId;
-        if (fight != 0 && !HitInVolley(fight, now)
+        // A swing or a shot hits the one monster it was aimed at, so in Melee and Missile mode
+        // every line naming the fight target is the fight target's. The volley rule below is for
+        // spells that hurt several monsters at once. Applied to melee, a dual-wield or multi-strike
+        // weapon's second hit (about 0.3 s after the first, inside the volley window) was handed
+        // to the nearest other monster of the same name: that monster was marked hurt and "hit by
+        // us", and the next kill notice was matched to it. It was kept out of the scan for 4 s
+        // while it was alive and fighting, so the bot looted mid-fight or turned to lesser
+        // monsters (2026-11-01, a same-named pack).
+        bool singleTarget = IsSingleTargetMode();
+        if (fight != 0 && (singleTarget || !HitInVolley(fight, now))
             && string.Equals(_worldFilter[fight]?.Name, name, StringComparison.OrdinalIgnoreCase))
         {
             _hitAt[fight] = now;
             return fight;
         }
+        // Between fights (the target just died) a melee or missile line naming the last fight's
+        // monster is that fight's last hit, not a neighbour's.
+        if (singleTarget && fight == 0 && _lastFightName.Length > 0
+            && string.Equals(_lastFightName, name, StringComparison.OrdinalIgnoreCase))
+            return 0;
 
         int anchor = fight != 0 ? fight : unchecked((int)_playerId);
         int best = 0, any = 0;
@@ -1557,6 +2224,13 @@ public partial class CombatManager : IDisposable
 
     private bool HitInVolley(int id, DateTime now)
         => _hitAt.TryGetValue(id, out DateTime t) && (now - t).TotalMilliseconds <= VolleyWindowMs;
+
+    /// <summary>Melee or Missile mode: each attack hits only the monster it was aimed at.</summary>
+    private bool IsSingleTargetMode()
+    {
+        int mode = CurrentCombatMode;
+        return mode == CombatMode.Melee || mode == CombatMode.Missile;
+    }
 
     private readonly List<int> _hitPruneScratch = new();
     private void PruneHits(DateTime now)
@@ -1677,7 +2351,10 @@ public partial class CombatManager : IDisposable
             // count toward the blacklist miss streak. Clear pending silently
             // so JudgePendingOffensiveCast's 500ms no-too-busy window stays
             // honest, and the next attempt can be issued under the throttle.
-            if (lo.Contains("you're too busy") || lo.Contains("you are too busy"))
+            // The player's own click refused while our cast runs (2026-11-18, R-20261118-205826-9c70,
+            // 15:52:54-58: refusals of 'Casting Incantation of Force Streak' during our Force Arc, which
+            // hit) is not ours: our cast stays pending and counted.
+            if ((lo.Contains("you're too busy") || lo.Contains("you are too busy")) && !ActionPacer.HandCasting(_host))
             {
                 _pendingOffensiveSpellId   = 0;
                 _pendingOffensiveTargetId  = 0;
@@ -1692,16 +2369,36 @@ public partial class CombatManager : IDisposable
                 _predictKillSwapArmed = false;
             }
             // Hard reject: no components / unknown / no target. Same phrases the
-            // buff path treats as a hard rejection. Mark unresolvable so the
-            // tier loop drops down (faster than waiting out the no-chat valve).
+            // buff path treats as a hard rejection. The refusal names no spell: it
+            // answers the LAST cast sent, so a heal or buff sent after this attack is
+            // the one refused (BuffManager takes it) and ours stays pending.
+            else if ((lo.Contains("missing some required") ||
+                lo.Contains("you do not have the") ||
+                lo.Contains("have all the components for this spell"))
+                && ActionPacer.LastCastSpellId != 0 && ActionPacer.LastCastSpellId != _pendingOffensiveSpellId)
+            {
+                _host.Log($"[CombatCast] refusal '{text.Trim()}' is for the last cast sent " +
+                          $"({SpellTableStub.GetById(ActionPacer.LastCastSpellId)?.Name ?? ActionPacer.LastCastSpellId.ToString()}), " +
+                          $"not attack {_pendingOffensiveSpellId}: pending kept.");
+            }
             else if (lo.Contains("missing some required") ||
                 lo.Contains("you do not have the") ||
                 lo.Contains("have all the components for this spell"))
             {
-                _spellManager?.MarkSpellUnresolvable(_pendingOffensiveSpellId);
-                _host.Log($"[CombatCast] NO-COMPONENTS id={_pendingOffensiveSpellId} " +
-                          $"'{SpellTableStub.GetById(_pendingOffensiveSpellId)?.Name}' — '{text.Trim()}'. " +
-                          $"Marked unresolvable → tiering down to an alternative.");
+                // A known spell refused for components goes on SpellManager's no-components list,
+                // which TrySpellByName passes over, so the tier loop drops a level. The unresolvable
+                // set is purged of known spells and not read with a warm spellbook, so the same
+                // refused attack was cast again and again. Anything else stays unresolvable.
+                bool noComps = lo.Contains("components") || lo.Contains("missing some required");
+                if (noComps) _spellManager?.MarkNoComponents(_pendingOffensiveSpellId);
+                else _spellManager?.MarkSpellUnresolvable(_pendingOffensiveSpellId);
+                string name = SpellTableStub.GetById(_pendingOffensiveSpellId)?.Name ?? _pendingOffensiveSpellId.ToString();
+                _host.Log($"[CombatCast] NO-COMPONENTS id={_pendingOffensiveSpellId} '{name}' — '{text.Trim()}'. " +
+                          $"{(noComps ? $"Passed over for {SpellManager.NoComponentsSec / 60:0} min" : "Marked unresolvable")} → tiering down to an alternative.");
+                if (noComps && _noComponentsAnnounced.Add(_pendingOffensiveSpellId))
+                    _host.WriteToChat($"[RynthAi] No components for {name}: attacking with a lower level for {SpellManager.NoComponentsSec / 60:0} min.", 2);
+                if (noComps)
+                    NoComponentsWarning?.Invoke(name, "RynthAi attacks with a lower level of it instead.");
                 _pendingOffensiveSpellId = 0;
                 _predictKillSwapArmed = false; // the cast never went out — don't swap off a live mob
             }
@@ -1751,7 +2448,7 @@ public partial class CombatManager : IDisposable
         {
             NoteDebuffLanded();
             _waitingForDebuffResult = false;
-            _lastSpellCast = DateTime.Now;
+            _lastSpellCast = RynthClock.Now;
             return;
         }
 
@@ -1769,8 +2466,10 @@ public partial class CombatManager : IDisposable
 
         // Refused mid-gesture: the debuff never went out, so don't let the result timeout
         // mark it as landed. Retry it (counted, so a refusal loop can't run forever).
-        if (text.IndexOf("you're too busy", StringComparison.OrdinalIgnoreCase) >= 0
-            || text.IndexOf("you are too busy", StringComparison.OrdinalIgnoreCase) >= 0)
+        // Not when it is the player's own cast by hand that was refused (2026-11-18): our debuff is running.
+        if ((text.IndexOf("you're too busy", StringComparison.OrdinalIgnoreCase) >= 0
+             || text.IndexOf("you are too busy", StringComparison.OrdinalIgnoreCase) >= 0)
+            && !ActionPacer.HandCasting(_host))
         {
             NoteDebuffFailed("Refused");
             return;
@@ -1785,16 +2484,17 @@ public partial class CombatManager : IDisposable
     /// </summary>
     private void NoteDebuffFailed(string what)
     {
+        NotePassDebuffResult(failed: true);   // the debuff pass's own count (CombatManager.DebuffPass.cs)
         if (_debuffs.Failed(_pendingDebuffTargetId, _pendingDebuffKey ?? ""))   // skip it for this target
         {
             _host.WriteToChat($"[RynthAi] {what}: {_pendingDebuffKey} — {DebuffTimers.MaxFailures} tries on this target, skipping it", 2);
         }
         else
         {
-            _host.WriteToChat($"[RynthAi] {what}: {_pendingDebuffKey} — recasting", 2);
+            RoutineChat.Write(_host, _settings.ChatCasting, $"[RynthAi] {what}: {_pendingDebuffKey} — recasting", 2);
         }
         _waitingForDebuffResult = false;
-        _lastSpellCast = DateTime.Now;
+        _lastSpellCast = RynthClock.Now;
     }
 
     /// <summary>
@@ -1805,8 +2505,9 @@ public partial class CombatManager : IDisposable
     /// </summary>
     private void NoteDebuffLanded()
     {
+        NotePassDebuffResult(failed: false);
         int seconds = SpellDatabase.DurationSeconds(_pendingDebuffSpellId);
-        _debuffs.Landed(_pendingDebuffTargetId, _pendingDebuffKey ?? "", seconds, DateTime.Now);
+        _debuffs.Landed(_pendingDebuffTargetId, _pendingDebuffKey ?? "", seconds, RynthClock.Now);
         if (seconds > 0)
             _host.Log($"[CombatCast] debuff {_pendingDebuffKey} on 0x{(uint)_pendingDebuffTargetId:X8}: lasts {seconds} s, renewed in {seconds - DebuffTimers.Lead(seconds):0} s");
     }
@@ -1896,24 +2597,56 @@ public partial class CombatManager : IDisposable
 
     // ── Back away from a danger point (RynthAi.Hub BackAwayFrom) ──────────────
     // A generic "get out of this radius now", asked for by a server plugin that knows its server's
-    // dangers: face the object, run-back jump away from it (Jumper "xs"; facing away and jumping back
-    // would leap into it), hold attacks until the jump settles, then re-engage the same target.
-    // RynthILT asks for it when Infinite Leaftide's Empyrean Handler channels its lethal ring (the
-    // detection and its setting moved there 2026-10-20; Silentkelpie's PR 12). Only while the macro is
-    // running with combat on: an idle character, or one driven by hand or by a meta, never has the
-    // keyboard taken.
+    // dangers (RynthILT: Infinite Leaftide's Empyrean Handler ring; the detection and its setting moved
+    // there 2026-10-20). Only while the macro is running with combat on: an idle character, or one
+    // driven by hand or by a meta, never has the keyboard taken.
+    //
+    // It runs away (2026-11-27): stop attacking, face directly away from the danger point and autorun
+    // (forward is the fastest motion), re-aiming away from it as it goes, until outside the radius plus
+    // BackAwayMarginYards (or BackAwayRunMaxMs, or the object is gone); attacks are held until then, and
+    // the same target is re-engaged. It was a single run-back jump, which covers a yard or two: never
+    // out of a 12-yard ring. The jump (face the object, Jumper "xs") stays only for an engine without
+    // heading snap or autorun. Spotted by SilentKelpie (Forgejo rynth PR #12); re-implemented here.
+    //
+    // Clear is not over (2026-12-04): the danger the request names goes off a few seconds after the
+    // request (the Handler's ring about 4 s after its channel line), so attacks stay held for
+    // BackAwayStayOutMs from the request. Once clear it stands (autorun off) outside the radius and runs
+    // again if the danger comes closer. R-20261204-122802-7806 was clear after 1.5 s, re-engaged at once,
+    // walked back in and died in the ring at 4 s.
 
     /// <summary>BackAwayFrom results (RynthAi.Hub BackAwayFrom passes them on as they are).</summary>
     internal const int BackAwayStarted = 1, BackAwayNotNow = 0, BackAwayOutside = 2, BackAwayUnknownObject = 3, BackAwayJumpRefused = -1;
 
-    /// <summary>The jump charge range a caller may ask for (ms).</summary>
+    /// <summary>The jump charge range a caller may ask for (ms; the jump fallback only).</summary>
     internal const int BackAwayMinHoldMs = 100, BackAwayMaxHoldMs = 3000;
 
     /// <summary>After the jump: turn, land and one re-engage tick before attacks resume (ms).</summary>
     private const int BackAwaySettleMs = 2_200;
 
+    /// <summary>Yards past the radius the run goes before it stops.</summary>
+    internal const double BackAwayMarginYards = 4.0;
+    /// <summary>The longest a run lasts (blocked, or the danger keeps up).</summary>
+    internal const double BackAwayRunMaxMs = 8_000;
+    /// <summary>Attacks stay held this long from the request, even once clear (the danger has gone off by then).</summary>
+    internal const double BackAwayStayOutMs = 5_000;
+    /// <summary>Standing out, it runs again once the danger is this much inside the stop distance.</summary>
+    internal const double BackAwayRerunYards = 1.0;
+    private const double BackAwayTurnRefreshMs = 250, BackAwayRunRefreshMs = 1_000;
+    /// <summary>Think last drove the run this long ago (another activity has the tick): the combat poll drives it.</summary>
+    private const double BackAwayOrphanMs = 150;
+    private const string BackAwaySource = "Combat/BackAway";
+
     private DateTime _backAwayUntil = DateTime.MinValue;
     private bool _backAwayJumpStarted;
+
+    // The run.
+    private bool _backAwayRunning;
+    private bool _backAwayStanding;
+    private int _backAwayId;
+    private string _backAwayName = "";
+    private double _backAwaySafeYards;
+    private DateTime _backAwayRunStart = DateTime.MinValue, _backAwayTurnAt = DateTime.MinValue,
+        _backAwayAutoRunAt = DateTime.MinValue, _backAwayTickAt = DateTime.MinValue;
 
     /// <summary>
     /// Plugin wires this to <c>Jumper.Start("xs", faceHeading, ms)</c> — face the danger, then
@@ -1924,22 +2657,25 @@ public partial class CombatManager : IDisposable
     /// <summary>True while the wired jumper is mid-turn / charge / settle.</summary>
     public Func<bool>? JumpBusy { get; set; }
 
-    /// <summary>True while a back-away is holding combat (jump or settle).</summary>
+    /// <summary>True while a back-away is holding combat (the run, or the jump and its settle).</summary>
     public bool BackAwayActive =>
-        _backAwayUntil != DateTime.MinValue && DateTime.Now < _backAwayUntil;
+        _backAwayRunning || (_backAwayUntil != DateTime.MinValue && RynthClock.Now < _backAwayUntil);
 
     /// <summary>
     /// Backs the character away from <paramref name="objectId"/> when it is within the danger radius:
     /// <paramref name="radiusYards"/>, or Ring Range when that is larger (anything a ring reaches).
-    /// <paramref name="holdMs"/> is the jump's charge (clamped to 100-3000 ms). Cancels the swing or
-    /// cast in progress, keeps the target. <paramref name="reason"/> is only for the log. Returns a
-    /// BackAway* result: started, not now (macro stopped, combat off, already backing away), outside
-    /// the radius, unknown object (no position), or the jump didn't start. Pump thread.
+    /// Runs away (see the section header); <paramref name="holdMs"/> is only the fallback jump's charge
+    /// (clamped to 100-3000 ms). Cancels the swing or cast in progress, keeps the target.
+    /// <paramref name="reason"/> is only for the log. Returns a BackAway* result: started, not now (macro
+    /// stopped, combat off, already backing away), outside the radius, unknown object (no position), or
+    /// the fallback jump didn't start. Pump thread.
     /// </summary>
     public int BackAwayFrom(int objectId, double radiusYards, int holdMs, string reason)
     {
         string why = string.IsNullOrWhiteSpace(reason) ? "a server plugin's request" : reason.Trim();
         if (!_settings.IsMacroRunning || !_settings.EnableCombat) return BackAwayNotNow;
+        if (_backAwayRunning && objectId == _backAwayId && objectId != 0)
+            return RenewBackAwayRun(radiusYards, why);
         if (BackAwayActive) return BackAwayNotNow;
         uint me = _host.GetPlayerId();
         if (me == 0 || objectId == 0) return BackAwayUnknownObject;
@@ -1957,9 +2693,27 @@ public partial class CombatManager : IDisposable
             return BackAwayOutside;
         }
 
-        // Face the danger, then Jumper "xs" (back + run) moves the body away from it.
+        bool haveHeading = TryGetHeadingTo(objectId, out double toIt, out _);
+
+        // Stop the bound melee/missile attack (and a kite or an approach run, which steer too).
+        try
+        {
+            if (_host.HasCancelAttack) _host.CancelAttack();
+            ReleaseHeldTurn();
+            EndKite("back away");
+            EndEnvironmentApproach("back away");
+        }
+        catch { }
+
+        if (haveHeading && _host.HasTurnToHeading && _host.HasSetAutoRun)
+        {
+            StartBackAwayRun(objectId, name, dist, danger, toIt, why);
+            return BackAwayStarted;
+        }
+
+        // No heading snap or autorun on this engine: face the danger, then Jumper "xs" (back + run).
         float face = 0f;
-        if (TryGetHeadingTo(objectId, out double toIt, out _))
+        if (haveHeading)
             face = (float)(toIt % 360.0);
         else if (PlayerCompass.TryGet(_host, out float curr))
             face = curr;
@@ -1967,21 +2721,13 @@ public partial class CombatManager : IDisposable
         int hold = Math.Clamp(holdMs, BackAwayMinHoldMs, BackAwayMaxHoldMs);
         _backAwayJumpStarted = false;
         // Hold combat long enough for turn + charge + land + one re-engage tick.
-        _backAwayUntil = DateTime.Now.AddMilliseconds(hold + BackAwaySettleMs);
-
-        // Stop the bound melee/missile attack so the jump isn't eaten by the swing servo.
-        try
-        {
-            if (_host.HasCancelAttack) _host.CancelAttack();
-            ReleaseHeldTurn();
-        }
-        catch { }
+        _backAwayUntil = RynthClock.Now.AddMilliseconds(hold + BackAwaySettleMs);
 
         if (RequestBackJump?.Invoke(face, hold) == true)
         {
             _backAwayJumpStarted = true;
             _host.Log($"[CombatEvade] Back away ({why}): back-jump away from '{name}' " +
-                      $"at {dist:0.0} m (danger {danger:0.#} m), face {face:0} then xs.");
+                      $"at {dist:0.0} m (danger {danger:0.#} m), face {face:0} then xs (no heading snap / autorun on this engine).");
             return BackAwayStarted;
         }
         _backAwayUntil = DateTime.MinValue;
@@ -1989,14 +2735,139 @@ public partial class CombatManager : IDisposable
         return BackAwayJumpRefused;
     }
 
+    /// <summary>The run: face directly away from the danger and autorun; <see cref="StepBackAwayRun"/> keeps it going.</summary>
+    private void StartBackAwayRun(int objectId, string name, double dist, double danger, double toIt, string why)
+    {
+        DateTime now = RynthClock.Now;
+        float away = (float)((toIt + 180.0) % 360.0);
+        _host.TurnToHeadingBy(BackAwaySource, away);
+        bool running = _host.SetAutoRunBy(BackAwaySource, true);
+        _backAwayRunning = true;
+        _backAwayStanding = false;
+        _backAwayId = objectId;
+        _backAwayName = name;
+        _backAwaySafeYards = danger + BackAwayMarginYards;
+        _backAwayRunStart = _backAwayTurnAt = _backAwayTickAt = now;
+        _backAwayAutoRunAt = running ? now : DateTime.MinValue;
+        _backAwayUntil = DateTime.MinValue;
+        _backAwayJumpStarted = false;
+        _host.Log($"[CombatEvade] Back away ({why}): running away from '{name}' at {dist:0.0} m " +
+                  $"(danger {danger:0.#} m, stops at {_backAwaySafeYards:0.#} m, stays out {BackAwayStayOutMs / 1000:0.#} s), heading {away:0}" +
+                  (running ? "." : " (autorun held; trying again)."));
+    }
+
     /// <summary>
-    /// Holds Think from attacking while a back-away jump runs. Keeps the target so combat
-    /// re-engages as soon as the jumper settles.
+    /// The same danger asked about again while the run holds (it is going off again): the stay-out and
+    /// the run's limit start over from now, the radius grows if the new one is larger.
+    /// </summary>
+    private int RenewBackAwayRun(double radiusYards, string why)
+    {
+        DateTime now = RynthClock.Now;
+        double danger = Math.Max(double.IsNaN(radiusYards) ? 0 : radiusYards, Math.Max(1, _settings.RingRange));
+        _backAwaySafeYards = Math.Max(_backAwaySafeYards, danger + BackAwayMarginYards);
+        _backAwayRunStart = now;
+        _host.Log($"[CombatEvade] Back away ({why}): '{_backAwayName}' again - staying out {BackAwayStayOutMs / 1000:0.#} s more " +
+                  $"(stops at {_backAwaySafeYards:0.#} m).");
+        return BackAwayStarted;
+    }
+
+    /// <summary>
+    /// One step of the run. Outside the radius plus the margin it stands (autorun off) until
+    /// <see cref="BackAwayStayOutMs"/> from the request, then it is over; inside it re-aims away and keeps
+    /// autorun on (standing, only once the danger is <see cref="BackAwayRerunYards"/> inside). Over at once
+    /// when the danger is gone; after <see cref="BackAwayRunMaxMs"/> wherever it is. True while it holds
+    /// attacks.
+    /// </summary>
+    private bool StepBackAwayRun(DateTime now)
+    {
+        _backAwayTickAt = now;
+        double elapsed = (now - _backAwayRunStart).TotalMilliseconds;
+        uint me = _host.GetPlayerId();
+        double d = me != 0 && _backAwayId != 0 ? _worldFilter.Distance(unchecked((int)me), _backAwayId) : -1;
+        bool gone = d < 0 || d == double.MaxValue || double.IsNaN(d);
+        bool outside = !gone && d >= (_backAwayStanding ? _backAwaySafeYards - BackAwayRerunYards : _backAwaySafeYards);
+        string? done = gone ? "the danger is gone"
+            : outside && elapsed >= BackAwayStayOutMs ? $"clear at {d:0.0} m"
+            : elapsed >= BackAwayRunMaxMs ? $"run timed out at {d:0.0} m"
+            : null;
+        if (done != null)
+        {
+            EndBackAwayRun();
+            _host.Log($"[CombatEvade] Back away done after {elapsed:0} ms ({done}) - re-engaging.");
+            return false;
+        }
+        if (outside)
+        {
+            if (!_backAwayStanding)
+            {
+                _backAwayStanding = true;
+                try { _host.SetAutoRunBy(BackAwaySource, false); } catch { }
+                _backAwayAutoRunAt = DateTime.MinValue;
+                _host.Log($"[CombatEvade] Back away: out at {d:0.0} m after {elapsed:0} ms - standing clear of '{_backAwayName}' " +
+                          $"until {BackAwayStayOutMs / 1000:0.#} s.");
+            }
+            return true;
+        }
+        if (_backAwayStanding)
+        {
+            _backAwayStanding = false;
+            _backAwayTurnAt = _backAwayAutoRunAt = DateTime.MinValue;
+            _host.Log($"[CombatEvade] Back away: '{_backAwayName}' closed to {d:0.0} m - running again.");
+        }
+        if ((now - _backAwayTurnAt).TotalMilliseconds >= BackAwayTurnRefreshMs && TryGetHeadingTo(_backAwayId, out double toward, out _))
+        {
+            if (_host.TurnToHeadingBy(BackAwaySource, (float)((toward + 180.0) % 360.0))) _backAwayTurnAt = now;
+        }
+        if ((now - _backAwayAutoRunAt).TotalMilliseconds >= BackAwayRunRefreshMs && _host.SetAutoRunBy(BackAwaySource, true))
+            _backAwayAutoRunAt = now;
+        return true;
+    }
+
+    /// <summary>Ends the run: autorun off.</summary>
+    private void EndBackAwayRun()
+    {
+        if (!_backAwayRunning) return;
+        _backAwayRunning = false;
+        _backAwayStanding = false;
+        _backAwayId = 0;
+        _backAwayRunStart = _backAwayTurnAt = _backAwayAutoRunAt = _backAwayTickAt = DateTime.MinValue;
+        try { _host.SetAutoRunBy(BackAwaySource, false); } catch { }
+    }
+
+    /// <summary>
+    /// Pump-thread watch (each combat poll): combat or the macro off ends the run (autorun must not be
+    /// left on); Think not driving it (another activity has the tick) doesn't: the run steps from here,
+    /// bounded by its own limits.
+    /// </summary>
+    internal void PollBackAway()
+    {
+        if (!_backAwayRunning) return;
+        if (!_settings.EnableCombat || !_settings.IsMacroRunning)
+        {
+            EndBackAwayRun();
+            _host.Log("[CombatEvade] Back away stopped: combat or the macro is off.");
+            return;
+        }
+        DateTime now = RynthClock.Now;
+        if ((now - _backAwayTickAt).TotalMilliseconds >= BackAwayOrphanMs) StepBackAwayRun(now);
+    }
+
+    /// <summary>
+    /// Holds Think from attacking while a back-away runs (the run, or the jump and its settle). Keeps the
+    /// target so combat re-engages as soon as it is over.
     /// </summary>
     private bool TickBackAway()
     {
+        if (_backAwayRunning)
+        {
+            if (!StepBackAwayRun(RynthClock.Now)) return false;
+            LastCombatSkipReason = "back-away-run";
+            _tickWait = CombatLatencyTracker.Wait.Other;
+            _stallWatch.Hold(RynthClock.Now);
+            return true;
+        }
         if (_backAwayUntil == DateTime.MinValue) return false;
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         bool jumperBusy = JumpBusy?.Invoke() == true;
 
         // Jump never started / failed: clear early.
@@ -2033,7 +2904,7 @@ public partial class CombatManager : IDisposable
             _consecutiveCastMisses = 0;
         _blacklistManager.ClearFailure(targetId);
         if (targetId == activeTargetId || targetId == _lockedTargetId)
-            _lastDamageDealtAt = DateTime.Now;
+            _lastDamageDealtAt = RynthClock.Now;
     }
 
     /// <summary>
@@ -2046,28 +2917,57 @@ public partial class CombatManager : IDisposable
     private void NoteAttackReachedFromChat(string text)
     {
         int i = text.IndexOf(" evaded your attack", StringComparison.OrdinalIgnoreCase);
-        if (i < 0) i = text.IndexOf(" resists your spell", StringComparison.OrdinalIgnoreCase);
+        bool resisted = false;
+        if (i < 0) { i = text.IndexOf(" resists your spell", StringComparison.OrdinalIgnoreCase); resisted = true; }
         if (i <= 0) return;
         NoteEnvironmentEvidence();   // the spell or swing reached a monster
         string who = text.Substring(0, i).Trim();
         if (who.StartsWith("The ", StringComparison.Ordinal)) who = who.Substring(4);
         if (who.Length == 0) return;
+        NoteMissOnPredicted(who, resisted ? "resisted" : "evaded");   // a predicted kill that lives (R-20261127-144058-8cb2)
 
+        // A resist is matched by name only. With another monster of that name nearby (a hive of "Olthoi
+        // Worker"s, R-20261208-184141-bf95) it may be a late bolt at the other one, so it neither clears the
+        // no-damage streak nor counts as a hit: the cast is left unjudged. Evades are unchanged.
+        bool ambiguous = resisted && OtherMonsterNamed(who, _pendingJudgeTargetId, _lastAttackedTargetId);
         if (_pendingJudgeCastAt != DateTime.MinValue && NameIs(_pendingJudgeTargetId, who))
-            _damageSincePendingCast = true;
-        if (NameIs(_lastAttackedTargetId, who))
+        {
+            if (ambiguous) _ambiguousReachSincePendingCast = true;
+            else _damageSincePendingCast = true;
+        }
+        if (!ambiguous && NameIs(_lastAttackedTargetId, who))
             _consecutiveCastMisses = 0;
     }
 
+    /// <summary>Another live monster than <paramref name="a"/> and <paramref name="b"/> named <paramref name="name"/>
+    /// within reach of a fight (Monster Range, or the disengage distance when larger).</summary>
+    private bool OtherMonsterNamed(string name, int a, int b)
+    {
+        int me = (int)_playerId;
+        if (me == 0) return false;
+        double reach = Math.Max(_settings.MonsterRange, DisengageDistance);
+        foreach (var wo in _worldFilter.GetLandscape())
+        {
+            if (wo.Id == a || wo.Id == b || wo.Id == me) continue;
+            if ((int)wo.ObjectClass != (int)AcObjectClass.Monster) continue;
+            if (!CombatText.SameName(wo.Name, name)) continue;
+            if (_worldFilter.GetHealthRatio(wo.Id) == 0f) continue;
+            if (_worldFilter.Distance(me, wo.Id) <= reach) return true;
+        }
+        return false;
+    }
+
     private bool NameIs(int id, string name)
-        => id != 0 && string.Equals(_worldFilter[id]?.Name, name, StringComparison.OrdinalIgnoreCase);
+        => id != 0 && CombatText.SameName(_worldFilter[id]?.Name, name);
 
     private void NoteSwingEvidence(string kind)
     {
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         _lastSwingEvidenceAt = now;
         _lastSwingEvidenceKind = kind;
         _attacksSinceEvidence = 0;
+        _nativeQuietSince = DateTime.MinValue;   // the native attack's quiet clock (NativeForThisAttack)
+        _nativeQuietAttacks = 0;
         switch (kind)
         {
             case "hit":  _lastHitAt  = now; break;
@@ -2099,7 +2999,7 @@ public partial class CombatManager : IDisposable
         _host.CancelAttack();
         if (!log) return;
 
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         if ((now - _lastRebindLogAt).TotalMilliseconds < 2000) { _rebindLogSuppressed++; return; }
         string more = _rebindLogSuppressed > 0 ? $" (+{_rebindLogSuppressed} more since last line)" : "";
         _rebindLogSuppressed = 0;
@@ -2186,6 +3086,7 @@ public partial class CombatManager : IDisposable
         if (_castTraceAt == DateTime.MinValue || string.IsNullOrEmpty(text)) return;
         double ms = (TargetClock() - _castTraceAt).TotalMilliseconds;
         if (ms > CastChatTraceMs) { _castTraceAt = DateTime.MinValue; return; }
+        SkipIfCastRefused(text);
         if (_castTraceLines >= CastChatTraceMaxLines) return;
         string line = text.Trim();
         if (line.StartsWith("You evaded ", StringComparison.Ordinal)) return;               // their swing, our evade
@@ -2195,9 +3096,26 @@ public partial class CombatManager : IDisposable
         _host.Log($"[CombatChat] +{ms:0} ms after '{spell}' at 0x{(uint)_castTraceTargetId:X8}: type={chatType} '{line}'");
     }
 
+    /// <summary>
+    /// "&lt;spell&gt; cannot be cast on &lt;the target&gt;." (CastRefusal, R-20261206-211001-26f2): the server
+    /// won't take spells at it, so it is set aside and, if it is the fight's target, dropped.
+    /// </summary>
+    private void SkipIfCastRefused(string text)
+    {
+        int tid = _castTraceTargetId;
+        if (tid == 0 || _blacklistManager.IsBlacklisted(tid)) return;
+        string? name = _worldFilter[tid]?.Name;
+        if (!CastRefusal.RefusesTarget(text, name)) return;
+        _blacklistManager.BlacklistFor(tid, CastRefusal.SkipSeconds);
+        _host.Log($"[Blacklist] 0x{(uint)tid:X8} '{name}': the server says spells can't be cast on it; left alone {CastRefusal.SkipSeconds / 60} min");
+        _host.WriteToChat($"[RynthAi] Spells can't be cast on {name}: leaving it alone for {CastRefusal.SkipSeconds / 60} min.", 2);
+        if (activeTargetId == tid) DropTarget("the server says spells can't be cast on it");
+        ForgetScanned(tid);
+    }
+
     private void ReportNoDamageCasts(int tid)
     {
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         if ((now - _lastNoDamageReportAt).TotalMilliseconds < NoDamageReportGapMs) return;
         _lastNoDamageReportAt = now;
         try
@@ -2226,7 +3144,7 @@ public partial class CombatManager : IDisposable
         if (tid == 0 || tid != _lockedTargetId || _targetLockedAt == DateTime.MinValue) return false;
         if (_lastSwingEvidenceAt >= _targetLockedAt) return false;
         if (_lockSpot == null || TargetSpot(tid) is not GhostSpot now || now.MovedFrom(_lockSpot.Value)) return false;
-        silentMs = ServerSilentMs(tid, DateTime.Now);
+        silentMs = ServerSilentMs(tid, RynthClock.Now);
         return silentMs < 0 || silentMs >= GhostCheck.NoUpdateMs;
     }
 
@@ -2234,14 +3152,27 @@ public partial class CombatManager : IDisposable
     {
         if (_pendingJudgeCastAt == DateTime.MinValue) return;
         if (RaycastWarmingUp) { _pendingJudgeCastAt = DateTime.MinValue; return; }
-        if ((DateTime.Now - _pendingJudgeCastAt).TotalMilliseconds < _settings.BlacklistCastSettleMs)
+        if ((RynthClock.Now - _pendingJudgeCastAt).TotalMilliseconds < _settings.BlacklistCastSettleMs)
             return; // not settled yet — give the damage/health packet time
 
         int tid  = _pendingJudgeTargetId;
         bool hit = _damageSincePendingCast;
+        bool ambiguousReach = _ambiguousReachSincePendingCast;
         _pendingJudgeCastAt = DateTime.MinValue;
 
         if (hit) { _consecutiveCastMisses = 0; _magicMissesSinceHit = 0; return; }
+        // Only a resist that may have been another same-named monster's: neither a hit nor a miss.
+        if (ambiguousReach) return;
+
+        // A swing or shot ACE refused in the air (WeenieError 0x4EB since it went out, Player_Melee /
+        // Player_Missile: IsJumping) never happened: not a no-damage attack. A cast's 0x4EB comes as
+        // its UseDone and is dropped before it gets here (JudgePendingOffensiveCast).
+        if (CurrentCombatMode != CombatMode.Magic && InTheAirErrorSince(_pendingJudgeErrSeq))
+        {
+            RefusedCastsNotJudged++;
+            _host.Log($"[Blacklist] attack at 0x{(uint)tid:X8} refused in the air (0x4EB): not counted as a no-damage attack");
+            return;
+        }
 
         if (CurrentCombatMode == CombatMode.Magic) NoteMagicMissForResync(tid);
         _consecutiveCastMisses++;
@@ -2257,9 +3188,22 @@ public partial class CombatManager : IDisposable
             _blacklistManager.ReportFailure(tid);
             if (_blacklistManager.IsBlacklisted(tid))
             {
+                // A melee target on the other side of a building's wall: the scan's skip for that needs a
+                // raycast to call it blocked, and it may not (2026-11-15, a Thread: the character in a
+                // building, a mage 2.5 m off outside it, losBlk=0). Three swings for nothing, 30 s off,
+                // locked again, round and round, and an open chest waited on that fight. Off for
+                // AcrossWallBlacklistSec instead: the hunt walks round through a door meanwhile.
+                if (CurrentCombatMode != CombatMode.Magic && _playerId != 0
+                    && _host.TryGetObjectPosition(_playerId, out uint meCellNow, out _, out _, out _)
+                    && AcrossBuildingWall(meCellNow, (uint)tid))
+                {
+                    _blacklistManager.BlacklistFor(tid, AcrossWallBlacklistSec);
+                    _host.Log($"[Blacklist] 0x{(uint)tid:X8} is across a building's wall (one inside, one out): off {AcrossWallBlacklistSec} s");
+                }
                 string what = CurrentCombatMode == CombatMode.Magic ? "casts" : "attacks";
                 _host.WriteToChat($"[RynthAi] {_consecutiveCastMisses} {what} with no damage — blacklisting 0x{(uint)tid:X8}", 2);
                 _consecutiveCastMisses = 0;
+                ForgetScanned(tid);   // off the scan list too (see the target check in Think)
                 if (tid == activeTargetId)
                     DropTarget($"blacklisted after {_settings.BlacklistAttempts} no-damage {what}");
             }
@@ -2283,17 +3227,19 @@ public partial class CombatManager : IDisposable
         if (_pendingOffensiveTargetId == 0) return;
         if (_pendingOffensiveCastAt == DateTime.MinValue) return;
         ObserveOffensiveAnswer();
-        if ((DateTime.Now - _pendingOffensiveCastAt).TotalMilliseconds < OffensiveRefusalWindowMs)
+        if ((RynthClock.Now - _pendingOffensiveCastAt).TotalMilliseconds < OffensiveRefusalWindowMs)
             return;
 
         // A refusal is not a cast (in a client log, three healthy targets were blacklisted 'after 3
         // no-damage casts' whose casts had all come back UseDone 0x1D):
         // the answer 0x1D, or no answer yet while the server is taken as busy, is not judged.
-        bool refused = _pendingOffensiveErr == ActionPacer.TooBusyErr || (_pendingOffensiveErr < 0 && ActionPacer.ServerBusy);
+        // So is 0x4EB, "You can't do that while in the air" (a cast sent in a jump).
+        bool inAir = _pendingOffensiveErr == InTheAirErr;
+        bool refused = _pendingOffensiveErr == ActionPacer.TooBusyErr || inAir || (_pendingOffensiveErr < 0 && ActionPacer.ServerBusy);
         if (refused)
         {
             RefusedCastsNotJudged++;
-            _host.Log($"[Blacklist] cast at 0x{(uint)_pendingOffensiveTargetId:X8} {(_pendingOffensiveErr >= 0 ? "refused 'too busy' (UseDone 0x1D)" : "unanswered while the server is busy")}: not counted as a no-damage cast");
+            _host.Log($"[Blacklist] cast at 0x{(uint)_pendingOffensiveTargetId:X8} {(inAir ? "refused in the air (UseDone 0x4EB)" : _pendingOffensiveErr >= 0 ? "refused 'too busy' (UseDone 0x1D)" : "unanswered while the server is busy")}: not counted as a no-damage cast");
             _pendingOffensiveSpellId  = 0;
             _pendingOffensiveTargetId = 0;
             _pendingOffensiveCastAt   = DateTime.MinValue;
@@ -2336,7 +3282,7 @@ public partial class CombatManager : IDisposable
         // in-flight hold (Target Lock off, AttackInFlightAtLocked) tracks the most
         // recent cast. Stamping only on change would end the hold mid-fight while
         // still casting at the same mob — the in-flight abandonment it exists to stop.
-        _lastAttackedAt = TargetClock();   // DateTime.Now outside tests
+        _lastAttackedAt = TargetClock();   // RynthClock.Now outside tests
 
         JudgePendingCast(); // verdict on the prior attack if its settle window elapsed
 
@@ -2345,9 +3291,34 @@ public partial class CombatManager : IDisposable
         // clears _pendingJudgeCastAt on settle, so the next attack re-arms here.
         if (_pendingJudgeCastAt != DateTime.MinValue) return;
 
-        _pendingJudgeCastAt   = DateTime.Now;
+        _pendingJudgeCastAt   = RynthClock.Now;
         _pendingJudgeTargetId = targetId;
         _damageSincePendingCast = false;
+        _ambiguousReachSincePendingCast = false;
+        _pendingJudgeErrSeq   = WeenieErrorSeqNow();
+    }
+
+    /// <summary>WeenieError 0x4EB, "You can't do that while in the air" (ACE WeenieError.YouCantDoThatWhileInTheAir).</summary>
+    internal const uint InTheAirErr = 0x4EB;
+
+    private int _pendingJudgeErrSeq;   // the engine's refusal counter when the judged attack was armed
+
+    private int WeenieErrorSeqNow()
+    {
+        try { return _host.HasGetLastWeenieError && _host.TryGetLastWeenieError(out int seq, out _, out _, out _) ? seq : 0; }
+        catch { return 0; }
+    }
+
+    /// <summary>The last refusal the engine saw is 0x4EB and came after <paramref name="seqAtArm"/>.</summary>
+    private bool InTheAirErrorSince(int seqAtArm)
+    {
+        try
+        {
+            return _host.HasGetLastWeenieError
+                && _host.TryGetLastWeenieError(out int seq, out uint err, out _, out _)
+                && seq != seqAtArm && err == InTheAirErr;
+        }
+        catch { return false; }
     }
 
     /// <summary>
@@ -2394,6 +3365,9 @@ public partial class CombatManager : IDisposable
         _fightDamage = 0;
         _fightCastCount = 0;
         _fightAppraiseRequested = false;
+        _fightHealth = -1f;
+        _fightHealthAt = DateTime.MinValue;
+        _fightLastHitAt = DateTime.MinValue;
         _predictKillSwap = false;
         _predictKillSwapArmed = false;
         // Clear the stance-stuck timer — it arms during the normal NonCombat→Magic
@@ -2422,21 +3396,27 @@ public partial class CombatManager : IDisposable
         int swapId = activeTargetId;
         if (swapId == 0) return;
 
-        _recentlyKilled[swapId] = DateTime.Now.AddMilliseconds(PREDICTED_SWAP_SUPPRESS_MS);
+        _recentlyKilled[swapId] = RynthClock.Now.AddMilliseconds(PREDICTED_SWAP_SUPPRESS_MS);
         ForgetScanned(swapId);
         _predictedSwapAt[swapId] = TargetClock();   // fought again later = it didn't die (PredictionFailed)
+        _predictedDeathPending[swapId] = TargetClock();   // still a monster in range until its death is confirmed
+        _reclaimSurvivorId = swapId;   // goes back to it if it turns out alive (R-20261127-144058-8cb2)
+        _reclaimFromId = 0;
+        _reclaimSwapAt = TargetClock();
+        _reclaimReady = false;
+        _guessedDeaths.Remove(swapId);
         // Queue this predicted one-shot so it's CREDITED when its death confirms —
         // we may swap away before its KillerNotification. Capture the name LIVE
         // from the world filter (_fightTargetName is often empty this early).
         string pkName = _worldFilter[swapId]?.Name ?? _fightTargetName;
         if (_fightTargetWcid != 0 && _fightCastCount > 0 && !string.IsNullOrEmpty(pkName))
         {
-            DateTime nowSwap = DateTime.Now;
+            DateTime nowSwap = RynthClock.Now;
             _predictedKillPending.RemoveAll(p => p.Expiry < nowSwap);
             _predictedKillPending.Add(new PendingKill(
                 pkName, _fightTargetWcid, _fightCastCount,
                 _lastCastWeaponId, _lastCastElement, _lastCastTier, _fightDamage,
-                DateTime.Now.AddSeconds(5), _fightStartedAt, _fightSummon, swapId));
+                RynthClock.Now.AddSeconds(5), _fightStartedAt, _fightSummon, swapId));
         }
         _host.Log($"[RynthAi] Predicted kill shot 0x{swapId:X8} '{_worldFilter[swapId]?.Name}' (cast#{_fightCastCount} hp~{_fightTargetMaxHp:0} dealt~{_fightDamage:0}) — confirmed accepted, swapping to next target.");
         // The pending-offensive judge state belongs to the mob being dropped —
@@ -2471,8 +3451,20 @@ public partial class CombatManager : IDisposable
         // the fight state has already been cleared/advanced by the time the corpse's
         // KillerNotification lands. Three tiers, most-specific first.
         if (_damageStore == null) return;
-        DateTime nowKill = DateTime.Now;
+        DateTime nowKill = RynthClock.Now;
         _predictedKillPending.RemoveAll(p => p.Expiry < nowKill);
+
+        // One death, two notices: the second is an echo of the first (no kill, nobody hidden).
+        if (IsKillEcho(deathMessage, nowKill))
+        {
+            if (_killDbgCount < 1000)
+            {
+                _killDbgCount++;
+                _host.Log($"[KillDbg] how=echo of 0x{(uint)_lastConfirmedKillId:X8} " +
+                          $"(+{(nowKill - _lastConfirmedKillAt).TotalMilliseconds:0} ms) msg='{deathMessage}'");
+            }
+            return;
+        }
 
         bool recorded = false;
         string how = "miss";
@@ -2501,6 +3493,19 @@ public partial class CombatManager : IDisposable
         string curName = tid != 0 ? (_worldFilter[tid]?.Name ?? "") : "";
         bool curMatches = curName.Length > 0
                           && deathMessage.IndexOf(curName, StringComparison.OrdinalIgnoreCase) >= 0;
+
+        // The predicted kill's death is confirmed (R-20261025-183343-727b): no longer a monster in
+        // range for the corpse gate, and the scan stays off it for a confirmed kill's window while
+        // the corpse forms (the swap gave it 2 s). Not when the notice names the current target
+        // too (a same-named swarm): it may be the current target's, so the predicted one stays
+        // pending until its own health, corpse or window says.
+        if (pendingKillId != 0 && !(curMatches && tid != pendingKillId)
+            && _predictedDeathPending.Remove(pendingKillId))
+        {
+            _guessedDeaths.Remove(pendingKillId);
+            _recentlyKilled[pendingKillId] = nowKill.AddMilliseconds(RECENTLY_KILLED_SUPPRESS_MS);
+            NoteConfirmedKill(pendingKillId, nowKill);
+        }
 
         // (2) The current target died (its name is in the message).
         if (!recorded && curMatches && _fightTargetWcid != 0 && _fightCastCount > 0)
@@ -2582,9 +3587,15 @@ public partial class CombatManager : IDisposable
         // a late death notice killed a neighbour. Dropping it also hid it from the scan for
         // 4 s, and with no other mob in range the bot went to peace mid-fight.
         bool noticeForSwappedMob = pendingKillId != 0 && pendingKillId != tid;
-        // A damage line naming the target (ResolveHitVictim stamped it) is an attack too.
+        // A damage line naming the target (ResolveHitVictim stamped it) is an attack too, but only
+        // one since this fight began. R-20261112-030126-63b5 (2026-11-13, a mage with a pet and
+        // damage-over-time spells in a same-named pack): the player selected a monster ("Fight the
+        // monster I select") that a ring had hurt a while before; 0.7 s after the switch, before any
+        // cast at it, the pet's kill of the monster just left named the same name. The old hit
+        // counted as an attack, so the selected monster was dropped as the dead one, kept off the
+        // scan, and the selection ended "killed" - the bot went back to its own pick.
         bool curAttacked = _fightTargetId != tid || _fightCastCount > 0 || _pendingOffensiveTargetId == tid
-                           || (tid != 0 && _hitAt.ContainsKey(tid));
+                           || (tid != 0 && _hitAt.TryGetValue(tid, out DateTime curHitAt) && curHitAt >= _fightStartedAt);
         // A ring, wall or chain spell kills neighbours too. The server's health for the fight
         // target lands before its kill notice (ACE sends the 0 with the lethal hit), so a fight
         // target the server still says is alive didn't die: the notice is a same-named
@@ -2593,21 +3604,43 @@ public partial class CombatManager : IDisposable
         float curHp = tid != 0 ? _worldFilter.GetHealthRatio(tid) : -1f;
         bool curServerAlive = curHp > 0f && !_worldFilter.IsHealthEstimated(tid);
         bool noticeForNeighbour = otherVictim != 0 && curServerAlive;
-        if (tid != 0 && curMatches && (noticeForSwappedMob || !curAttacked || noticeForNeighbour))
+        // 2026-11-18, R-20261118-012228-179f (DreamWeave, melee, a pack of same-named Olthoi): the
+        // fight target was dropped as dead twice in 4 s while it was alive and fighting. The weapon
+        // cleaves: each swing hits the target and a same-named neighbour, and in Melee mode every
+        // damage line naming the target is the target's (ResolveHitVictim), so the neighbour is
+        // never "hit by us" and FindRecentlyHitVictim finds no one when the neighbour dies. The
+        // notice was the target's, the target was dropped, kept off the scan for 4 s, and the bot
+        // swung at the next one (the "dead" target was back in the scan exactly 4 s later). But
+        // the server said the target was alive: combat's QueryHealth makes it the server's
+        // selection, so ACE pushes its health with every hit, the lethal one too (DamageHistory.Add
+        // sends the 0 before OnDeath sends the notice), and a cleave strikes the aimed target first.
+        // A server health that came with or after our last hit on it, above 0, means the notice is
+        // a neighbour's even when we can't say which. The health is asked again: a target that did
+        // die some other way (a damage-over-time tick sends no health) answers 0 and is dropped as
+        // "hp=0" on the next tick.
+        bool aliveByFreshHealth = !noticeForNeighbour && tid != 0 && curMatches && curServerAlive
+                                  && _fightTargetId == tid && TryFreshFightHealth(out float freshHp) && freshHp > 0f;
+        if (tid != 0 && curMatches && (noticeForSwappedMob || !curAttacked || noticeForNeighbour || aliveByFreshHealth))
         {
             _host.Log($"[RynthAi] Kill notice names 0x{tid:X8} '{curName}' but " +
                       (noticeForSwappedMob ? $"belongs to predicted kill 0x{pendingKillId:X8}"
                        : noticeForNeighbour ? $"it is alive ({curHp:0.00}); a neighbour we hit died (0x{otherVictim:X8})"
+                       : aliveByFreshHealth ? $"the server says it is alive ({DescribeFightHealthAge()}); a same-named monster near it died (a cleave, a pet, a ring), not known which; its health is asked again"
                        : "it hasn't been attacked yet") +
                       " — keeping the target");
             if (noticeForNeighbour)
-                _recentlyKilled[otherVictim] = nowKill.AddMilliseconds(RECENTLY_KILLED_SUPPRESS_MS);
+                SuppressGuessedDeath(otherVictim, nowKill);
+            if (aliveByFreshHealth)
+                try { if (_host.HasQueryHealth) _host.QueryHealth((uint)tid); } catch { }
         }
         else if (tid != 0 && curMatches)
         {
             _recentlyKilled[tid] = nowKill.AddMilliseconds(RECENTLY_KILLED_SUPPRESS_MS);
+            NoteConfirmedKill(tid, nowKill);
             ForgetScanned(tid);
-            DropTarget("killed (KillerNotification)");
+            // The server health it was dropped on, so a report shows whether the drop was sure
+            // (R-20261118-012228-179f).
+            DropTarget($"killed (KillerNotification; {(_fightTargetId == tid ? DescribeFightHealthAge() : "not the fight being tracked")})");
         }
         else if (pendingKillId == 0)
         {
@@ -2615,11 +3648,102 @@ public partial class CombatManager : IDisposable
             // Keep the scan off it while its corpse forms.
             int victim = FindRecentlyHitVictim(deathMessage, tid, nowKill);
             if (victim != 0)
-                _recentlyKilled[victim] = nowKill.AddMilliseconds(RECENTLY_KILLED_SUPPRESS_MS);
+                SuppressGuessedDeath(victim, nowKill);
         }
     }
 
+    // ── Kill notices that name no one for sure ───────────────────────────────
+    // The notice carries only the monster's name. For the fight target that is enough (it is the
+    // monster we were hitting); for any other monster it is a guess by name among those we hit
+    // lately, and in a same-named pack the guess can be wrong.
+    //
+    // 2026-11-01 (DreamWeave, a melee character, a pack of same-named monsters): some kills
+    // brought two KillerNotifications 1-2 ms apart with different wording ("You killed X!" and
+    // "X suffers a frozen fate!") and one corpse. The second was matched by name to a live
+    // neighbour, which was kept out of the scan for 4 s: with no other monster scanned, combat
+    // let the tick go and the bot opened a corpse with that monster 3 m away hitting it, then
+    // locked it again 4 s later. If the neighbour had been the top-priority monster, lesser ones
+    // would have been fought instead.
+    //
+    // Now: a second notice for the same monster right after a confirmed kill is an echo, and a
+    // death credited by guess keeps the monster counted as a monster in range (no looting, no
+    // peace mode) until the server confirms it (corpse, deleted, health 0), for at most
+    // PREDICTED_SWAP_SUPPRESS_MS, the way a predicted kill does; a damage line on it ends that.
+
+    /// <summary>How soon after a confirmed kill a notice naming the same monster is its echo.</summary>
+    internal const double KillEchoMs = 300;
+
+    private int _lastConfirmedKillId;
+    private string _lastConfirmedKillName = "";
+    private DateTime _lastConfirmedKillAt = DateTime.MinValue;
+    // Ids in _predictedDeathPending whose death came from a kill notice matched by name (not a
+    // predicted kill-shot swap): for the log's wording only.
+    private readonly HashSet<int> _guessedDeaths = new();
+
+    private void NoteConfirmedKill(int id, DateTime now)
+    {
+        _lastConfirmedKillId = id;
+        _lastConfirmedKillName = _worldFilter[id]?.Name ?? "";
+        _lastConfirmedKillAt = now;
+    }
+
+    /// <summary>
+    /// True when <paramref name="deathMessage"/> repeats the death confirmed just before: it names
+    /// that monster, came within <see cref="KillEchoMs"/>, and no other monster of that name could
+    /// have died (none hit lately, no attack on its way at a same-named target, no predicted kill
+    /// of that name pending).
+    /// </summary>
+    private bool IsKillEcho(string deathMessage, DateTime now)
+    {
+        if (_lastConfirmedKillId == 0 || _lastConfirmedKillName.Length == 0) return false;
+        if ((now - _lastConfirmedKillAt).TotalMilliseconds > KillEchoMs) return false;
+        if (deathMessage.IndexOf(_lastConfirmedKillName, StringComparison.OrdinalIgnoreCase) < 0) return false;
+        for (int i = 0; i < _predictedKillPending.Count; i++)
+            if (!string.IsNullOrEmpty(_predictedKillPending[i].Name)
+                && deathMessage.IndexOf(_predictedKillPending[i].Name, StringComparison.OrdinalIgnoreCase) >= 0)
+                return false;
+        int tid = activeTargetId;
+        if (tid != 0 && tid != _lastConfirmedKillId && _pendingOffensiveTargetId == tid
+            && string.Equals(_worldFilter[tid]?.Name, _lastConfirmedKillName, StringComparison.OrdinalIgnoreCase))
+            return false;
+        return FindRecentlyHitVictim(deathMessage, _lastConfirmedKillId, now) == 0;
+    }
+
+    /// <summary>
+    /// A death credited by name to a monster that isn't the fight target: off the scan for the
+    /// predicted window, but still a monster in range for the fight and loot gates until its death
+    /// is confirmed (see <see cref="PredictedDeathPendingWithin"/>).
+    /// </summary>
+    private void SuppressGuessedDeath(int id, DateTime nowKill)
+    {
+        _recentlyKilled[id] = nowKill.AddMilliseconds(PREDICTED_SWAP_SUPPRESS_MS);
+        _predictedDeathPending[id] = TargetClock();
+        _guessedDeaths.Add(id);
+    }
+
+    /// <summary>The highest Priority among guessed deaths still pending and alive within
+    /// <paramref name="range"/>, or int.MinValue when there is none.</summary>
+    private int TopGuessedDeathPriority(double range)
+    {
+        if (_guessedDeaths.Count == 0) return int.MinValue;
+        DateTime now = TargetClock();
+        int me = unchecked((int)_playerId);
+        int top = int.MinValue;
+        foreach (int id in _guessedDeaths)
+        {
+            if (!_predictedDeathPending.TryGetValue(id, out DateTime at)
+                || (now - at).TotalMilliseconds > PREDICTED_SWAP_SUPPRESS_MS) continue;
+            if (!IsLiveMonster(id)) continue;
+            if (me == 0 || _worldFilter.Distance(me, id) > range) continue;
+            int p = PriorityOf(id);
+            if (p > top) top = p;
+        }
+        return top;
+    }
+
     /// <summary>Test seam: engage <paramref name="targetId"/> as the fight target, as a target lock does.</summary>
+    internal bool IsBlacklistedForTest(int targetId) => _blacklistManager.IsBlacklisted(targetId);
+
     internal void EngageForTest(int targetId)
     {
         activeTargetId = targetId;
@@ -2640,7 +3764,7 @@ public partial class CombatManager : IDisposable
         if (id == 0) return;
         var pk = new PendingKill(_lastFightName, _lastFightWcid, _lastFightCount > 0 ? _lastFightCount : 1,
                                  _lastFightWeaponId, _lastFightElement, _lastFightTier, 0,
-                                 DateTime.Now.AddMilliseconds(RecentFightTtlMs));
+                                 RynthClock.Now.AddMilliseconds(RecentFightTtlMs));
         for (int i = _recentFights.Count - 1; i >= 0; i--)
             if (_recentFights[i].Id == id) _recentFights.RemoveAt(i);
         _recentFights.Add((id, pk));
@@ -2662,6 +3786,7 @@ public partial class CombatManager : IDisposable
         int tid = activeTargetId;
         if (tid == 0 || tid != _fightTargetId) return;
 
+        NoteFightHit((int)Math.Round(damage));
         _fightDamage += damage;
 
         // War magic sends NO 0x01B1 (its damage comes from the chat parse), so a structured
@@ -2723,12 +3848,15 @@ public partial class CombatManager : IDisposable
         _fightTargetMaxHp = 0;
         _fightHpEstimated = false;
         _fightAppraiseRequested = false;
+        _fightHealth = -1f;
+        _fightHealthAt = DateTime.MinValue;
+        _fightLastHitAt = DateTime.MinValue;
         _predictKillSwap = false;
         _fightTargetName = "";
         _fightStartedAt = default;
         _fightSummon = null;
         if (targetId == 0) return;
-        _fightStartedAt = DateTime.Now;
+        _fightStartedAt = RynthClock.Now;
         _fightSummon = SummonOut?.Invoke();
         _fightTargetName = _worldFilter[targetId]?.Name ?? "";
         if (_host.HasGetObjectWcid && _host.TryGetObjectWcid((uint)targetId, out uint wcid))
@@ -2836,6 +3964,93 @@ public partial class CombatManager : IDisposable
     }
 
     /// <summary>
+    /// A damage line landed on the fight target. Stamps the hit (a server health reading older
+    /// than it doesn't count it), and when the swap armed by a predicted kill shot is waiting on
+    /// this target and the line comes ArmedHitMinMs or more after the arming cast, that cast hit
+    /// without killing (a killing blow sends the death message, not a damage line): the swap is
+    /// called off and the bot keeps casting at it (R-20261025-183343-727b).
+    /// </summary>
+    private void NoteFightHit(int amount)
+    {
+        _fightLastHitAt = TargetClock();
+        if (!_predictKillSwapArmed || _fightTargetId == 0 || _predictArmTargetId != _fightTargetId) return;
+        double sinceCast = (RynthClock.Now - _predictArmCastAt).TotalMilliseconds;
+        if (sinceCast < ArmedHitMinMs) return;
+        _predictKillSwapArmed = false;
+        _host.Log($"[RynthAi] Predicted kill shot 0x{(uint)_fightTargetId:X8} '{_worldFilter[_fightTargetId]?.Name}' called off: " +
+                  $"its cast hit for {amount} {sinceCast:0} ms after it went out and the monster is still alive " +
+                  $"(cast#{_fightCastCount} hp~{_fightTargetMaxHp:0} dealt~{_fightDamage + amount:0}).");
+    }
+
+    /// <summary>The plugin's OnUpdateHealth: the server's health for <paramref name="id"/>. Kept for the
+    /// fight target only (the kill-shot check), stamped with when it came.</summary>
+    internal void NoteServerHealth(int id, float ratio)
+    {
+        if (id == 0 || id != _fightTargetId || float.IsNaN(ratio)) return;
+        _fightHealth = Math.Clamp(ratio, 0f, 1f);
+        _fightHealthAt = TargetClock();
+    }
+
+    /// <summary>The fight target's server health when it counts every hit landed so far: it came during
+    /// this fight and no hit landed more than FightHealthHitSlackMs after it.</summary>
+    private bool TryFreshFightHealth(out float ratio)
+    {
+        ratio = _fightHealth;
+        if (_fightHealthAt == DateTime.MinValue || ratio <= 0f) return false;
+        return _fightLastHitAt == DateTime.MinValue
+               || _fightHealthAt >= _fightLastHitAt.AddMilliseconds(-FightHealthHitSlackMs);
+    }
+
+    /// <summary>The fight target's last server health and how old it and our last hit on it are, for
+    /// the kill-notice log lines (R-20261118-012228-179f): "server health 0.61 40 ms ago, last hit
+    /// 35 ms ago", or "no server health this fight".</summary>
+    private string DescribeFightHealthAge()
+    {
+        if (_fightHealthAt == DateTime.MinValue) return "no server health this fight";
+        DateTime now = TargetClock();
+        string hit = _fightLastHitAt == DateTime.MinValue ? "no hit yet"
+                   : $"last hit {(now - _fightLastHitAt).TotalMilliseconds:0} ms ago";
+        return $"server health {_fightHealth:0.00} {(now - _fightHealthAt).TotalMilliseconds:0} ms ago, {hit}";
+    }
+
+    /// <summary>
+    /// The evidence says the cast just fired can't finish the fight target: what is left of it is more
+    /// than KILL_VETO_REACH casts of <paramref name="perCast"/>. Two sources, either one enough:
+    /// the fresh server health (with the HP pool, or with the damage dealt when the pool is unknown:
+    /// dealt / (1 - ratio) is the pool the health implies), and the HP pool minus the damage dealt,
+    /// once damage has landed (a one-shot has nothing landed and is left to casts-to-kill as before;
+    /// an HP pool that is off then can't hold it back). Without a per-cast figure there is no check.
+    /// </summary>
+    private bool KillShotContradicted(double perCast, out string why)
+    {
+        why = "";
+        if (perCast <= 0) return false;
+        double reach = perCast * KILL_VETO_REACH;
+        if (TryFreshFightHealth(out float ratio))
+        {
+            double left = _fightTargetMaxHp > 0 ? ratio * _fightTargetMaxHp
+                        : _fightDamage > 0 && ratio < 1f ? _fightDamage * ratio / (1.0 - ratio)
+                        : -1;
+            if (left > reach)
+            {
+                why = $"the server says its health is {ratio * 100f:0}% (~{left:0} HP left)";
+                return true;
+            }
+        }
+        if (_fightTargetMaxHp > 0 && _fightDamage > 0)
+        {
+            double left = _fightTargetMaxHp - _fightDamage;
+            if (left > reach)
+            {
+                why = $"~{left:0} of its ~{_fightTargetMaxHp:0} HP are left after ~{_fightDamage:0} dealt" +
+                      (_fightHpEstimated ? " (the HP is the tier estimate)" : "");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
     /// After firing an offensive cast at the active target, decide whether that
     /// cast is expected to finish the mob. If so — and another target is in
     /// range — flag a swap so Think drops this mob instead of wasting the next
@@ -2850,27 +4065,42 @@ public partial class CombatManager : IDisposable
         if (PredictionFailed(activeTargetId)) return;    // survived a predicted kill — stay on it
         if (!HasAlternateTarget(activeTargetId)) return; // nothing to swap to — keep casting
 
+        // Both paths need the evidence not to say otherwise (KillShotContradicted, 2026-10-25): one
+        // cast's damage is the learned average, else this fight's own average over the casts that
+        // have landed (the one just fired hasn't).
+        double expected = _damageStore.GetAvgDamage(weaponId, _fightTargetWcid, element, tier, out int dmgSamples);
+        bool learned = dmgSamples >= KILL_MIN_SAMPLES && expected > 0;
+        double perCast = learned ? expected
+                       : _fightCastCount > 1 && _fightDamage > 0 ? _fightDamage / (_fightCastCount - 1)
+                       : 0;
+
         // (A) Casts-to-kill: we've fired the number of casts this wcid typically
         //     takes to die from this weapon+spell. Catches ONE-SHOTS (avg≈1 → swap
         //     right after cast 1), which the damage math below can't — nothing has
-        //     landed when we predict, so it has no remaining-HP signal yet.
+        //     landed when we predict, so it has no remaining-HP signal yet. On its own
+        //     it is only a count (the Curator's cast #37), hence the evidence check.
         double avgCasts = _damageStore.GetAvgCastsToKill(weaponId, _fightTargetWcid, element, tier, out int killSamples);
-        if (killSamples >= KILL_MIN_SAMPLES && avgCasts > 0
-            && _fightCastCount >= (int)Math.Round(avgCasts))
-        {
-            _predictKillSwap = true;
-            return;
-        }
+        bool byCount = killSamples >= KILL_MIN_SAMPLES && avgCasts > 0
+                       && _fightCastCount >= (int)Math.Round(avgCasts);
 
         // (B) Damage-based: remaining HP is within one comfortable cast. Precise
         //     for multi-cast fights once some damage has landed.
-        if (_fightTargetMaxHp > 0)
+        bool byDamage = _fightTargetMaxHp > 0 && learned
+                        && _fightTargetMaxHp - _fightDamage <= expected * KILL_CONFIDENCE;
+
+        if (!byCount && !byDamage) return;
+        if (KillShotContradicted(perCast, out string why))
         {
-            double expected = _damageStore.GetAvgDamage(weaponId, _fightTargetWcid, element, tier, out int dmgSamples);
-            double remaining = _fightTargetMaxHp - _fightDamage;
-            if (dmgSamples >= KILL_MIN_SAMPLES && expected > 0 && remaining <= expected * KILL_CONFIDENCE)
-                _predictKillSwap = true;
+            if (_killShotVetoLoggedFor != _fightTargetId)
+            {
+                _killShotVetoLoggedFor = _fightTargetId;
+                _host.Log($"[RynthAi] Kill shot not predicted for 0x{(uint)_fightTargetId:X8} '{_worldFilter[_fightTargetId]?.Name}' " +
+                          $"(cast#{_fightCastCount}" + (byCount ? $", ~{avgCasts:0.#} casts kill one" : "") +
+                          $", one cast ~{perCast:0}): {why}. Staying on it.");
+            }
+            return;
         }
+        _predictKillSwap = true;
     }
 
     /// <summary>True if a scanned, non-suppressed target other than <paramref name="excludeId"/> is available to swap to.</summary>
@@ -2904,6 +4134,7 @@ public partial class CombatManager : IDisposable
         if (!_predictedSwapAt.TryGetValue(id, out DateTime swappedAt)) return false;
 
         _predictedSwapAt.Remove(id);
+        _predictedDeathPending.Remove(id);
         _predictionFailedAt[id] = now;
         float hp = _worldFilter.GetHealthRatio(id);
         string health = hp >= 0f ? $"health {hp * 100f:0}%" : "health unknown";
@@ -2936,6 +4167,19 @@ public partial class CombatManager : IDisposable
 
     /// <summary>Test seam: the confirmed predicted-kill swap off the fight target.</summary>
     internal void PredictedSwapForTest() => ExecuteDeferredKillSwap();
+
+    /// <summary>Test seam: a predicted kill shot armed by a cast at the fight target <paramref name="castAgoMs"/> ago
+    /// (as the attack block arms it), waiting for the cast to be confirmed.</summary>
+    internal void ArmPredictedSwapForTest(double castAgoMs)
+    {
+        _predictKillSwapArmed = true;
+        _predictSwapGestureSeen = false;
+        _predictArmTargetId = activeTargetId;
+        _predictArmCastAt = RynthClock.Now.AddMilliseconds(-castAgoMs);
+    }
+
+    /// <summary>Tests: a predicted kill-shot swap is armed and waiting.</summary>
+    internal bool PredictedSwapArmed => _predictKillSwapArmed;
 
     /// <summary>Floor between attack commands for the first cast at a new target when the server
     /// gates are available (see <see cref="AttackIntervalMs"/>). Only bounds how fast a refused
@@ -3029,7 +4273,7 @@ public partial class CombatManager : IDisposable
         // attacks again, target or not — see ContinueStallRewield.
         if (_stallRewieldId != 0 && ContinueStallRewield())
         {
-            _stallWatch.Hold(DateTime.Now);
+            _stallWatch.Hold(RynthClock.Now);
             return true;
         }
 
@@ -3054,13 +4298,15 @@ public partial class CombatManager : IDisposable
         if (_raycastSystem?.TargetingFSM != null)
         {
             var fsm = _raycastSystem.TargetingFSM;
-            fsm.MaxScanDistanceMeters = _settings.MonsterRange + 40.0f;
-            fsm.UseArcs               = _settings.UseArcs;
+            fsm.MaxScanDistanceMeters = (float)Math.Max(_settings.MonsterRange, DisengageDistance) + 40.0f;
             fsm.BowArcVelocity        = _settings.BowArcVelocity;
             fsm.CrossbowArcVelocity   = _settings.CrossbowArcVelocity;
             fsm.AtlatlArcVelocity     = _settings.AtlatlArcVelocity;
-            fsm.MagicArcVelocity      = _settings.MagicArcVelocity;
+            fsm.MagicArcVelocity      = LegacyUiSettings.EffectiveMagicArcVelocity(_settings.MagicArcVelocity);
             fsm.MissileArcClearance   = _settings.MissileArcClearance;
+            UseWeaponLaunchSpeed(fsm);
+            fsm.MissileAimFor = MissileAimForLos;
+            fsm.LiveWalls = LiveWallsFor;
         }
 
         // Deferred predicted kill-shot swap: a cast that armed it is confirmed
@@ -3085,7 +4331,7 @@ public partial class CombatManager : IDisposable
             // refused/fizzled/resisted cast still cancels the arm in HandleChatForDebuffs.
             if (activeTargetId == 0 || _predictArmTargetId != activeTargetId)
                 _predictKillSwapArmed = false; // target already advanced/dropped — stale arm
-            else if ((DateTime.Now - _predictArmCastAt).TotalMilliseconds >= OffensiveRefusalWindowMs)
+            else if ((RynthClock.Now - _predictArmCastAt).TotalMilliseconds >= OffensiveRefusalWindowMs)
             {
                 // ⚠ Do NOT drop the target while the cast gesture is still
                 // animating. A high-tier cast (Force Arc VII) winds up ~2s,
@@ -3098,7 +4344,7 @@ public partial class CombatManager : IDisposable
                 // damage and the predicted swap is correct. Bounded by a
                 // timeout so a missing/forever gesture can't arm-lock combat.
                 bool released = _predictSwapGestureSeen && (!_host.HasGetCastBusyState || _host.CanCastNow);
-                bool timedOut = (DateTime.Now - _predictArmCastAt).TotalMilliseconds >= PredictKillSwapMaxWaitMs;
+                bool timedOut = (RynthClock.Now - _predictArmCastAt).TotalMilliseconds >= PredictKillSwapMaxWaitMs;
                 if (released || timedOut)
                     ExecuteDeferredKillSwap();
             }
@@ -3106,6 +4352,10 @@ public partial class CombatManager : IDisposable
 
         // Update the pre-scanned target list (distance, attackable, LOS — no selection)
         try { ScanNearbyTargets(); } catch (Exception ex) { _host.Log($"[RynthAi] ScanNearbyTargets crashed: {ex.Message}"); }
+
+        // Magic answered 'too busy' twice right after our change into it: Peace and back, once
+        // (R-20261208-193115-1a80, CombatManager.IdlePeace.cs). The Peace step takes the tick.
+        if (TickMagicBusyRecovery()) return true;
 
         // Validate current target — restore from lock first so transient world-filter nulls
         // don't cause HandleCombatTrigger to pick a different mob on the same tick.
@@ -3117,8 +4367,23 @@ public partial class CombatManager : IDisposable
             var target = _worldFilter[activeTargetId];
             bool blacklisted = _blacklistManager.IsBlacklisted(activeTargetId);
 
+            // A blacklisted or out-of-range target leaves the scan list as well: the list is
+            // refreshed every SCAN_INTERVAL_MS, and the pick below took it again from the old list
+            // the same tick, three or four times over before the next scan (R-20261208-115014-ac58:
+            // a target blacklisted at once locked again; R-20261211-062214-90fb: a monster that ran
+            // to 8.5 m locked again "closest: 3.9 m" and dropped "out of range", over and over).
             if (blacklisted)
+            {
+                ForgetScanned(activeTargetId);
                 DropTarget("blacklisted");
+            }
+            // Found out to be a player or a player's pet after it was locked (its player flag or pet
+            // owner came later): dropped before any attack, melee and missile included, not only magic.
+            else if (IsPlayerOrPet != null && IsPlayerOrPet(activeTargetId))
+            {
+                ForgetScanned(activeTargetId);
+                DropTarget("a player or a player's pet: never fought");
+            }
             else if (target != null && activeTargetId != ForcedTargetId && PriorityOf(activeTargetId) <= 0)
             {
                 // The rule says ignore (it changed, or the rule cache caught up).
@@ -3139,7 +4404,10 @@ public partial class CombatManager : IDisposable
             }
             else if (target != null && !KiteActive &&
                      _worldFilter.Distance(_host.GetPlayerId() == 0 ? 0 : (int)_host.GetPlayerId(), activeTargetId) > disengageLimit)
+            {
+                ForgetScanned(activeTargetId);
                 DropTarget("out of range");
+            }
             // If target == null here it's a transient world-filter miss — keep the lock,
             // the stillScanned grace period below will handle a truly dead/vanished mob.
         }
@@ -3147,9 +4415,13 @@ public partial class CombatManager : IDisposable
         // Pick every tick: the initial pick, and a switch when the target is no longer valid,
         // a higher-priority monster is in range, or (Target Lock off) another is clearly better.
         HandleCombatTrigger();
+        // A higher-priority monster in range that isn't a candidate (behind a wall, blacklisted):
+        // one log line saying why the target stays (R-20261031-201214-8be7).
+        NotePassedOverWhileEngaged();
 
         if (activeTargetId == 0)
         {
+            TickDebuffDetour(null);   // Swap to a wand for debuffs: no target (the fight may be over)
             if (RearmAfterVitalsStep()) return true;
             // No valid target — go to Peace immediately to stop the client
             // from auto-running toward a distant monster.  The 500ms cooldown
@@ -3157,9 +4429,12 @@ public partial class CombatManager : IDisposable
             if (CurrentCombatMode == CombatMode.NonCombat)
                 _idlePeaceAttempts = 0;   // reached peace — the next idle request starts fresh
             bool peaceHeld = false;
-            if (_settings.PeaceModeWhenIdle && CurrentCombatMode != CombatMode.NonCombat
-                && _scannedTargets.Count == 0 && BusyCount == 0
-                && DateTime.Now >= _navMagicWantedUntil)   // a nav recall wants Magic mode
+            // !HasTargets, not an empty scan: a predicted kill still alive and in range (its death
+            // unconfirmed, scan-suppressed for a moment) is fought again in a second or two, and a
+            // peace swap now would be undone at once (R-20261025-183343-727b).
+            if (IdlePeaceWanted && CurrentCombatMode != CombatMode.NonCombat
+                && !HasTargets && BusyCount == 0
+                && RynthClock.Now >= _navMagicWantedUntil)   // a nav recall wants Magic mode
             {
                 try { peaceHeld = HoldIdlePeace?.Invoke() == true; } catch { peaceHeld = false; }
                 if (peaceHeld && !_idlePeaceHeldLogged)
@@ -3169,9 +4444,14 @@ public partial class CombatManager : IDisposable
                 }
             }
             if (!peaceHeld) _idlePeaceHeldLogged = false;
-            if (!peaceHeld && _settings.PeaceModeWhenIdle && CurrentCombatMode != CombatMode.NonCombat
-                && _scannedTargets.Count == 0 && BusyCount == 0
-                && DateTime.Now >= _navMagicWantedUntil)   // a nav recall wants Magic mode
+            // Not into peace with a monster in range behind a wall or right after a hit on us
+            // (R-20261208-193115-1a80): the stance stays, ready for the fight.
+            if (!peaceHeld && IdlePeaceWanted && CurrentCombatMode != CombatMode.NonCombat
+                && !HasTargets && BusyCount == 0 && RynthClock.Now >= _navMagicWantedUntil)
+                peaceHeld = IdlePeaceBlocked();
+            if (!peaceHeld && IdlePeaceWanted && CurrentCombatMode != CombatMode.NonCombat
+                && !HasTargets && BusyCount == 0
+                && RynthClock.Now >= _navMagicWantedUntil)   // a nav recall wants Magic mode
             {
                 // Defer idle peace-swap while a cast at the just-dropped target is still
                 // resolving: ChangeCombatMode truncates the in-flight gesture → strands
@@ -3180,10 +4460,10 @@ public partial class CombatManager : IDisposable
                 // 4 after that up to 15 s. An unbounded ChangeCombatMode stream is the
                 // 2026-05-25 stance-spam crash class; this used to retry every 500 ms forever.
                 double peaceDelayMs = Math.Min(15_000, 500 * Math.Pow(2, Math.Min(5, _idlePeaceAttempts / 4)));
-                if ((DateTime.Now - _lastPeaceAttempt).TotalMilliseconds > peaceDelayMs && !IsCastInFlight()
+                if ((RynthClock.Now - _lastPeaceAttempt).TotalMilliseconds > peaceDelayMs && !IsCastInFlight()
                     && _host.ChangeCombatModeFor(CombatMode.NonCombat, "Combat", "idle: no target (Peace Mode When Idle)"))
                 {
-                    _lastPeaceAttempt = DateTime.Now;
+                    _lastPeaceAttempt = RynthClock.Now;
                     _idlePeaceAttempts++;
                     if (_idlePeaceAttempts == 16)
                         _host.Log($"[EquipDiag] WARNING: {_idlePeaceAttempts} idle peace-mode requests without reaching peace (mode={CurrentCombatMode}) — backing off to {Math.Min(15_000, 500 * Math.Pow(2, Math.Min(5, _idlePeaceAttempts / 4))) / 1000:0.#}s retries.");
@@ -3203,10 +4483,23 @@ public partial class CombatManager : IDisposable
             // Give it a grace period before dropping — one bad LOS result or scan gap shouldn't
             // hand control to navigation mid-fight.
             if (_targetLostScanTime == DateTime.MinValue)
-                _targetLostScanTime = DateTime.Now;
+                _targetLostScanTime = RynthClock.Now;
 
-            if ((DateTime.Now - _targetLostScanTime).TotalMilliseconds > TARGET_SCAN_GRACE_MS)
-                DropTarget("scan grace expired");
+            // Behind a wall or a closed door: the server repeats an attack with no sight check until it is cancelled.
+            // A bow's is cancelled at the first blocked look (StopShotsIntoWalls); this is melee's, which a door
+            // jamb passing between doesn't stop.
+            if (_serverAttackTargetId == activeTargetId
+                && (RynthClock.Now - _targetLostScanTime).TotalMilliseconds >= WalledCancelMs
+                && ((RynthClock.Now - _engagedLosBlockedAt).TotalMilliseconds < WalledCancelMs
+                    || (RynthClock.Now - _engagedDoorBlockedAt).TotalMilliseconds < WalledCancelMs))
+                ReleaseServerAttack("out of sight behind a wall or door", log: true);
+
+            if ((RynthClock.Now - _targetLostScanTime).TotalMilliseconds > TARGET_SCAN_GRACE_MS)
+                DropTarget((RynthClock.Now - _engagedLosBlockedAt).TotalMilliseconds <= TARGET_SCAN_GRACE_MS
+                    ? "scan grace expired (out of sight: the line-of-sight check finds a wall in the way)"
+                    : (RynthClock.Now - _engagedDoorBlockedAt).TotalMilliseconds <= TARGET_SCAN_GRACE_MS
+                    ? "scan grace expired (a closed door stands between)"
+                    : "scan grace expired");
             return true;
         }
         _targetLostScanTime = DateTime.MinValue; // back in scan — reset grace timer
@@ -3238,10 +4531,10 @@ public partial class CombatManager : IDisposable
         // otherwise sideline a perfectly good target through no fault of its
         // own. Warmup is sub-second to ~2s, far under TargetNoProgressTimeoutSec.
         int noProgressTimeoutSec = _settings.TargetNoProgressTimeoutSec;
-        if (noProgressTimeoutSec > 0 && _targetLockedAt != DateTime.MinValue && !RaycastWarmingUp)
+        if (noProgressTimeoutSec > 0 && _targetLockedAt != DateTime.MinValue && !RaycastWarmingUp && !DebuffsOnlyNow)
         {
             DateTime refTime = _lastDamageDealtAt != DateTime.MinValue ? _lastDamageDealtAt : _targetLockedAt;
-            if ((DateTime.Now - refTime).TotalSeconds > noProgressTimeoutSec)
+            if ((RynthClock.Now - refTime).TotalSeconds > noProgressTimeoutSec)
             {
                 _host.WriteToChat($"[RynthAi] No progress on {targetObj.Name} after {noProgressTimeoutSec}s — blacklisting", 2);
                 _blacklistManager.TimeoutSeconds = _settings.BlacklistTimeoutSec;
@@ -3301,6 +4594,7 @@ public partial class CombatManager : IDisposable
         // motion-replacing actions that truncate the in-flight cast gesture → orphan the cast
         // → strand Player.IsBusy (relog-only wedge). Magic-only (melee re-equips every tick and
         // never arms the flag); bounded by IsCastInFlight (UseDone-seq or 2.5s); re-runs next tick.
+        TickDebuffDetour(targetObj);   // Swap to a wand for debuffs: the detour's stage before the equip reads it
         if (!(CurrentCombatMode == CombatMode.Magic && IsCastInFlight()))
         {
             if (!EquipWeaponAndSetStance(targetObj, "Auto"))
@@ -3331,7 +4625,7 @@ public partial class CombatManager : IDisposable
         double attackCmdIntervalMs = AttackIntervalMs(CurrentCombatMode, _settings.AttackSpellIntervalMs,
             hasServerGates: _host.HasUseDoneSeq && _host.HasGetCastBusyState,
             newTarget: activeTargetId != _lastAttackCmdTargetId);
-        if ((DateTime.Now - lastAttackCmd).TotalMilliseconds < attackCmdIntervalMs)
+        if ((RynthClock.Now - lastAttackCmd).TotalMilliseconds < attackCmdIntervalMs)
             _tickWait = CombatLatencyTracker.Wait.Interval;
         else
         {
@@ -3361,6 +4655,17 @@ public partial class CombatManager : IDisposable
                 _onStaleBusy?.Invoke($"combat: the server finished the action (UseDone) — was {was}");
                 if (BusyCount > 0) BusyCount = 0;   // no callback, or the shared mirror was already 0
                 _busyGate.Reset();
+            }
+
+            // In the air after a jump-loot pickup's jump: ACE refuses a cast, swing or shot in the
+            // air (YouCantDoThatWhileInTheAir), so the attack waits for the landing (capped at
+            // ActionPacer.JumpLandMaxMs). Only the attack: target, approach and stance above go on;
+            // nothing is stamped, counted or judged for the held tick.
+            if (ActionPacer.LootJumpAirborne(_host, out _))
+            {
+                LastCombatSkipReason = "loot-jump-air"; // D4 record-only
+                _tickWait = CombatLatencyTracker.Wait.Busy;
+                return true;
             }
 
             // Magic cadence guard: while a previous combat cast is still
@@ -3409,13 +4714,13 @@ public partial class CombatManager : IDisposable
                 {
                     ClearCombatTurnMotions();
                     _facingTarget = false;
-                    _faceSettledAt = DateTime.Now;
+                    _faceSettledAt = RynthClock.Now;
                     LastCombatSkipReason = "face-settle-release"; // D4 record-only
                     _tickWait = CombatLatencyTracker.Wait.Face;
                     return true; // settle tick
                 }
                 if (CurrentCombatMode == CombatMode.Magic
-                    && (DateTime.Now - _faceSettledAt).TotalMilliseconds < FACE_SETTLE_MS)
+                    && (RynthClock.Now - _faceSettledAt).TotalMilliseconds < FACE_SETTLE_MS)
                 {
                     LastCombatSkipReason = "face-settle-wait"; // D4 record-only
                     _tickWait = CombatLatencyTracker.Wait.Face;
@@ -3438,9 +4743,9 @@ public partial class CombatManager : IDisposable
                     if (!_facingTarget)
                     {
                         _facingTarget = true;
-                        _faceStartTime = DateTime.Now;
+                        _faceStartTime = RynthClock.Now;
                     }
-                    if ((DateTime.Now - _faceStartTime).TotalMilliseconds < FACE_TIMEOUT_MS)
+                    if ((RynthClock.Now - _faceStartTime).TotalMilliseconds < FACE_TIMEOUT_MS)
                     {
                         _tickWait = CombatLatencyTracker.Wait.Face;
                         return true; // not facing yet, keep waiting
@@ -3462,7 +4767,7 @@ public partial class CombatManager : IDisposable
             // Don't attack in missile mode without ammo
             if (CurrentCombatMode == CombatMode.Missile && !HasWieldedAmmo())
             {
-                _lastMissileNoAmmoAt = DateTime.Now;   // waiting on ammo is not a stall
+                _lastMissileNoAmmoAt = RynthClock.Now;   // waiting on ammo is not a stall
                 LastCombatSkipReason = "no-ammo";      // D4 record-only
                 return true;
             }
@@ -3490,14 +4795,22 @@ public partial class CombatManager : IDisposable
                 // cast and AC paces the swing animation itself.
                 if (!CastGateWatchdog.CanCastNow(_host.CanCastNow, s => _host.Log(s)))
                 {
-                    if ((DateTime.Now - lastAttackCmd).TotalMilliseconds > 5000)
-                        _host.Log($"[CombatCast] CanCastNow=false — gesture gate blocking cast (last attack {(DateTime.Now - lastAttackCmd).TotalMilliseconds:0}ms ago, target=0x{activeTargetId:X8})");
+                    if ((RynthClock.Now - lastAttackCmd).TotalMilliseconds > 5000)
+                        _host.Log($"[CombatCast] CanCastNow=false — gesture gate blocking cast (last attack {(RynthClock.Now - lastAttackCmd).TotalMilliseconds:0}ms ago, target=0x{activeTargetId:X8})");
                     LastCombatSkipReason = "cast-gate"; // D4 record-only (CanCastNow=false)
                     _tickWait = CombatLatencyTracker.Wait.Cast;
                     return true;
                 }
 
                 AttackWithMagic(targetObj);
+
+                // Held at the last look (a wall between, or it couldn't tell): nothing was sent, so the attack
+                // interval doesn't start, and the next tick looks again.
+                if (_heldAtWall)
+                {
+                    _tickWait = CombatLatencyTracker.Wait.Other;
+                    return true;
+                }
 
                 // A wall held for its turn (2026-10-08): nothing was sent but a heading snap. End
                 // the tick here so it doesn't count as an attack: the attack interval doesn't start
@@ -3510,6 +4823,13 @@ public partial class CombatManager : IDisposable
                 // Held for mana (the reserve, or under the spell's cost): nothing was sent, so
                 // it isn't an attack either; the next tick asks again.
                 if (_manaCastHeld)
+                {
+                    _tickWait = CombatLatencyTracker.Wait.Cast;
+                    return true;
+                }
+                // The first cast after a wield waits for the stance to settle (WandSwapRules): nothing
+                // was sent, so the attack interval doesn't start; the next tick asks again.
+                if (_equipGateHeld)
                 {
                     _tickWait = CombatLatencyTracker.Wait.Cast;
                     return true;
@@ -3532,7 +4852,8 @@ public partial class CombatManager : IDisposable
                 {
                     var rule2 = GetRuleForTarget(targetObj);
                     string elem2 = GetPreferredElement(targetObj, rule2);
-                    if (rule2 != null && !HasPendingDebuffs(rule2, elem2))
+                    // The debuff pass (DebuffAllBeforeAttacking) keeps the wand out until it is done too.
+                    if (rule2 != null && !HasPendingDebuffs(rule2, elem2) && !PassWantsDebuff())
                     {
                         _returnToPhysicalCombat = false;
                         if (_savedWeaponId != 0
@@ -3552,7 +4873,8 @@ public partial class CombatManager : IDisposable
                 if (rule != null && _spellManager != null && !_returnToPhysicalCombat)
                 {
                     string elem = GetPreferredElement(targetObj, rule);
-                    if (HasPendingDebuffs(rule, elem))
+                    bool ownPending = HasPendingDebuffs(rule, elem);
+                    if (ownPending || DebuffPassOn)
                     {
                         int wandId = FindWandInItems();
                         // This quick swap (UseObject wand + Magic in one go) can't work with a
@@ -3562,27 +4884,34 @@ public partial class CombatManager : IDisposable
                         // It only cost each new target a refused swap, a lost attack cycle and
                         // the swap gate. Skip it then; it still runs when the hands are empty.
                         // A shield or an off-hand weapon blocks the wand the same way (ACE refuses a caster beside it).
-                        if (wandId != 0 && (FindWieldedNonWandWeapon(wandId) != 0 || OffhandInSlot() != 0))
+                        // The debuff pass (DebuffAllBeforeAttacking) only takes the wand when the hands
+                        // are free; with a weapon in hand it doesn't run (no debuffs are cast there).
+                        bool handsBlocked = wandId != 0 && (FindWieldedNonWandWeapon(wandId) != 0 || OffhandInSlot() != 0);
+                        if (handsBlocked)
                         {
-                            if (!_physicalDebuffSkipWarned)
+                            // Swap to a wand for debuffs (on): the detour through peace to the wand and
+                            // back (CombatManager.DebuffWand.cs). Started: this tick's attack waits.
+                            if (_settings.DebuffWithWandInMelee && TryStartDebuffDetour(targetObj, rule, elem))
+                                return true;
+                            if (ownPending && !_physicalDebuffSkipWarned && !_settings.DebuffWithWandInMelee)
                             {
                                 _physicalDebuffSkipWarned = true;
                                 _host.Log($"[CombatCast] debuffs for '{rule.Name}' skipped in {CombatModeName(CurrentCombatMode)} mode — can't swap to the wand with a weapon in hand");
-                                _host.WriteToChat($"[RynthAi] Debuffs aren't cast in melee/missile mode with a weapon in hand (the wand swap doesn't work there). Fighting without them.", 2);
+                                _host.WriteToChat($"[RynthAi] Debuffs aren't cast with a melee weapon or launcher in hand. To swap to a wand for them, turn on Settings > Combat > Debuffs With a Weapon > Swap to a wand for debuffs (or /ra debuffwand on). Fighting without them.", 2);
                             }
                         }
-                        else if (wandId != 0
+                        else if (wandId != 0 && (ownPending || PassWantsDebuff())
                             && (_weaponSwapGate == null || _weaponSwapGate.TryBeginSwap("combat-debuff-wand")))
                         {
                             // TODO: Save current equipped weapon when inventory API is available.
                             _savedWeaponId = 0;
                             _returnToPhysicalCombat = true;
                             _host.UseFor((uint)wandId, "Combat", "wield the wand to cast");
-                            _lastEquipTime = DateTime.Now; // gate AttackWithMagic until wand is wielded
+                            _lastEquipTime = RynthClock.Now; // gate AttackWithMagic until wand is wielded
                             // Held by the pacing until the wield is answered; the wielded branch of
                             // EquipWeaponAndSetStance sends it then (2026-10-06).
                             _host.ChangeCombatModeFor(CombatMode.Magic, "Combat", "debuff: Magic mode after the wand");
-                            lastAttackCmd = DateTime.Now;
+                            lastAttackCmd = RynthClock.Now;
                             _lastAttackCmdTargetId = activeTargetId;
                             return true;
                         }
@@ -3592,7 +4921,12 @@ public partial class CombatManager : IDisposable
                 // Physical combat always attacks — spell shape flags (UseArc/Bolt/Ring/Streak)
                 // are only relevant in magic mode and must not gate melee/missile attacks.
                 physicalSent = AttackTarget();
-                if (physicalSent) _attackedThisTick = true;
+                if (_heldAtWall)   // as above
+                {
+                    _tickWait = CombatLatencyTracker.Wait.Other;
+                    return true;
+                }
+                if (physicalSent) { _attackedThisTick = true; NotePassAttack(); }
             }
 
             // Ring spells hit an area — no per-target damage feedback is generated,
@@ -3606,7 +4940,7 @@ public partial class CombatManager : IDisposable
             bool magicMode = CurrentCombatMode == CombatMode.Magic && _spellManager != null;
             if (!_lastCastWasRing && (!magicMode || _offensiveCastThisCycle) && physicalSent)
                 RecordOffensiveCast(activeTargetId);
-            lastAttackCmd = DateTime.Now;
+            lastAttackCmd = RynthClock.Now;
             _lastAttackCmdTargetId = activeTargetId;
             // A rebind sent only the CancelAttack: the attack follows as soon as the cancel can
             // have landed, not a whole interval later ("lock->attack 1750 ms (interval 1671)").
@@ -3630,7 +4964,7 @@ public partial class CombatManager : IDisposable
                     _predictSwapGestureSeen = false; // must observe the cast windup before swapping
                     // AttackWithMagic just set these for the cast that predicted the kill.
                     _predictArmTargetId = _pendingOffensiveTargetId != 0 ? _pendingOffensiveTargetId : activeTargetId;
-                    _predictArmCastAt   = _pendingOffensiveCastAt != DateTime.MinValue ? _pendingOffensiveCastAt : DateTime.Now;
+                    _predictArmCastAt   = _pendingOffensiveCastAt != DateTime.MinValue ? _pendingOffensiveCastAt : RynthClock.Now;
                 }
             }
         }
@@ -3643,12 +4977,39 @@ public partial class CombatManager : IDisposable
     // continuously and would flood the log at ~30 lines/sec otherwise (which
     // it did before this fix — bot lived ~64s under that load and the file-
     // write contention may have helped trigger AC's idle-exit timeout).
+    // The log's answer to "why isn't it attacking": a target held this long with no attack sent names the step
+    // that held the last cycle (LastCombatSkipReason), again every HoldRepeatMs while it stays so.
+    private const double HoldFirstMs = 4000, HoldRepeatMs = 15_000;
+    private int _holdTargetId;
+    private DateTime _holdSince = DateTime.MinValue, _holdLoggedAt = DateTime.MinValue;
+
+    private void LogCombatHold()
+    {
+        DateTime now = RynthClock.Now;
+        if (!_settings.IsMacroRunning || !_settings.EnableCombat || activeTargetId == 0)
+        {
+            _holdTargetId = 0;
+            return;
+        }
+        if (_holdTargetId != activeTargetId)
+        {
+            _holdTargetId = activeTargetId;
+            _holdSince = now;
+            _holdLoggedAt = DateTime.MinValue;
+        }
+        DateTime since = lastAttackCmd > _holdSince ? lastAttackCmd : _holdSince;
+        if ((now - since).TotalMilliseconds < HoldFirstMs || (now - _holdLoggedAt).TotalMilliseconds < HoldRepeatMs) return;
+        _holdLoggedAt = now;
+        _host.Log($"[CombatHold] no attack at 0x{activeTargetId:X8} '{_worldFilter[activeTargetId]?.Name}' for {(now - since).TotalSeconds:0} s: " +
+                  $"last held by '{LastCombatSkipReason}' (action '{_settings.BotAction}', mode {CurrentCombatMode}, busy {BusyCount}, {DescribeTargetPos(activeTargetId)})");
+    }
+
     private string _lastCombatStateKey = "";
     private void LogCombatStateIfChanged()
     {
         long msSinceAttack = lastAttackCmd == DateTime.MinValue
             ? -1
-            : (long)(DateTime.Now - lastAttackCmd).TotalMilliseconds;
+            : (long)(RynthClock.Now - lastAttackCmd).TotalMilliseconds;
         string attackBucket = msSinceAttack < 0 ? "never"
                             : msSinceAttack < 3000 ? "recent"
                             : msSinceAttack < 10_000 ? "stale"
@@ -3666,6 +5027,22 @@ public partial class CombatManager : IDisposable
     private const double StallReselectSuppressMs = 3000;   // step 2: skip the stuck mob this long if another is in reach
     private const double StallToggleHoldMs       = 5000;   // step 3: peace→back window that still counts as eligible
 
+    // The engine sends nothing in portal space and for 1 s after it (WorldTransitionState), a little more here.
+    private const double PortalSettleMs = 1200;
+    private DateTime _inPortalAt = DateTime.MinValue;
+
+    /// <summary>
+    /// No attack can leave now: portal space, or just out of it. Those seconds without a swing are no stall. Counted as
+    /// one (2026-12-24, 6.7 s of a hop in mid-fight), the re-issue went out as the portal ended and four monsters in
+    /// plain view, standing still, were ghosts 1.5 s later: skipped for 3 minutes.
+    /// </summary>
+    private bool AttacksHeldByPortal(DateTime now)
+    {
+        try { if (_host.HasIsPortaling && _host.IsPortaling()) _inPortalAt = now; }
+        catch { /* not known: as before */ }
+        return _inPortalAt != DateTime.MinValue && (now - _inPortalAt).TotalMilliseconds < PortalSettleMs;
+    }
+
     /// <summary>
     /// Called from Think once a live target is validated and within disengage distance.
     /// Returns true when this tick's attack must be held (a recovery step was just sent).
@@ -3674,15 +5051,18 @@ public partial class CombatManager : IDisposable
     /// </summary>
     private bool RunStallWatchdog(WorldObject targetObj, double currentDist)
     {
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         int mode = CurrentCombatMode;
         bool physical = mode == CombatMode.Melee || mode == CombatMode.Missile;
         bool toggling = _stallToggleAt != DateTime.MinValue
                         && (now - _stallToggleAt).TotalMilliseconds < StallToggleHoldMs;
         bool rewielding = _stallRewieldId != 0;
         double range = Math.Max(2.0, _settings.MonsterRange);
+        bool portal = AttacksHeldByPortal(now);
+        if (portal) _ghostCheck.Disarm();
 
         bool eligible = _settings.BotAction == "Combat"
+                        && !portal
                         && activeTargetId != 0
                         && (physical || toggling)
                         && currentDist <= range
@@ -3751,7 +5131,12 @@ public partial class CombatManager : IDisposable
                 ReleaseServerAttack("stall watchdog", log: false);
                 lastAttackCmd = AttackAfterCancel(now); // the attack goes out again once the cancel has landed
                 _ghostCheck.Arm(activeTargetId, now, TargetSpot(activeTargetId));
+                _reachWatch.NoteReissue(activeTargetId, currentDist);
+                // With native attack: as the regular attack, which a stuck client pipeline can't hold (NativeForThisAttack).
+                bool nativeReset = _settings.UseNativeAttack && _host.HasNativeAttack;
+                if (nativeReset) _nativeResetPending = true;
                 _host.Log($"{head} re-issue: CancelAttack, attack 0x{activeTargetId:X8} again next cycle" +
+                          (nativeReset ? " as the regular attack" : "") +
                           (_stallWatch.LastFireWasEarly ? $" (early: {stalledMs / 1000:0.0}s with no swing playing and the character standing still)" : ""));
                 return true;
             }
@@ -3760,6 +5145,18 @@ public partial class CombatManager : IDisposable
             {
                 ReleaseServerAttack("stall watchdog", log: false);
                 int old = activeTargetId;
+                // The walk to it isn't getting anywhere (a wall between us): leave it, and spare the
+                // next target the rest of the ladder. See MeleeReachWatch.
+                if (mode == CombatMode.Melee && _reachWatch.CantReach(old, currentDist, _lastSwingEvidenceAt))
+                {
+                    int skipSec = _reachWatch.NoteFailure(old, now);
+                    _blacklistManager.BlacklistFor(old, skipSec);
+                    _stallWatch.EndEpisode();
+                    _host.Log($"[StallWatch] can't reach 0x{old:X8} '{targetObj.Name}': still {currentDist:0.0} m away after the re-issue (a wall between us?); leaving it {skipSec}s.");
+                    DropTarget($"can't reach it for {skipSec}s");
+                    lastAttackCmd = now;
+                    return true;
+                }
                 bool alt = HasAlternateTarget(old);
                 if (alt) _recentlyKilled[old] = now.AddMilliseconds(StallReselectSuppressMs);
                 _host.Log($"{head} re-select: dropping 0x{old:X8} '{targetObj.Name}'" +
@@ -3800,6 +5197,7 @@ public partial class CombatManager : IDisposable
     }
 
     private CombatStallWatchdog.StallAction _lastStallStep = CombatStallWatchdog.StallAction.None;
+    private readonly MeleeReachWatch _reachWatch = new();
 
     /// <summary>How long the server has said nothing about <paramref name="id"/>: the engine's
     /// record (plugin API v83) when it has one, else the plugin's own OnUpdateObject/OnCreateObject
@@ -3820,19 +5218,21 @@ public partial class CombatManager : IDisposable
     /// when the engine can (v83). Its no-damage blacklist entry, if any, is dropped (the ghost
     /// mark outlives it).
     /// </summary>
-    internal void MarkGhost(int id, string? name, double silentMs, string why)
+    internal void MarkGhost(int id, string? name, double silentMs, string why, bool serverSaid = false)
     {
         if (id == 0) return;
         uint pid = _playerId != 0 ? _playerId : _host.GetPlayerId();
         uint lb = pid != 0 && _host.TryGetObjectPosition(pid, out uint pc, out _, out _, out _) ? pc >> 16 : 0;
         GhostSpot spot = TargetSpot(id) ?? new GhostSpot(double.NaN, double.NaN, double.NaN);
-        Ghosts.Mark(id, name ?? "", spot, lb, DateTime.Now);
+        Ghosts.Mark(id, name ?? "", spot, lb, RynthClock.Now);
         _blacklistManager.ClearFailure(id);
         string silent = silentMs < 0 ? "nothing from the server about it since it was first seen" : $"nothing from the server about it for {silentMs / 1000:0}s";
-        _host.Log($"[Ghost] 0x{id:X8} '{name}' is a ghost: {why}, {silent}, it hasn't moved [{DescribeTargetPos(id)}]. " +
+        // serverSaid: the server's own answer is the evidence (TargetNotAcquired), not stillness.
+        _host.Log($"[Ghost] 0x{id:X8} '{name}' is a ghost: {why}, {silent}{(serverSaid ? "" : ", it hasn't moved")} [{DescribeTargetPos(id)}]. " +
                   $"Skipped until the server sends anything about it or the landblock changes (ghosts now: {Ghosts.Count}).");
         if (id == activeTargetId || id == _lockedTargetId)
             DropTarget("ghost (the server doesn't have it)");
+        MarkGhostPack(id, spot, lb);
         if (_host.HasRemoveClientObject)
         {
             int r = _host.RemoveClientObject((uint)id);
@@ -3846,11 +5246,44 @@ public partial class CombatManager : IDisposable
         }
     }
 
+    // Ghosts come in packs (R-20261127-183401-bc02): a missile character shot at five Butcherous
+    // Eaters 11 m down behind a hill, one after another, each found to be a ghost only after 10-30 s
+    // of arrows into the hillside (the server silent about all of them for 65-115 s, none moving).
+    // A ghost's neighbours that the server has been as quiet about are skipped with it as suspects:
+    // never removed from the client, real again on any word from the server or a move (as a ghost
+    // is), and tried again after GhostTracker.SuspectMs.
+    internal const double GhostPackM = 10.0;
+    internal const double GhostPackSilentMs = 30_000;
+
+    private void MarkGhostPack(int ghostId, GhostSpot spot, uint lb)
+    {
+        if (double.IsNaN(spot.X)) return;
+        DateTime now = RynthClock.Now;
+        int me = unchecked((int)(_playerId != 0 ? _playerId : _host.GetPlayerId()));
+        List<string>? names = null;
+        foreach (var wo in _worldFilter.GetLandscape())
+        {
+            if (wo.Id == ghostId || wo.Id == me || (int)wo.ObjectClass != (int)AcObjectClass.Monster) continue;
+            if (Ghosts.IsGhost(wo.Id) || TargetSpot(wo.Id) is not GhostSpot at) continue;
+            double dx = at.X - spot.X, dy = at.Y - spot.Y, dz = at.Z - spot.Z;
+            if (dx * dx + dy * dy + dz * dz > GhostPackM * GhostPackM) continue;
+            double silent = ServerSilentMs(wo.Id, now);
+            if (silent < GhostPackSilentMs) continue;   // heard from lately, or no record (an idle monster says nothing too)
+            if (!Ghosts.MarkSuspect(wo.Id, wo.Name ?? "", at, lb, now)) continue;
+            (names ??= new()).Add($"0x{(uint)wo.Id:X8} '{wo.Name}' ({silent / 1000:0}s)");
+            if (wo.Id == activeTargetId || wo.Id == _lockedTargetId)
+                DropTarget("likely ghost (silent next to a ghost)");
+        }
+        if (names != null)
+            _host.Log($"[Ghost] {names.Count} more next to it (within {GhostPackM:0} m, nothing from the server for {GhostPackSilentMs / 1000:0}s or more) " +
+                      $"skipped as likely ghosts too, until the server says anything about them or they move (not removed from the client): {string.Join(", ", names)}.");
+    }
+
     /// <summary>The server sent an update for <paramref name="objectId"/> (RynthAiPlugin.OnUpdateObject).</summary>
-    public void OnServerObjectUpdate(uint objectId) => Ghosts.NoteServerUpdate((int)objectId, DateTime.Now);
+    public void OnServerObjectUpdate(uint objectId) => Ghosts.NoteServerUpdate((int)objectId, RynthClock.Now);
 
     /// <summary>The server created <paramref name="objectId"/> (RynthAiPlugin.OnCreateObject).</summary>
-    public void OnObjectCreated(uint objectId) => Ghosts.NoteServerUpdate((int)objectId, DateTime.Now, "the server created it again");
+    public void OnObjectCreated(uint objectId) => Ghosts.NoteServerUpdate((int)objectId, RynthClock.Now, "the server created it again");
 
     /// <summary>
     /// Samples the swing animation and the character's position every stall-watch tick and says
@@ -3918,7 +5351,7 @@ public partial class CombatManager : IDisposable
     public int AttackRebinds   => _attackRebinds;
     public string LastSwingEvidenceDescription => _lastSwingEvidenceAt == DateTime.MinValue
         ? "never"
-        : $"{_lastSwingEvidenceKind} {(DateTime.Now - _lastSwingEvidenceAt).TotalSeconds:0.0}s ago";
+        : $"{_lastSwingEvidenceKind} {(RynthClock.Now - _lastSwingEvidenceAt).TotalSeconds:0.0}s ago";
     private string LastStallStepName => _lastStallStep switch
     {
         CombatStallWatchdog.StallAction.Reissue    => "1 (re-issue)",
@@ -3928,7 +5361,7 @@ public partial class CombatManager : IDisposable
         _ => "?",
     };
 
-    private static string CombatModeName(int mode) => mode switch
+    internal static string CombatModeName(int mode) => mode switch
     {
         CombatMode.NonCombat => "Peace",
         CombatMode.Melee     => "Melee",
@@ -3964,7 +5397,7 @@ public partial class CombatManager : IDisposable
         }
         else
         {
-            int pack = WorldObjectCache.FindPackFor(_host, _worldFilter, includeMainPack: true, requireFree: 1);
+            int pack = WorldObjectCache.FindPackFor(_host, _worldFilter, includeMainPack: true, requireFree: 1, new[] { unchecked((int)wid) });
             if (pack == 0 || !_host.HasMoveItemInternal)
             {
                 _host.Log($"{head} re-wield: skipped — no pack with room to put 0x{wid:X8} '{wo.Name}' in");
@@ -3978,7 +5411,7 @@ public partial class CombatManager : IDisposable
             _host.Log($"{head} re-wield: 0x{wid:X8} '{wo.Name}' -> pack 0x{pack:X8}, then wield it again");
         }
         _stallRewieldId = wid;
-        _stallRewieldAt = DateTime.Now;
+        _stallRewieldAt = RynthClock.Now;
         _stallRewieldCheckAt = DateTime.MinValue;
     }
 
@@ -3990,7 +5423,7 @@ public partial class CombatManager : IDisposable
     /// </summary>
     private bool ContinueStallRewield()
     {
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         int mode = CurrentCombatMode;
         if (mode == CombatMode.Magic)
         {
@@ -4045,7 +5478,7 @@ public partial class CombatManager : IDisposable
     /// first declared (once per episode).</summary>
     private void LogStallSnapshot(WorldObject targetObj, double dist, double stalledMs)
     {
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         string Ago(DateTime t) => t == DateTime.MinValue ? "never" : $"{(now - t).TotalMilliseconds:0}ms ago";
         int tid = activeTargetId;
 
@@ -4064,7 +5497,8 @@ public partial class CombatManager : IDisposable
             : _serverAttackTargetId == tid ? "same"
             : $"0x{_serverAttackTargetId:X8} '{_worldFilter[_serverAttackTargetId]?.Name}' dead={IsKnownDead(_serverAttackTargetId)} {DescribeTargetPos(_serverAttackTargetId)}";
         _host.Log($"[StallWatch]   attack: lastCmd={Ago(lastAttackCmd)} interval=1000ms lastSkip='{LastCombatSkipReason}' serverTarget={serverTarget} " +
-                  $"rebinds={_attackRebinds} native={(_settings.UseNativeAttack && _host.HasNativeAttack)} " +
+                  $"rebinds={_attackRebinds} native={(_settings.UseNativeAttack && _host.HasNativeAttack)}" +
+                  (_nativeFallbackTargetId != 0 ? " (regular attack this fight)" : "") + " " +
                   $"evidence: hit={Ago(_lastHitAt)} miss={Ago(_lastMissAt)} kill={Ago(_lastKillAt)} (last={_lastSwingEvidenceKind})");
 
         string castGate = _host.HasGetCastBusyState ? (_host.CanCastNow ? "open" : "closed") : "n/a";
@@ -4087,7 +5521,11 @@ public partial class CombatManager : IDisposable
 
     public void OnHeartbeat()
     {
+        FlushTakenSummary();   // the [Taken] line every 30 s while monsters hit us, macro running or not
         NoteSwapPortal();
+        NoteSwapWieldsSeen();
+        // The hands swap's steps (weapons back, or the fight's weapons) go before the gates; the macro stopping ends it (freeing the gate).
+        TickRearmSwap();
 
         if (!_settings.IsMacroRunning)
         {
@@ -4100,6 +5538,7 @@ public partial class CombatManager : IDisposable
                 ClearCombatTurnMotions();
                 ResetEnvironmentImpact("macro stopped");
                 ResetKite("macro stopped");
+                EndBackAwayRun();
             }
             return;
         }
@@ -4107,6 +5546,8 @@ public partial class CombatManager : IDisposable
 
         NotePriorityZeroRules();
         LogCombatStateIfChanged();
+        LogCombatHold();
+        WatchNativeStance();   // a stance change mid-fight: the first swing back is the regular attack
 
         // Environment-impact throttle: follow our spell projectiles, judge finished casts, and
         // let go of an approach Think stopped driving.
@@ -4114,6 +5555,8 @@ public partial class CombatManager : IDisposable
         catch (Exception ex) { _host.Log($"[EnvImpact] poll crashed: {ex.Message}"); }
         try { PollKite(); }
         catch (Exception ex) { _host.Log($"[Kite] poll crashed: {ex.Message}"); }
+        try { PollBackAway(); }
+        catch (Exception ex) { _host.Log($"[CombatEvade] back-away poll crashed: {ex.Message}"); }
 
         // A combat mode change ends the server's attack (HandleActionChangeCombatMode →
         // HandleActionCancelAttack), so out of Melee/Missile there is nothing bound to release.
@@ -4122,6 +5565,8 @@ public partial class CombatManager : IDisposable
             int m = CurrentCombatMode;
             if (m != CombatMode.Melee && m != CombatMode.Missile) _serverAttackTargetId = 0;
         }
+
+        StopShotsIntoWalls();
 
         // Always run the scan and BotAction state update, even when combat can't
         // take actions. ScanNearbyTargets has no side-effects (no game commands)
@@ -4161,15 +5606,47 @@ public partial class CombatManager : IDisposable
             _nearbyNoLos = 0;
             DropTarget("combat disabled");
         }
+        // The Pet Range count is the scan's too (R-20261224-030341-c63d: Combat was turned off with
+        // monsters near, the count stayed, and a new pet came out in town every time the last one expired).
+        if (!_settings.EnableCombat)
+        {
+            MonstersInPetRange = 0;
+            PetRangeCounted = -1;
+        }
 
-        // Combat can run in Default/Combat, can interrupt navigation unless nav boost is on,
-        // and can interrupt looting unless loot boost is on.
-        // Buffing always blocks combat — if buffs drop, the character dies.
+        // Boost Nav Priority (owner's corrected rule, 2026-11-02, R-20261103-000159-a65e): while a
+        // nav route runs RynthAi only follows it. No hunting and no fighting back, whatever
+        // BotAction says. With no route (or a Once route at its end, or the Outdoor Hunt) the flag
+        // does nothing and combat runs as usual: BoostNavRule.Active is the one test. The scan
+        // above still runs: it is what tells the arbiter (and the once-per-session notice) a fight
+        // is being skipped, and what picks the fight back up the moment the route is gone.
+        if (BoostNavRule.Active(_settings))
+        {
+            StandDownForBoostNav();
+            return;
+        }
+        if (_boostNavStoodDown)
+        {
+            _boostNavStoodDown = false;
+            _host.Log(_settings.BoostNavPriority
+                ? "[RynthAi] Combat: Boost Nav Priority is on but no nav route runs - hunting again."
+                : "[RynthAi] Combat: Boost Nav Priority is off - hunting again.");
+        }
+
+        // Combat can run in Default/Combat, can interrupt navigation, and can interrupt looting
+        // unless loot boost is on. Buffing always blocks combat — if buffs drop, the character dies.
         bool canRun = _settings.BotAction == "Default"
                    || _settings.BotAction == "Combat"
-                   || (_settings.BotAction == "Navigating" && !_settings.BoostNavPriority)
+                   || _settings.BotAction == "Navigating"
                    || (_settings.BotAction == "Looting" && !_settings.BoostLootPriority);
-        if (!canRun) return;
+        if (!canRun)
+        {
+            // [CombatLatency]: a locked target waiting on another activity's tick (2026-11-15,
+            // R-20261115-165857-1de7: a heal's 3.3 s read as "other").
+            if (_latency.Pending && activeTargetId != 0)
+                _latency.OnHeld(activeTargetId, Environment.TickCount64, _settings.BotAction);
+            return;
+        }
 
         if (_settings.EnableCombat)
         {
@@ -4183,16 +5660,68 @@ public partial class CombatManager : IDisposable
         }
     }
 
+    // True while Boost Nav Priority holds combat down (logged once each way).
+    private bool _boostNavStoodDown;
+
+    /// <summary>Host tests: combat is standing down for Boost Nav Priority.</summary>
+    internal bool BoostNavStoodDown => _boostNavStoodDown;
+
+    /// <summary>
+    /// Boost Nav Priority (owner's corrected rule, 2026-11-02), every combat tick while the flag is
+    /// on and a nav route runs (BoostNavRule.Active): nothing is attacked, and a fight the flag (or
+    /// a route loaded with it on) came in the middle of is let go cleanly. The
+    /// target is dropped (which ends a kite or an environment approach), the server's melee or
+    /// missile attack is cancelled (or it keeps swinging and walking us to the mob), a held turn
+    /// is let go, and with Peace Mode When Idle the stance goes back to Peace as it does between
+    /// fights, so nav does not run in a combat stance. No mode change while buffing (it would
+    /// fizzle the cast), while a cast resolves, or while a nav recall wants Magic mode.
+    /// </summary>
+    private void StandDownForBoostNav()
+    {
+        int mode = CurrentCombatMode;
+        if (!_boostNavStoodDown)
+        {
+            _boostNavStoodDown = true;
+            _host.Log("[RynthAi] Combat: Boost Nav Priority is on and a nav route runs - no hunting and no fighting back, RynthAi only follows the route.");
+            // The flag came on mid-fight: end the server's attack even if our record of it is gone.
+            if (mode == CombatMode.Melee || mode == CombatMode.Missile)
+                ReleaseServerAttack("Boost Nav Priority", log: false);
+        }
+        if (activeTargetId != 0 || _lockedTargetId != 0)
+            DropTarget("Boost Nav Priority is on and a nav route runs (RynthAi only follows it)");
+        if (_serverAttackTargetId != 0)
+            ReleaseServerAttack("Boost Nav Priority", log: false);
+        ReleaseHeldTurn();
+
+        if (mode == CombatMode.NonCombat) { _idlePeaceAttempts = 0; return; }
+        if (!IdlePeaceWanted || _settings.BotAction == "Buffing" || BusyCount != 0
+            || RynthClock.Now < _navMagicWantedUntil || IsCastInFlight())
+            return;
+        bool peaceHeld;
+        try { peaceHeld = HoldIdlePeace?.Invoke() == true; } catch { peaceHeld = false; }
+        if (peaceHeld) return;
+        // The idle swap's backoff (ThinkCore): 500 ms for the first 4 sends, then doubling to 15 s.
+        double peaceDelayMs = Math.Min(15_000, 500 * Math.Pow(2, Math.Min(5, _idlePeaceAttempts / 4)));
+        if ((RynthClock.Now - _lastPeaceAttempt).TotalMilliseconds > peaceDelayMs
+            && _host.ChangeCombatModeFor(CombatMode.NonCombat, "Combat", "Boost Nav Priority: RynthAi only follows the nav route (Peace Mode When Idle)"))
+        {
+            _lastPeaceAttempt = RynthClock.Now;
+            _idlePeaceAttempts++;
+        }
+    }
+
     /// <summary>
     /// Target selection, every tick. Candidates are the top monster-rule Priority among monsters
     /// inside MonsterRange (or among all scanned ones when none is inside it), ranked by the
     /// Targeting setting (<see cref="TargetScheme"/>). Target Lock on: a valid incumbent is kept,
-    /// full stop. Off: it is kept unless another candidate beats it by the scheme's margin, and
-    /// never while an attack at it is still in flight. A higher-priority monster in range always
-    /// takes over at once (the tier filter: the incumbent is no longer a candidate).
+    /// full stop, a higher priority in range or not (2026-11-07). Off: a higher-priority monster in
+    /// range takes over at once, and otherwise the incumbent is kept unless another candidate beats
+    /// it by the scheme's margin, and never while an attack at it is still in flight.
     /// </summary>
     public void HandleCombatTrigger()
     {
+        PauseReclaimWindowOverGap();
+        FollowHeldSelection();   // Fight the monster I select: one selected before it could be followed
         if (_scannedTargets.Count == 0) return;
         if (TryLockForcedTarget()) return;   // Target lock (/ra targetlock): CombatManager.TargetLock.cs
         // Pull-away in progress: keep the incumbent until the kite ends (do not switch mid-flee).
@@ -4215,6 +5744,11 @@ public partial class CombatManager : IDisposable
             if (p > topAnyRange) topAnyRange = p;
             if (c.Distance <= acquireRange && p > topPriority) topPriority = p;
         }
+        // A monster whose kill notice was matched to it by name only (SuppressGuessedDeath) is off
+        // the scan for a moment but may be alive: its tier still stands, so a lesser monster
+        // isn't locked in the meantime (with nothing of that tier to pick, no lock this tick).
+        int guessedTop = TopGuessedDeathPriority(acquireRange);
+        if (guessedTop > topPriority) topPriority = guessedTop;
         bool anyInRange = topPriority != int.MinValue;
         if (!anyInRange) topPriority = topAnyRange;
 
@@ -4227,11 +5761,14 @@ public partial class CombatManager : IDisposable
         double bestKey = 0;
         bool haveBest = false;
         ScannedTarget? incInScan = null;
+        // Vulned monsters first: with one of the top tier vulned, only vulned ones are candidates.
+        bool vulnedOnly = AnyVulnedCandidate(topPriority, anyInRange ? acquireRange : double.MaxValue);
         foreach (var c in _scannedTargets)
         {
             if (c.Id == _lockedTargetId) incInScan = c;
             if (PriorityOf(c.Id) < topPriority) continue;   // a higher-priority monster is in range
             if (anyInRange && c.Distance > acquireRange) continue;
+            if (vulnedOnly && !IsVulned(c.Id)) continue;
             double key = SchemeKey(scheme, c);
             if (!haveBest || BetterCandidate(key, c, bestKey, best)) { best = c; bestKey = key; haveBest = true; }
         }
@@ -4258,26 +5795,75 @@ public partial class CombatManager : IDisposable
                 gone = _lockedLastSeenInScan == DateTime.MinValue || inc.Id != _lockedTargetId
                     || (now - _lockedLastSeenInScan).TotalMilliseconds > TARGET_SCAN_GRACE_MS;
             }
+            // Target Lock on: a higher priority doesn't take the target either. The lock holds until
+            // the target dies or leaves Monster Range (the owner, 2026-11-07); with the lock off a
+            // higher priority in range takes over at once, as before. A lock left over from the
+            // player's own pick (fight selected, /ra targetlock) isn't the bot's: once that pick ends,
+            // priority decides again.
+            bool priorityTakesOver = (!_settings.TargetLock || _lockByPlayer) && _lockedPriority < topPriority;
             invalidWhy = gone ? "gone"
-                : _lockedPriority < topPriority ? $"priority {_lockedPriority} < {topPriority}"
+                : priorityTakesOver ? $"priority {_lockedPriority} < {topPriority}"
                 : inc.Distance > acquireRange ? $"out of Monster Range, {inc.Distance:0.0} m"
                 : _blacklistManager.IsBlacklisted(_lockedTargetId) ? "blacklisted"
                 : _recentlyKilled.ContainsKey(_lockedTargetId) ? "suppressed"
                 : null;
         }
 
-        string? switchWhy = null;
-        if (_lockedTargetId != 0 && invalidWhy == null)
+        // A predicted kill that lived takes the lock back from the monster its swap locked
+        // (R-20261127-144058-8cb2), Target Lock or not.
+        if (_lockedTargetId != 0 && invalidWhy == null
+            && ReclaimSurvivor(now, acquireRange, out ScannedTarget survivor) is string reclaimWhy)
         {
-            // Target Lock on: keep it until it is no longer valid. Nothing to log.
-            if (_settings.TargetLock || best.Id == _lockedTargetId) return;
+            int sp = PriorityOf(survivor.Id);
+            LockTarget(survivor, sp, $"{SchemeName(scheme)}: {DescribeSchemeValue(scheme, survivor)}, priority {sp}, {DescribeTargetPos(survivor.Id)}", reclaimWhy);
+            return;
+        }
 
-            // Target Lock off: switch only to a clearly better one, and never with an attack
-            // at the incumbent still on its way.
-            double incKey = SchemeKey(scheme, inc);
-            if (incKey - bestKey < SchemeMargin(scheme)) return;
+        string? switchWhy = null;
+        if (vulnedOnly && _lockedTargetId != 0 && invalidWhy == null && !IsVulned(_lockedTargetId) && _lockedPriority <= topPriority)
+        {
             if (AttackInFlightAtLocked(now)) return;
-            switchWhy = $"{SchemeName(scheme)}: {DescribeSchemeValue(scheme, inc)}, another is clearly better";
+            switchWhy = "Vulned monsters first: it has no vulnerability on it and another has";
+        }
+        else if (_lockedTargetId != 0 && invalidWhy == null)
+        {
+            // Target Lock on: keep it until it is no longer valid. A higher priority it holds off is
+            // logged once per pair, so a report shows the lock, not a priority ignored.
+            // Closest is the one exception (2026-11-22): a monster on you takes the lock from one
+            // that isn't (LockGivesWayToMonsterOnYou).
+            if (_settings.TargetLock)
+            {
+                string? onYou = LockGivesWayToMonsterOnYou(scheme, inc, incInScan != null, best);
+                if (onYou == null)
+                {
+                    if (_lockedPriority < topPriority && best.Id != _lockedTargetId
+                        && _lockHeldOverLogged != (_lockedTargetId, best.Id))
+                    {
+                        _lockHeldOverLogged = (_lockedTargetId, best.Id);
+                        _host.Log($"[CombatTarget] Target Lock keeps 0x{_lockedTargetId:X8} '{_worldFilter[_lockedTargetId]?.Name}' priority {_lockedPriority} " +
+                                  $"over 0x{best.Id:X8} '{_worldFilter[best.Id]?.Name}' priority {PriorityOf(best.Id)} (it holds until the target dies or leaves Monster Range)");
+                    }
+                    return;
+                }
+                switchWhy = onYou;
+            }
+            else
+            {
+                if (best.Id == _lockedTargetId) return;
+
+                // Target Lock off: switch only to a clearly better one, and never with an attack
+                // at the incumbent still on its way.
+                // Not while the incumbent is out of this tick's scan (inside the scan grace): its
+                // values are the last ones seen, and judging fresh candidates against them switched
+                // away from a monster closing in. R-20261031-201214-8be7: a Brier Wasp Swarm last
+                // scanned at 4.3 m, live at 1.9 m, lost to a wasp at 2.4 m as "clearly better",
+                // 124 ms after a bolt went out at it.
+                if (incInScan == null) return;
+                double incKey = SchemeKey(scheme, inc);
+                if (incKey - bestKey < SchemeMargin(scheme)) return;
+                if (AttackInFlightAtLocked(now)) return;
+                switchWhy = $"{SchemeName(scheme)}: {DescribeSchemeValue(scheme, inc)}, another is clearly better";
+            }
         }
         else if (_lockedTargetId != 0)
         {
@@ -4292,27 +5878,62 @@ public partial class CombatManager : IDisposable
         LockTarget(best, bestPriority, $"{SchemeName(scheme)}: {DescribeSchemeValue(scheme, best)}, priority {bestPriority}, {DescribeTargetPos(best.Id)}", switchWhy);
     }
 
+    /// <summary>
+    /// Target Lock with Targeting "Closest" (2026-11-22, #rynthsuite 11-15: "surrounded by mobs and
+    /// watched it target mobs 40 yds out"). The lock held a far monster while others walked up and
+    /// hit the character: on the PC (pid 1792, 11-20 19:41:45) a missile character locked an Obsidian
+    /// Hurler at 24.5 m, the only one in sight; an Obsidian Gigas came up and landed 16 hits for 476
+    /// damage in 32 s, and the bot kept shooting the Hurler for 59 s, locking the Gigas (1.6 m) only
+    /// when the Hurler died. Now a candidate within CloseAttackYards (on you) takes the lock from a
+    /// target more than LockYieldFarM off. The other schemes keep the lock as before (Farthest picks
+    /// far ones on purpose), and so does a lock the player picked. Returns the switch's reason, or
+    /// null to keep the lock.
+    /// </summary>
+    private string? LockGivesWayToMonsterOnYou(TargetScheme scheme, in ScannedTarget inc, bool incFresh, in ScannedTarget best)
+    {
+        if (scheme != TargetScheme.Closest || _lockByPlayer || !incFresh) return null;
+        if (best.Id == 0 || best.Id == _lockedTargetId) return null;
+        if (best.Distance > CloseAttackYards || inc.Distance <= LockYieldFarM) return null;
+        return $"Target Lock: a monster is on you at {best.Distance:0.0} m and the target is {inc.Distance:0.0} m off";
+    }
+
+    /// <summary>A locked target farther than this gives way to a monster within CloseAttackYards
+    /// (Target Lock, Closest). The 1.5 m over CloseAttackYards keeps two monsters near you from
+    /// trading the lock.</summary>
+    private const double LockYieldFarM = CloseAttackYards + CloserFartherMarginM;
+
     /// <summary>Makes <paramref name="best"/> the fight target (one log line; the switch says why).</summary>
     private void LockTarget(ScannedTarget best, int bestPriority, string picked, string? switchWhy)
     {
         int bestId = best.Id;
+        _lockByPlayer = false;   // TryLockForcedTarget sets it after its own LockTarget
         _lockWasSwitch = _lockedTargetId != 0 && _lockedTargetId != bestId;
+        // The monster locked after a predicted-kill swap is the one the survivor may take the lock
+        // back from; the survivor locked again ends that (ReclaimSurvivor).
+        if (_reclaimSurvivorId != 0)
+        {
+            if (bestId == _reclaimSurvivorId) ClearReclaim();
+            else if (_reclaimFromId == 0) _reclaimFromId = bestId;
+        }
+        // A higher-priority monster that wasn't a candidate (out of sight, past Monster Range,
+        // blacklisted...): named with why, so a report shows whether the priority was ignored.
+        string passedOver = PassedOverNoteForLock(bestId, bestPriority);
         if (_lockedTargetId != 0)
             _host.Log($"[CombatTarget] switch 0x{_lockedTargetId:X8} '{_worldFilter[_lockedTargetId]?.Name}' ({switchWhy}, {DescribeTargetPos(_lockedTargetId)}) " +
-                      $"-> 0x{bestId:X8} '{_worldFilter[bestId]?.Name}' ({picked})");
+                      $"-> 0x{bestId:X8} '{_worldFilter[bestId]?.Name}' ({picked})" + passedOver);
         else
             _host.Log($"[CombatTarget] lock 0x{bestId:X8} '{_worldFilter[bestId]?.Name}' ({picked})" +
-                      (_ghostsSkippedInScan > 0 ? $" [{_ghostsSkippedInScan} ghost(s) in range skipped]" : ""));
+                      (_ghostsSkippedInScan > 0 ? $" [{_ghostsSkippedInScan} ghost(s) in range skipped]" : "") + passedOver);
 
         // [CombatLatency]: time this engagement from the lock to its first attack.
         double lockMs = Environment.TickCount64;
-        double sinceKillMs = _lastKillAt == DateTime.MinValue ? double.MaxValue : (DateTime.Now - _lastKillAt).TotalMilliseconds;
+        double sinceKillMs = _lastKillAt == DateTime.MinValue ? double.MaxValue : (RynthClock.Now - _lastKillAt).TotalMilliseconds;
         _latency.OnLock(bestId, lockMs, sinceKillMs <= 2000 ? lockMs - sinceKillMs : double.NaN);
 
         activeTargetId      = bestId;
         _lockedTargetId     = bestId;
         _lockedPriority     = bestPriority;
-        _targetLockedAt     = DateTime.Now;
+        _targetLockedAt     = RynthClock.Now;
         _lockSpot           = TargetSpot(bestId);
         _lastDamageDealtAt  = DateTime.MinValue;
         _lockedLastSeen       = best;   // it was in this tick's scan: the grace covers a blink next tick
@@ -4344,7 +5965,8 @@ public partial class CombatManager : IDisposable
     /// reading that as 0 ("at death's door") made every untouched mob look nearly dead, and a
     /// target's rank collapsed the moment we hit it and its real health arrived: pick, turn,
     /// hit once, re-pick, turn again (the spin). An un-engaged mob is almost certainly at full
-    /// health.
+    /// health. Since 2026-11-07 the engine's monster plates fill the gaps where they can (API v93,
+    /// <see cref="RankingHealth"/>): they probe the other monsters' health from the server.
     /// </summary>
     internal double SchemeKey(TargetScheme scheme, in ScannedTarget c) => scheme switch
     {
@@ -4356,8 +5978,49 @@ public partial class CombatManager : IDisposable
 
     private double HealthOrFull(int id)
     {
-        float r = _worldFilter.GetHealthRatio(id);
+        float r = RankingHealth(id, out _);
         return r < 0f ? 1.0 : Math.Clamp(r, 0f, 1f);
+    }
+
+    /// <summary>The engine plates' readings older than this (ms) are not used to rank.</summary>
+    internal const uint PlateHealthMaxAgeMs = 10_000;
+    /// <summary>A plate reading takes over from RynthAi's own server value only when it is this much
+    /// fresher (ms): the two are the same 0x01C0 for the streamed target, a few ms apart.</summary>
+    internal const double PlateHealthFresherByMs = 500;
+
+    /// <summary>
+    /// The health Lowest health ranks <paramref name="id"/> by, -1 = unknown (counted as full). RynthAi's
+    /// own value (GetHealthRatio: the server's stream for the target it queried, or an estimate from its
+    /// own splash hits) unless the engine's monster plates (API v93 TryGetMonsterHealth: the server's
+    /// reading from the plates' round-robin probes, 2026-11-07) know better:
+    ///   * own unknown: the plate reading;
+    ///   * own an estimate: the lower of the two (each misses the damage the other saw);
+    ///   * own a server value: the plate reading when it is clearly fresher.
+    /// Plate readings older than <see cref="PlateHealthMaxAgeMs"/>, or 0 (dead to the plates, not yet to
+    /// RynthAi), are ignored, and RynthAi's own 0 (the server said dead) always stands. RANKING ONLY:
+    /// nothing here goes into the cache, fight tracking, kill prediction, damage rows or the dashboard.
+    /// <paramref name="fromPlates"/>: the plates' reading decided it (for the log line).
+    /// </summary>
+    internal float RankingHealth(int id, out bool fromPlates)
+    {
+        fromPlates = false;
+        float own = _worldFilter.GetHealthRatio(id);
+        if (own == 0f || !_host.HasMonsterHealth) return own;
+        if (!_host.TryGetMonsterHealth(unchecked((uint)id), out float plate, out uint ageMs)) return own;
+        if (ageMs > PlateHealthMaxAgeMs || !(plate > 0f)) return own;
+
+        float pick;
+        if (own < 0f)
+            pick = plate;
+        else if (_worldFilter.IsHealthEstimated(id))
+            pick = Math.Min(own, plate);
+        else if (!_worldFilter.TryGetServerHealthTime(id, out DateTime ownAt)
+                 || ageMs + PlateHealthFresherByMs < (TargetClock() - ownAt).TotalMilliseconds)
+            pick = plate;
+        else
+            pick = own;
+        fromPlates = pick != own;
+        return pick;
     }
 
     /// <summary>Ranks <paramref name="c"/> ahead of the best so far: a lower key, ties to the
@@ -4391,8 +6054,9 @@ public partial class CombatManager : IDisposable
         switch (scheme)
         {
             case TargetScheme.LowestHealth:
-                float r = _worldFilter.GetHealthRatio(c.Id);
-                return r < 0f ? "health unknown (as full)" : $"health {Math.Clamp(r, 0f, 1f) * 100:0}%";
+                float r = RankingHealth(c.Id, out bool fromPlates);
+                return r < 0f ? "health unknown (as full)"
+                    : $"health {Math.Clamp(r, 0f, 1f) * 100:0}%" + (fromPlates ? " (the plates' reading)" : "");
             case TargetScheme.LeastTurning:
                 return $"turn {c.Angle:0} deg";
             default:
@@ -4409,10 +6073,16 @@ public partial class CombatManager : IDisposable
     /// </summary>
     private bool AttackInFlightAtLocked(DateTime now)
     {
-        if (_lockedTargetId == 0 || _lastAttackedTargetId != _lockedTargetId || _lastAttackedAt == DateTime.MinValue)
-            return false;
-        if ((now - _lastAttackedAt).TotalMilliseconds > CastCommitmentWindowMs) return false;
-        if (_lastDamageDealtAt != DateTime.MinValue && _lastDamageDealtAt >= _lastAttackedAt) return false;   // it landed
+        if (_lockedTargetId == 0) return false;
+        // The last attack at it: a judged one (RecordOffensiveCast), or a cast just sent. A cast
+        // is judged only after its refusal window, so for its first half second or more the hold
+        // didn't know it had gone out, and a switch walked away from the bolt in the air
+        // (R-20261031-201214-8be7: the switch came 124 ms after the cast).
+        DateTime sent = _lastAttackedTargetId == _lockedTargetId ? _lastAttackedAt : DateTime.MinValue;
+        if (_castSentTargetId == _lockedTargetId && _castSentAt > sent) sent = _castSentAt;
+        if (sent == DateTime.MinValue) return false;
+        if ((now - sent).TotalMilliseconds > CastCommitmentWindowMs) return false;
+        if (_lastDamageDealtAt != DateTime.MinValue && _lastDamageDealtAt >= sent) return false;   // it landed
         DateTime progress = _lastDamageDealtAt != DateTime.MinValue ? _lastDamageDealtAt : _targetLockedAt;
         return progress != DateTime.MinValue && (now - progress).TotalMilliseconds <= UndamagedCommitmentMaxMs;
     }
@@ -4456,7 +6126,7 @@ public partial class CombatManager : IDisposable
     {
         var rules = _settings.MonsterRules;
         if (!ReferenceEquals(rules, _priorityCacheRules)) { _priorityCache.Clear(); _priorityCacheRules = rules; }
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         if (_priorityCache.TryGetValue(id, out var hit) && (now - hit.At).TotalMilliseconds < PriorityCacheMs)
             return hit.Priority;
         if (_priorityCache.Count > 512) _priorityCache.Clear();
@@ -4472,13 +6142,23 @@ public partial class CombatManager : IDisposable
     /// <summary>
     /// The weapon to fight <paramref name="target"/> with (0 = none), and the element in
     /// <paramref name="desired"/>. See WeaponPlanner for the order: this monster's Damage tab
-    /// weapon (listed only), a slayer of the monster, the Damage tab DEFAULT row's weapon, the
+    /// weapon, else its Monsters rule's weapon (listed or not), a slayer of the monster, the Damage
+    /// tab DEFAULT row's weapon, else the Monsters Default row's, the
     /// Monsters rule's damage type, the weakness (weakest element a listed
     /// weapon of the main kind has), else the weapon in hand, the learned best, the first.
     /// Casters are skipped when the character has no War/Void Magic (IsUsableCombatWeapon).
     /// </summary>
     internal int ChooseWeapon(WorldObject target, MonsterRule? rule, ref string desired, out string source)
     {
+        // Swap to a wand for debuffs: while the detour wants it, the wand, never the fight's weapon
+        // (CombatManager.DebuffWand.cs). The element stays the plan's (the vulns match the weapon).
+        if (DetourWandChoice(target) is int detourWand)
+        {
+            var p = PlanFor(target, rule);
+            if (p.Element.Length > 0) desired = p.Element;
+            source = "debuff wand (Swap to a wand for debuffs)";
+            return detourWand;
+        }
         var plan = PlanFor(target, rule);
         source = plan.Source;
         if (plan.Element.Length > 0) desired = plan.Element;
@@ -4486,16 +6166,17 @@ public partial class CombatManager : IDisposable
     }
 
     /// <summary>
-    /// The weapon and element for <paramref name="target"/> (WeaponPlanner's rule). Only weapons
-    /// in the Items list are candidates: a Damage-tab pick or a learned "best" weapon that is no
+    /// The weapon and element for <paramref name="target"/> (WeaponPlanner's rule). The candidates
+    /// are the Items list's weapons: a Damage-tab pick or a learned "best" weapon that is no
     /// longer listed is ignored (logged once), which is how an unlisted fire wand used to be
-    /// wielded after the user removed it from the list (2026-09-30).
+    /// wielded after the user removed it from the list (2026-09-30). The one exception is a
+    /// weapon set on the Monsters tab, used listed or not (2026-10-22).
     /// </summary>
     internal WeaponPlan PlanFor(WorldObject target, MonsterRule? rule)
     {
         // The equip path and the spell path both ask every tick; the answer only moves when
         // the target, the rule, the list or the hand does, so reuse it for a quarter second.
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         int hand = InHandWeaponId();
         var list = _settings.ItemRules;
         if (_planCache is { } pc && pc.TargetId == target.Id && ReferenceEquals(pc.Rule, rule) && ReferenceEquals(pc.List, list)
@@ -4507,12 +6188,40 @@ public partial class CombatManager : IDisposable
     }
 
     private (int TargetId, MonsterRule? Rule, List<ItemRule> List, int Count, int Hand, DateTime At, WeaponPlan Plan)? _planCache;
-    /// <summary>The character can wield <paramref name="id"/> now: no unmet requirement, not refused lately.</summary>
+    /// <summary>The character can wield <paramref name="id"/> now: requirements known and met, not refused lately.</summary>
     private bool CanWieldNow(int id) =>
-        !SkillTooLowFor(id) && WieldRequirements.Unmet(_host, _charSkills, unchecked((uint)id)) == null;
+        !SkillTooLowFor(id) && !ElementTracker.AwaitingAppraisal(id) && WieldRequirements.Unmet(_host, _charSkills, unchecked((uint)id)) == null;
 
     // Listed weapons whose wield requirement isn't met (logged once each).
     private readonly HashSet<int> _wieldReqNoted = new();
+    // Monsters tab weapons left out of the plan, by weapon and reason (logged once each).
+    private readonly HashSet<string> _fixedLeftOutNoted = new();
+
+    /// <summary>
+    /// A weapon set on the Monsters tab can't be used, so the next pick (often the monster's
+    /// weakness) takes over: say once why (R-20261130-200251-9dff).
+    /// </summary>
+    private void NoteFixedLeftOut(int id, string noteAs, string why, bool chat = true)
+    {
+        if (!_fixedLeftOutNoted.Add($"{id}:{why}")) return;
+        _host.Log($"[EquipDiag] {noteAs} weapon 0x{(uint)id:X8} '{WeaponName(id)}' left out: {why}. The next weapon choice applies.");
+        // In chat too: a pick that can't be used, with nothing on screen to say so, reads as a pick ignored (R-20261222-235438-f4ab).
+        if (chat) _host.WriteToChat($"[RynthAi] The weapon you set{(WeaponName(id).Length > 0 ? $", {WeaponName(id)}," : "")} can't be used on this monster now: {why}. Using the next choice.", 1);
+    }
+
+    /// <summary>The weapon the player picked for the fight at hand (WeaponPlan.PlayerPick; 0 = the choice is
+    /// automatic). The holds that keep another weapon in hand ask it (R-20261222-235438-f4ab).</summary>
+    private int _pickWeaponId;
+    private string _wantedFor = "";   // the plan's source, for the swap lines in the log
+    // A pick left out after its wields failed: this long, then it is tried again (longer when its requirement reads unmet).
+    internal const double PickSkipMin = 1, PickUnmetSkipMin = 10;
+    // Launcher picks with nothing to shoot, said in chat once until they have some again.
+    private readonly HashSet<int> _pickNoAmmoNoted = new();
+    // Monsters whose own row's weapon beat another on their rule (logged once each).
+    private readonly HashSet<(int, int)> _pickOverRuleNoted = new();
+
+    private string? CreatureNameOf(uint wcid) =>
+        _creatureStore != null && _creatureStore.TryGetByWcid(wcid, out var p) ? p?.Name : null;
     // Listed weapons found not to be ours (logged once each).
     private readonly HashSet<int> _notCarriedNoted = new();
     internal const double NotCarriedGraceMs = 5000;
@@ -4528,18 +6237,77 @@ public partial class CombatManager : IDisposable
         uint wcid = 0;
         if (_host.HasGetObjectWcid && _host.TryGetObjectWcid((uint)target.Id, out uint tw)) wcid = tw;
 
+        // The weapon the player fixed, the first usable of (owner's rule, 2026-10-22, problem report
+        // R-20261022-193411-fb72 "ignoring monster rules, specifically which weapon is set for the
+        // mob type": a Monsters rule's weapon was imported, shown and kept from trade/sell, but
+        // combat never read it, so the weakness pick wielded something else):
+        //   1. this monster's own Damage tab pick (by wcid)            - WeaponPlanner step 1
+        //   2. the matched Monsters rule's weapon (not the Default row) - step 1
+        //   3. the Damage tab DEFAULT row's weapon                      - step 3 (a slayer beats it)
+        //   4. the Monsters tab Default row's weapon                    - step 3
+        // Only 1 needs the wcid: a rule weapon still applies to a monster whose wcid isn't known.
+        // One the character can't wield now (a requirement, or refused) is left out quietly, it is
+        // logged where the list drops it. A Damage tab pick must be in the Items list (an unlisted
+        // fire wand was wielded that way, 2026-09-30); one that isn't is logged once. A Monsters tab
+        // weapon (2 and 4) need not be (owner, 2026-10-22: "if it is in the monsters tab but not
+        // item list it should still use it"): it joins the candidates when carried and usable.
+        // Either way, when one can't be used the next is tried. A listed weapon for another build
+        // stays listed.
         int fixedId = 0, learnedId = 0;
         string fixedSource = "Damage tab";
         bool fixedIsDefault = false;
+        var defaultRule = DefaultMonsterRule();
+        bool ownRule = rule != null && !ReferenceEquals(rule, defaultRule)
+                       && !rule.Name.Equals("Default", StringComparison.OrdinalIgnoreCase);
+        bool TryFixed(int id, string source, string noteAs, bool isDefault, bool listOnly)
+        {
+            if (fixedId != 0 || id == 0) return false;
+            // The player picked it, so it is wielded, no questions asked (owner, 2026-12-22,
+            // R-20261222-235438-f4ab): a wield requirement that reads unmet or isn't known yet no longer
+            // leaves it out (the read can be wrong, and the automatic pick took over). Only a wield that
+            // really failed does, for a minute (PickSkipMin). The one in hand is wielded already.
+            if (id != InHandWeaponId() && SkillTooLowFor(id))
+            {
+                NoteFixedLeftOut(id, noteAs, "it didn't go into your hand (left out for a while)", chat: false);   // NoteSkillTooLow told the player
+                return false;
+            }
+            if (!listed.Any(c => c.Id == id))
+            {
+                var itemRule = _settings.ItemRules.Find(r => r.Id == id);
+                if (listOnly && itemRule == null) { NoteUnlisted(id, noteAs); return false; }
+                var extra = CandidateFor(id, itemRule?.Element, InHandWeaponId(), admitCasters: false, noteAs + " weapon", out bool caster, playerPick: true);
+                if (extra == null)
+                {
+                    if (caster)
+                        NoteFixedLeftOut(id, noteAs, $"it is a caster and the character can't fight with magic ({CanMagicDiag()})");
+                    else if (_worldFilter[id] == null)
+                        NoteFixedLeftOut(id, noteAs, "the game doesn't know that item (not carried, or its id changed: pick the weapon again on the Monsters tab)",
+                            chat: _fixedLeftOutNoted.Add("unknown item, said in chat"));   // a profile shared between characters has many
+                    else if (_worldFilter.PlayerHas(id) == false)
+                        NoteFixedLeftOut(id, noteAs, "it isn't in your pack");
+                    return false;
+                }
+                if (itemRule == null && _unlistedNoted.Add(id))
+                    _host.Log($"[EquipDiag] {noteAs} weapon 0x{(uint)id:X8} '{extra.Name}' isn't in the Items list — using it (set on the Monsters tab)");
+                listed.Add(extra);
+            }
+            fixedId = id; fixedSource = source; fixedIsDefault = isDefault;
+            return true;
+        }
+        // The row's pick covers every kind of the name, as the window shows it, listed in Items or not.
+        if (_damageStore != null
+            && TryFixed((int)_damageStore.GetPickedWeapon(wcid, target.Name, CreatureNameOf), "Damage tab", "Monsters window", false, listOnly: false)
+            && ownRule && rule!.WeaponId != 0 && rule.WeaponId != fixedId && _pickOverRuleNoted.Add((fixedId, rule.WeaponId)))
+            _host.Log($"[EquipDiag] '{target.Name}': the weapon on its own row, 0x{(uint)fixedId:X8} '{WeaponName(fixedId)}', is used instead of its rule '{rule.Name}' weapon 0x{(uint)rule.WeaponId:X8} '{WeaponName(rule.WeaponId)}'");
+        if (ownRule)
+            TryFixed(rule!.WeaponId, "Monsters rule weapon", $"Monsters rule '{rule.Name}'", false, listOnly: false);
+        if (_damageStore != null)
+            TryFixed((int)_damageStore.GetDefaultWeapon(), "Damage tab default", "Damage tab default", true, listOnly: true);
+        if (defaultRule != null)
+            TryFixed(defaultRule.WeaponId, "Monsters Default weapon", "Monsters Default row", true, listOnly: false);
+
         if (wcid != 0 && _damageStore != null)
         {
-            uint pick = _damageStore.GetManualWeapon(wcid);
-            if (pick == 0) { pick = _damageStore.GetDefaultWeapon(); fixedSource = "Damage tab default"; fixedIsDefault = true; }
-            // Not usable by this character right now (a requirement, or refused): left out quietly, it
-            // is logged where the list drops it. A listed weapon for another build stays listed.
-            if (pick != 0 && !CanWieldNow((int)pick)) pick = 0;
-            if (pick != 0 && !listed.Any(c => c.Id == (int)pick)) { NoteUnlisted((int)pick, fixedSource); pick = 0; }
-            fixedId = (int)pick;
             uint best = _damageStore.GetBestWeapon(wcid);
             if (best != 0 && !CanWieldNow((int)best)) best = 0;
             if (best != 0 && !listed.Any(c => c.Id == (int)best)) { NoteUnlisted((int)best, "Damage tab learned"); best = 0; }
@@ -4550,6 +6318,9 @@ public partial class CombatManager : IDisposable
         // (CombatManager.Ammo.cs). Lists without a launcher come back unchanged.
         var weak = WeaknessFor(target);
         listed = ApplyAmmo(listed, ruleElement, weak);
+        if (fixedId != 0 && listed.Any(c => c.Id == fixedId)) _pickNoAmmoNoted.Remove(fixedId);
+        else if (fixedId != 0 && _pickNoAmmoNoted.Add(fixedId))
+            _host.WriteToChat($"[RynthAi] {WeaponName(fixedId)} is the weapon you set for this monster, but you carry nothing it can shoot. Using the next choice until you do.", 1);
         // Slayers (PropertyInt 166 = the monster's PropertyInt 2) only when a listed weapon has one.
         int ctype = 0;
         if (listed.Any(c => c.SlayerType > 0))
@@ -4562,8 +6333,15 @@ public partial class CombatManager : IDisposable
         // swap is under way: a launcher whose ammo already went into the pack is never kept.
         double minGain = _settings.WeaponSwapMinGainPct > 0 && SwapHoldsAllowed(InHandWeaponId())
             ? _settings.WeaponSwapMinGainPct / 100.0 : 0;
-        return WeaponPlanner.Choose(listed, ruleElement, weak, e => CanCastElement(e, rule),
-            fixedId, fixedSource, learnedId, ctype, fixedIsDefault, minGain, PreferredDamageFor(rule));
+        var plan = WeaponPlanner.Choose(listed, ruleElement, weak, e => CanCastElement(e, rule),
+            fixedId, fixedSource, learnedId, ctype, fixedIsDefault, minGain, PreferredDamageFor(rule),
+            ruleIsOwn: ownRule, slayerMatchesElement: _settings.SlayerMatchesElement,
+            measured: c => _damageStore?.MeasuredDamage(wcid, unchecked((uint)c.Id), c.Element) ?? double.NaN);
+        // A damage type on the Default row is every monster's, not a choice for this one. A slayer
+        // picked under Slayer Must Match Element is this monster's whatever rule it has.
+        if (plan.ForThisMonster && !plan.Slayer && !ownRule && (fixedId == 0 || fixedIsDefault))
+            plan = plan with { ForThisMonster = false };
+        return plan;
     }
 
     /// <summary>The preferred damage type for a fight: the rule's own, else (Auto) the Default row's.</summary>
@@ -4604,13 +6382,29 @@ public partial class CombatManager : IDisposable
     private readonly System.Collections.Concurrent.ConcurrentDictionary<uint, int> _creatureTypeByWcid = new();
 
     /// <summary>
-    /// The monster's CreatureType (PropertyInt 2; 0 = unknown): this session's per-wcid cache,
-    /// else the creature store (appraisals saved by name and wcid), else the live appraisal
-    /// (the engine identifies every new object), else the shipped world-database table
-    /// (CreatureWeakness: wcid and exact name). Never guessed from name keywords.
+    /// The creature type to match slayers against: <see cref="RecordedCreatureType"/>, except that
+    /// a monster recorded as 40 "Unknown" takes the type a name keyword gives, when one does (40 is
+    /// no race a slayer can name, and it blocked the slayer step). A monster with no type recorded
+    /// yet is still never guessed from its name: its appraisal decides.
     /// </summary>
     internal int CreatureTypeOf(uint wcid, string? name, int objectId = 0)
     {
+        int ctype = RecordedCreatureType(wcid, name, objectId);
+        if (ctype != CreatureWeakness.UnknownCreatureType) return ctype;
+        int named = CreatureWeakness.TypeFromName(name);   // not cached: a real appraisal still wins
+        return named > 0 ? named : ctype;
+    }
+
+    /// <summary>
+    /// The monster's CreatureType as recorded (PropertyInt 2; 0 = unknown): this session's per-wcid
+    /// cache, else the creature store (appraisals saved by name and wcid), else the live appraisal
+    /// (the engine identifies every new object), else the shipped world-database table
+    /// (CreatureWeakness: wcid and exact name). Never guessed from name keywords. A real type from
+    /// any of them wins over 40 "Unknown".
+    /// </summary>
+    internal int RecordedCreatureType(uint wcid, string? name, int objectId = 0)
+    {
+        const int Unknown = CreatureWeakness.UnknownCreatureType;
         if (wcid != 0 && _creatureTypeByWcid.TryGetValue(wcid, out int known)) return known;
         int ctype = 0;
         name ??= "";
@@ -4620,10 +6414,11 @@ public partial class CombatManager : IDisposable
             bool got = wcid != 0 ? _creatureStore.TryGet(name, wcid, out prof) : _creatureStore.TryGetByName(name, out prof);
             if (got && prof != null) ctype = prof.CreatureType;
         }
-        if (ctype == 0 && objectId != 0 && _host.HasGetObjectIntProperty
-            && _host.TryGetObjectIntProperty(unchecked((uint)objectId), 2 /* CreatureType */, out int ct))
+        if ((ctype == 0 || ctype == Unknown) && objectId != 0 && _host.HasGetObjectIntProperty
+            && _host.TryGetObjectIntProperty(unchecked((uint)objectId), 2 /* CreatureType */, out int ct)
+            && ct > 0)
             ctype = ct;
-        if (ctype > 0 && wcid != 0)
+        if (ctype > 0 && ctype != Unknown && wcid != 0)
         {
             if (_creatureTypeByWcid.Count > 4096) _creatureTypeByWcid.Clear();
             _creatureTypeByWcid[wcid] = ctype;
@@ -4632,7 +6427,11 @@ public partial class CombatManager : IDisposable
         // match, as for its resists). Not cached, so this monster's own appraisal still wins once
         // it lands. 4,506 of the ~4,900 creature profiles are seeded without a type (2026-10-05),
         // so before this the first fight with a monster had no slayer step.
-        if (ctype <= 0) ctype = CreatureWeakness.TableCreatureType(wcid, name);
+        if (ctype <= 0 || ctype == Unknown)
+        {
+            int table = CreatureWeakness.TableCreatureType(wcid, name);
+            if (table > 0) ctype = table;
+        }
         return ctype > 0 ? ctype : 0;
     }
 
@@ -4675,48 +6474,73 @@ public partial class CombatManager : IDisposable
         var list = new List<WeaponCandidate>();
         foreach (var r in _settings.ItemRules)
         {
-            if (r.Id == 0) continue;
-            var wo = _worldFilter[r.Id];
-            if (wo == null) continue;
-            // Sold, dropped or traded: still known to the client, but not ours to wield (a sold
-            // Flaming Greataxe was tried three times, the character standing in the fight, 2026-10-14).
-            if (r.Id != inHand && _worldFilter.PlayerHas(r.Id) == false)
-            {
-                // Not within NotCarriedGraceMs of a wield or move of ours: mid-swap a weapon is
-                // briefly in neither hand nor the pack walk. Drakkon's Acid Hand Wraps were dropped
-                // from the choice that way on 2026-10-17 and he fought bare-handed.
-                if ((DateTime.Now - _lastEquipTime).TotalMilliseconds >= NotCarriedGraceMs)
-                {
-                    if (_notCarriedNoted.Add(r.Id))
-                        _host.Log($"[EquipDiag] listed weapon 0x{(uint)r.Id:X8} '{wo.Name}' isn't in your pack (sold, dropped or traded?): skipped");
-                    continue;
-                }
-            }
-            else _notCarriedNoted.Remove(r.Id);
-            if (!admitCasters && !IsUsableCombatWeapon(r.Id)) { (leftOut ??= new List<int>()).Add(r.Id); continue; }
-            if (r.Id != inHand && SkillTooLowFor(r.Id)) continue;
-            // A wield requirement the character doesn't meet: the client refuses the wield without
-            // asking the server, so no "skill too low" answer ever comes (the Tetsubo, 2026-10-18).
-            if (r.Id != inHand && WieldRequirements.Unmet(_host, _charSkills, unchecked((uint)r.Id)) is string unmet)
-            {
-                if (_wieldReqNoted.Add(r.Id))
-                {
-                    _host.Log($"[EquipDiag] listed weapon 0x{(uint)r.Id:X8} '{wo.Name}' can't be wielded ({unmet}): left out of the weapon choice");
-                    _host.WriteToChat($"[RynthAi] {wo.Name} can't be wielded ({unmet}), so combat doesn't use it.", 1);
-                }
-                continue;
-            }
-            if (list.Any(c => c.Id == r.Id)) continue;
-            if (wo.ObjectClass == AcObjectClass.MissileWeapon && IsAmmoItem(wo)) continue;   // listed arrows are the ammo choice, never a weapon to wield
-            if (IsShieldItem(wo)) continue;                                                  // listed shields are the off hand's (CombatManager.Offhand.cs)
-            var info = ElementTracker.Read(r.Id, wo.Name);
-            string elem = WeaponElements.Normalize(r.Element);
-            if (elem.Length == 0) elem = info.Element;
-            var (slayType, slayBonus) = SlayerOf(r.Id);
-            list.Add(new WeaponCandidate(r.Id, wo.Name, WeaponKind(r.Id), elem, info.Rending, r.Id == inHand, slayType, slayBonus));
+            if (r.Id == 0 || list.Any(c => c.Id == r.Id)) continue;
+            var c = CandidateFor(r.Id, r.Element, inHand, admitCasters, "listed weapon", out bool casterLeftOut);
+            if (casterLeftOut) (leftOut ??= new List<int>()).Add(r.Id);
+            if (c != null) list.Add(c);
         }
         return list;
     }
+
+    /// <summary>
+    /// One weapon as a candidate for the weapon choice, or null when it isn't one now: not known,
+    /// not carried, a caster the character can't fight with (<paramref name="casterLeftOut"/>),
+    /// a requirement not met, ammo or a shield. <paramref name="what"/> names it in the log
+    /// ("listed weapon", "Monsters rule 'X' weapon").
+    /// </summary>
+    /// <param name="playerPick">The player picked it for the monster: its wield requirements aren't asked (TryFixed).</param>
+    private WeaponCandidate? CandidateFor(int id, string? setElement, int inHand, bool admitCasters, string what, out bool casterLeftOut,
+        bool playerPick = false)
+    {
+        casterLeftOut = false;
+        var wo = _worldFilter[id];
+        if (wo == null) return null;
+        // Sold, dropped or traded: still known to the client, but not ours to wield (a sold
+        // Flaming Greataxe was tried three times, the character standing in the fight, 2026-10-14).
+        if (id != inHand && _worldFilter.PlayerHas(id) == false)
+        {
+            // Not within NotCarriedGraceMs of a wield or move of ours: mid-swap a weapon is
+            // briefly in neither hand nor the pack walk. Drakkon's Acid Hand Wraps were dropped
+            // from the choice that way on 2026-10-17 and he fought bare-handed.
+            if ((RynthClock.Now - _lastEquipTime).TotalMilliseconds >= NotCarriedGraceMs)
+            {
+                if (_notCarriedNoted.Add(id))
+                    _host.Log($"[EquipDiag] {what} 0x{(uint)id:X8} '{wo.Name}' isn't in your pack (sold, dropped or traded?): skipped");
+                return null;
+            }
+        }
+        else _notCarriedNoted.Remove(id);
+        if (!admitCasters && !IsUsableCombatWeapon(id)) { casterLeftOut = true; return null; }
+        if (id != inHand && SkillTooLowFor(id)) return null;
+        // A wield requirement the character doesn't meet: the client refuses the wield without
+        // asking the server, so no "skill too low" answer ever comes (the Tetsubo, 2026-10-18).
+        if (id != inHand && !playerPick && WieldRequirements.Unmet(_host, _charSkills, unchecked((uint)id)) is string unmet)
+        {
+            if (_wieldReqNoted.Add(id))
+            {
+                _host.Log($"[EquipDiag] {what} 0x{(uint)id:X8} '{wo.Name}' can't be wielded ({unmet}): left out of the weapon choice");
+                _host.WriteToChat($"[RynthAi] {wo.Name} can't be wielded ({unmet}), so combat doesn't use it.", 1);
+            }
+            return null;
+        }
+        // Its requirements come with its appraisal (asked for within seconds of login): until then they
+        // aren't known, so it waits rather than send a wield the client may refuse unasked.
+        if (id != inHand && !playerPick && ElementTracker.AwaitingAppraisal(id)) return null;
+        if (wo.ObjectClass == AcObjectClass.MissileWeapon && IsAmmoItem(wo)) return null;   // listed arrows are the ammo choice, never a weapon to wield
+        if (IsShieldItem(wo)) return null;                                                  // listed shields are the off hand's (CombatManager.Offhand.cs)
+        var info = ElementTracker.Read(id, wo.Name);
+        string elem = WeaponElements.Normalize(setElement);
+        if (elem.Length == 0) elem = info.Element;
+        var (slayType, slayBonus) = SlayerOf(id);
+        return new WeaponCandidate(id, wo.Name, WeaponKind(id), elem, info.Rending, id == inHand, slayType, slayBonus);
+    }
+
+    /// <summary>
+    /// A weapon the player picked on the Monsters tab (any rule's, the Default row's included).
+    /// It is theirs to fight with even when it isn't in the Items list (owner, 2026-10-22).
+    /// </summary>
+    internal bool IsMonstersTabWeapon(int id) =>
+        id != 0 && _settings.MonsterRules.Exists(m => m.WeaponId == id);
 
     // The weapon in hand, read live at most every InHandReadMs (the read walks the inventory).
     private int _inHandId;
@@ -4727,7 +6551,7 @@ public partial class CombatManager : IDisposable
     internal int InHandWeaponId(bool fresh = false)
     {
         if (InHandOverride != null) return InHandOverride();
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         if (!fresh && (now - _inHandReadAt).TotalMilliseconds < InHandReadMs) return _inHandId;
         _inHandReadAt = now;
         int found = 0;
@@ -4786,6 +6610,7 @@ public partial class CombatManager : IDisposable
     // ── Weapons Back After Heals (RearmAfterVitals) ─────────────────────────────
     // The weapons of the last swing (main hand, off hand; 0 = none), and the vitals spell re-armed for.
     private int _fightMainId, _fightOffId;
+    private DateTime _fightWeaponsAt = DateTime.MinValue;
     private DateTime _rearmedFor = DateTime.MinValue, _rearmStartedAt = DateTime.MinValue;
     private const double RearmSettleMs = 1000, RearmGiveUpMs = 15_000;
 
@@ -4801,6 +6626,7 @@ public partial class CombatManager : IDisposable
         if (main == 0 || WeaponKind(main) == CombatMode.Magic) return;
         _fightMainId = main;
         _fightOffId = OffhandInSlot();
+        _fightWeaponsAt = RynthClock.Now;
     }
 
     /// <summary>
@@ -4813,7 +6639,7 @@ public partial class CombatManager : IDisposable
         if (!_settings.RearmAfterVitals || _fightMainId == 0) return false;
         DateTime vital = LastVitalCastAt?.Invoke() ?? DateTime.MinValue;
         if (vital == DateTime.MinValue || vital <= _rearmedFor) return false;
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         if ((now - vital).TotalMilliseconds < RearmSettleMs) return false;   // another vitals spell may follow
         bool buffing;
         try { buffing = BuffingWantsTick?.Invoke() == true; } catch { buffing = true; }
@@ -4826,61 +6652,286 @@ public partial class CombatManager : IDisposable
             _host.Log($"[EquipDiag] weapons back after heals: gave up after {RearmGiveUpMs / 1000:0} s (main 0x{(uint)_fightMainId:X8} '{WeaponName(_fightMainId)}', off hand 0x{(uint)_fightOffId:X8} '{WeaponName(_fightOffId)}')");
             return false;
         }
-        // Still ours to wield: listed, carried, not refused for skill.
-        if (!_settings.ItemRules.Any(r => r.Id == _fightMainId) || _worldFilter.PlayerHas(_fightMainId) == false || SkillTooLowFor(_fightMainId))
+        // Still ours to wield: listed (or set on the Monsters tab), carried, not refused for skill.
+        if (!(_settings.ItemRules.Any(r => r.Id == _fightMainId) || IsMonstersTabWeapon(_fightMainId))
+            || _worldFilter.PlayerHas(_fightMainId) == false || SkillTooLowFor(_fightMainId))
         {
             _rearmedFor = vital;
             return false;
         }
 
-        int inHand = InHandWeaponId();
-        if (inHand != _fightMainId)
-        {
-            if (SwapTracker.PendingId != 0) { FoldServerAnswer(SwapTracker, now); return true; }   // our wield is on its way
-            var step = SwapStep(_fightMainId, inHand);
-            if (step == WeaponSwapTracker.Step.Wait) return true;
-            if (step != WeaponSwapTracker.Step.Swap) { _rearmedFor = vital; return false; }
-            if (_weaponSwapGate != null && !_weaponSwapGate.TryBeginSwap("rearm-after-vitals")) return true;
-            var prep = ClearOffhandFor(_fightMainId, OffhandMode.Auto, gateHeld: true);
-            if (prep == OffPrep.Busy) return true;
-            if (prep == OffPrep.Blocked) { _rearmedFor = vital; return false; }
-            SendWield(_fightMainId, inHand, "weapons back after heals");
-            return true;
-        }
+        // Fast Weapon Swap off: as before 2026-10-22 (CombatManager.LegacySwap.cs).
+        if (!_settings.FastWeaponSwap) return LegacyRearmSwap(now, vital);
+        var hands = EquippedState.ReadFresh(_host, _worldFilter);
+        bool offWanted = _fightOffId != 0 && _fightOffId != _fightMainId
+            && _worldFilter.PlayerHas(_fightOffId) != false && _settings.ItemRules.Any(r => r.Id == _fightOffId);
+        const int mainHand = HandSwapSequence.HandSlots & ~HandSwapSequence.ShieldSlot;
+        bool mainIn = hands.TryGetValue(_fightMainId, out int mainAt) && (mainAt & mainHand) != 0;
+        bool offIn = !offWanted || (hands.TryGetValue(_fightOffId, out int offAt) && (offAt & HandSwapSequence.ShieldSlot) != 0);
 
-        int off = OffhandInSlot();
-        if (_fightOffId != 0 && off != _fightOffId && _fightOffId != _fightMainId
-            && _worldFilter.PlayerHas(_fightOffId) != false && _settings.ItemRules.Any(r => r.Id == _fightOffId))
+        // The weapons are back: the fight's stance, once, when the swap went through peace (a weapon
+        // wielded in a combat mode is put into its stance by the server itself; in peace it isn't).
+        if (!_rearmSwap.Active && mainIn && offIn)
         {
-            FoldServerAnswer(OffhandTracker, now);
-            if (OffhandTracker.PendingId != 0) return true;
-            if (off != 0) { DequipOffhand(off, $"to put 0x{(uint)_fightOffId:X8} '{WeaponName(_fightOffId)}' back"); return true; }
-            var wo = _worldFilter[_fightOffId];
-            if (wo != null && _host.HasWieldItem && (_weaponSwapGate == null || _weaponSwapGate.TryBeginSwap("rearm-after-vitals-offhand")))
-            {
-                var stepOff = OffhandTracker.Next(_fightOffId, off, now, WeaponName);
-                if (stepOff == WeaponSwapTracker.Step.Swap && _host.WieldItem(unchecked((uint)_fightOffId), OffhandRules.ShieldSlot))
-                {
-                    if (_host.HasGetLastUseDone && _host.TryGetLastUseDone(out int uSeq, out _)) _swapUseDoneSeq = uSeq;
-                    if (_host.HasGetLastWeenieError && _host.TryGetLastWeenieError(out int wSeq, out _, out _, out _)) _swapWeenieSeq = wSeq;
-                    OffhandTracker.Sent(_fightOffId, 0, now);
-                    _weaponSwapGate?.NoteMove(_fightOffId, wieldedNow: false);
-                    _offhandSentId = _fightOffId;
-                    _lastEquipTime = now;
-                    _host.Log($"[EquipDiag] weapons back after heals: off hand 0x{(uint)_fightOffId:X8} '{wo.Name}'");
-                    return true;
-                }
-                if (stepOff == WeaponSwapTracker.Step.Wait) return true;
-            }
-            _rearmedFor = vital;   // the off hand can't go on now: the main hand is back, that will do
+            if (_rearmStanceWanted != 0 && !RearmStanceStep(now)) return true;   // held a moment (the pacer): next tick
+            _rearmedFor = vital;
+            _host.Log($"[EquipDiag] weapons back after heals: 0x{(uint)_fightMainId:X8} '{WeaponName(_fightMainId)}'" +
+                      (offWanted ? $" and 0x{(uint)_fightOffId:X8} '{WeaponName(_fightOffId)}'" : "") + " in hand");
             return false;
         }
 
-        _rearmedFor = vital;
-        _host.Log($"[EquipDiag] weapons back after heals: 0x{(uint)_fightMainId:X8} '{WeaponName(_fightMainId)}'" +
-                  (_fightOffId != 0 ? $" and 0x{(uint)_fightOffId:X8} '{WeaponName(_fightOffId)}'" : "") + " in hand");
-        return false;
+        // Weapons back as fast as the server allows (2026-10-22, HandSwapSequence): from Magic, peace
+        // first (one stance leg), the wand into a pack, the main weapon and the off hand, each the moment
+        // the server answers the last, then the fight's stance. Drakkon's Sceptre -> two Hand Wraps took
+        // 2.3 s: the use of the main weapon (the client puts the wand away after a forced stance change,
+        // 1.2 s), then the off hand once the gate let it go (a corpse open went first). The gate is held
+        // for the whole swap, so nothing else swaps between its steps.
+        if (!_rearmSwap.Active)
+        {
+            if (_weaponSwapGate != null && !_weaponSwapGate.TryBeginSwap("rearm-after-vitals")) return true;
+            var wants = new List<(int Id, int Slot)> { (_fightMainId, MainSlotFor(_fightMainId)) };
+            if (offWanted) wants.Add((_fightOffId, HandSwapSequence.ShieldSlot));
+            _rearmWants = wants;
+            int mode = CurrentCombatMode;
+            _rearmSwap.Start("weapons back", now, wants, peaceFirst: mode != CombatMode.NonCombat);
+            _handsSwapForFight = false;
+            _handsGateBy = "rearm-after-vitals";
+            _weaponSwapGate?.Hold(_handsGateBy, (long)_rearmSwap.GiveUpMs + 1000);
+            _rearmSwapOpen = true;
+            _rearmLastMoved = 0;
+            _host.Log($"[EquipDiag] weapons back after heals: 0x{(uint)_fightMainId:X8} '{WeaponName(_fightMainId)}'" +
+                      (offWanted ? $" + off hand 0x{(uint)_fightOffId:X8} '{WeaponName(_fightOffId)}'" : "") + $" (mode {mode})");
+        }
+
+        _rearmVital = vital;
+        return RearmSwapAdvance(now);
     }
+
+    /// <summary>
+    /// The weapons-back swap's next step. Called from RearmAfterVitalsStep and, so the steps don't wait
+    /// on the combat tick's gates (the pacer holds them while our own peace request settles, and a
+    /// corpse open slipped in between on Drakkon, 10-22 22:45), from the top of each heartbeat.
+    /// True while it is under way.
+    /// </summary>
+    private bool RearmSwapAdvance(DateTime now)
+    {
+        var hands = EquippedState.ReadFresh(_host, _worldFilter);
+        var step = _rearmSwap.Next(hands, CurrentCombatMode, now);
+        switch (step.Act)
+        {
+            case HandSwapSequence.Act.Wait:
+                return true;
+
+            case HandSwapSequence.Act.Stance:
+            {
+                int burst = SwapBurstEnabled?.Invoke() == true ? TryRearmBurst(hands, now) : 0;
+                if (burst != 0) return true;
+                if (_host.ChangeCombatModeFor(step.Slot, "Combat", "weapons back: peace first, then the hands"))
+                    _rearmSwap.Sent(step, now);
+                return true;
+            }
+
+            case HandSwapSequence.Act.MoveToPack:
+            {
+                int pack = OpenPackOverride?.Invoke() ?? WorldObjectCache.FindPackFor(_host, _worldFilter, includeMainPack: true, requireFree: 1, new[] { step.Id });
+                if (pack == 0)
+                {
+                    WorldObjectCache.WarnPackFull(_host, "can't put the wand away to put the weapons back");
+                    bool fight = _handsSwapForFight;
+                    FinishRearmSwap(now, done: false, why: "no pack with room");
+                    if (fight) NoteFightSwapFailed(now); else _rearmedFor = _rearmVital;
+                    return false;
+                }
+                _host.MoveItemInternal((uint)step.Id, (uint)pack, 0, 1);   // amount>=1 (engine rejects 0)
+                _rearmSwap.Sent(step, now);
+                _rearmLastMoved = step.Id;
+                EquippedState.Invalidate();
+                _host.Log($"[EquipDiag] {HandsSwapLabel}: 0x{(uint)step.Id:X8} '{WeaponName(step.Id)}' -> pack 0x{(uint)pack:X8} {(now - _rearmSwap.StartedAt).TotalMilliseconds:0} ms in");
+                return true;
+            }
+
+            case HandSwapSequence.Act.Wield:
+            {
+                bool off = step.Slot == HandSwapSequence.ShieldSlot;
+                if (_host.HasWieldItem) _host.WieldItem((uint)step.Id, (uint)step.Slot);
+                else _host.UseFor((uint)step.Id, "Combat", $"wield: {HandsSwapLabel}");
+                _rearmSwap.Sent(step, now);
+                _rearmLastMoved = step.Id;
+                NoteRearmWield(step.Id, off, now);
+                _host.Log($"[EquipDiag] {HandsSwapLabel}: wielding 0x{(uint)step.Id:X8} '{WeaponName(step.Id)}' ({(off ? "off hand" : "main hand")}) {(now - _rearmSwap.StartedAt).TotalMilliseconds:0} ms in");
+                return true;
+            }
+
+            case HandSwapSequence.Act.Done:
+                if (_handsSwapForFight)
+                {
+                    FightSwapDone(now);
+                    return true;
+                }
+                _rearmStanceWanted = _rearmSwap.WentThroughPeace ? WeaponKind(_fightMainId) : 0;
+                if (_rearmStanceWanted == CombatMode.Magic) _rearmStanceWanted = 0;
+                _rearmStanceSince = now;
+                _rearmStanceForFight = false;
+                FinishRearmSwap(now, done: true);
+                RearmStanceStep(now);   // at once: the server starts it when the peace animation ends
+                return true;
+
+            default:
+            {
+                bool fight = _handsSwapForFight;
+                FinishRearmSwap(now, done: false, why: step.Why);
+                if (fight) NoteFightSwapFailed(now);
+                else _rearmedFor = _rearmVital;   // combat's own equip step takes it from here
+                return false;
+            }
+        }
+    }
+
+    private void NoteRearmWield(int id, bool off, DateTime now)
+    {
+        if (off) { _offhandSentId = id; _lastEquipTime = now; EquippedState.Invalidate(); }
+        else MarkWieldSent(id, _handsSwapForFight && _handsSwapFrom != 0 ? _handsSwapFrom : InHandWeaponId());
+    }
+
+    /// <summary>
+    /// The fight's stance after a weapons-back swap through peace, once (past our own peace request
+    /// only: the server holds it until the peace animation ends). True when it went or isn't wanted.
+    /// </summary>
+    private bool RearmStanceStep(DateTime now)
+    {
+        if (_rearmStanceWanted == 0 || (IdlePeaceWanted && !_rearmStanceForFight) || CurrentCombatMode != CombatMode.NonCombat
+            || (now - _rearmStanceSince).TotalMilliseconds >= RearmStanceWaitMs)
+        {
+            _rearmStanceWanted = 0;
+            return true;
+        }
+        var a = ActionPacer.Current(_host);
+        bool onlyOurPeace = a == null || (a.Kind == PacedKind.CombatMode && a.ModeTarget == CombatMode.NonCombat && a.Who == "Combat");
+        if (!_host.ChangeCombatModeFor(_rearmStanceWanted, "Combat", "weapons back: the fight's stance", force: onlyOurPeace))
+            return false;
+        _host.Log($"[EquipDiag] {(_rearmStanceForFight ? "weapons for the fight" : "weapons back after heals")}: {CombatModeName(_rearmStanceWanted)} mode");
+        if (_rearmStanceForFight)
+        {
+            // Combat's own stance request (the wielded branch) waits its retry delay behind this one.
+            lastStanceAttempt = RynthClock.Now;
+            NoteStanceFlipSent();
+        }
+        _rearmStanceWanted = 0;
+        return true;
+    }
+
+    /// <summary>
+    /// The weapons-back burst (test toggle, /ra swaptest burst on): peace, the wand out (raw
+    /// PutItemInContainer) and the main hand and the off hand wielded, queued in one tick so they go
+    /// out in one frame. Only with no combat-mode change for BurstQuietMs. 0 = not tried, 1 = held this
+    /// tick, 2 = sent. See BuffManager.TryWandBurst.
+    /// </summary>
+    private int TryRearmBurst(IReadOnlyDictionary<int, int> hands, DateTime now)
+    {
+        if (!_host.HasPutItemInContainer || !_host.HasWieldItem) return 0;
+        // BuffManager's read when the plugin wired it (every heartbeat); this manager's own tick doesn't run
+        // while buffing has the tick, so its read saw the switch to Magic only at the weapons-back tick
+        // and held every burst (Drakkon, 10-22 23:06-23:21).
+        DateTime changed = LastModeChangeAt?.Invoke() ?? _cmModeChangedAt;
+        if ((now - changed).TotalMilliseconds < RearmBurstQuietMs) return 0;
+        var moves = _rearmSwap.Blockers(hands);
+        if (moves.Count > 2) return 0;
+        int pack = 0;
+        if (moves.Count > 0)
+        {
+            pack = OpenPackOverride?.Invoke() ?? WorldObjectCache.FindPackFor(_host, _worldFilter, includeMainPack: true, requireFree: moves.Count, moves);
+            if (pack == 0) return 0;
+        }
+        if (!_host.ChangeCombatModeFor(CombatMode.NonCombat, "Combat", $"{HandsSwapLabel} burst: peace, the wand out and the weapons on at once")) return 1;
+        foreach (int id in moves) _host.PutItemInContainer(unchecked((uint)id), unchecked((uint)pack), 0);
+        var wants = _rearmWants;
+        foreach (var (id, slot) in wants)
+        {
+            _host.WieldItem(unchecked((uint)id), unchecked((uint)slot));
+            NoteRearmWield(id, slot == HandSwapSequence.ShieldSlot, now);
+        }
+        _rearmSwap.SentBurst(moves, now);
+        _rearmLastMoved = wants.Count > 0 ? wants[^1].Id : 0;
+        _host.Log($"[EquipDiag] {HandsSwapLabel} burst {(now - _rearmSwap.StartedAt).TotalMilliseconds:0} ms in: peace, " +
+                  (moves.Count > 0 ? string.Join(", ", moves.ConvertAll(id => $"0x{(uint)id:X8} '{WeaponName(id)}'")) + $" -> pack 0x{(uint)pack:X8}, " : "") +
+                  string.Join(", ", wants.ConvertAll(w => $"0x{(uint)w.Id:X8} '{WeaponName(w.Id)}' on")) + ", in one frame");
+        return 2;
+    }
+
+    /// <summary>The test toggle for the burst (/ra swaptest burst on), from BuffManager; set by the plugin.</summary>
+    public Func<bool>? SwapBurstEnabled { get; set; }
+    /// <summary>When the combat mode last changed (BuffManager's every-heartbeat read); set by the plugin.</summary>
+    public Func<DateTime>? LastModeChangeAt { get; set; }
+    private const double RearmBurstQuietMs = 1300;
+    private int _cmLastSeenMode = -1;
+    private DateTime _cmModeChangedAt = DateTime.MinValue;
+    private DateTime _rearmVital = DateTime.MinValue;
+    private List<(int Id, int Slot)> _rearmWants = new();
+
+    /// <summary>Each heartbeat: the weapons-back swap's steps, and when the combat mode last changed.</summary>
+    private void TickRearmSwap()
+    {
+        DateTime now = RynthClock.Now;
+        int m = CurrentCombatMode;
+        if (m != _cmLastSeenMode)
+        {
+            if (_cmLastSeenMode != -1) _cmModeChangedAt = now;
+            _cmLastSeenMode = m;
+        }
+        if (_rearmSwap.Active)
+        {
+            if (!_settings.IsMacroRunning)
+            {
+                bool fight = _handsSwapForFight;
+                FinishRearmSwap(now, done: false, why: "the macro stopped");
+                if (fight) NoteFightSwapFailed(now, counted: false);
+            }
+            // A target arriving doesn't end it: combat's equip points it at the fight's weapons, or ends
+            // it for a wand (FightJoinsHandsSwap). Ending it freed the gate only after the full 3 s.
+            else RearmSwapAdvance(now);
+        }
+        else if (_rearmStanceWanted != 0 && (_activeTargetId == 0 || _rearmStanceForFight) && _settings.IsMacroRunning)
+            RearmStanceStep(now);
+    }
+
+    // The weapons-back swap (HandSwapSequence) and what it owes once it ends.
+    private readonly HandSwapSequence _rearmSwap = new();
+    private bool _rearmSwapOpen;
+    private int _rearmLastMoved;
+    private int _rearmStanceWanted;
+    private DateTime _rearmStanceSince = DateTime.MinValue;
+    private const double RearmStanceWaitMs = 3000;
+
+    /// <summary>The slot a weapon goes back into: its own (two-handed, missile, held), else the main hand.</summary>
+    private int MainSlotFor(int id)
+    {
+        int valid = _worldFilter[id]?.Values(LongValueKey.Locations, 0) ?? 0;
+        if ((valid & HandSwapSequence.TwoHandedSlot) != 0) return HandSwapSequence.TwoHandedSlot;
+        if ((valid & HandSwapSequence.MissileSlot) != 0) return HandSwapSequence.MissileSlot;
+        if ((valid & HandSwapSequence.MeleeSlot) != 0) return HandSwapSequence.MeleeSlot;
+        if ((valid & HandSwapSequence.HeldSlot) != 0) return HandSwapSequence.HeldSlot;
+        return HandSwapSequence.MeleeSlot;
+    }
+
+    private void FinishRearmSwap(DateTime now, bool done, string why = "")
+    {
+        if (!_rearmSwapOpen) return;
+        _rearmSwapOpen = false;
+        double ms = (now - _rearmSwap.StartedAt).TotalMilliseconds;
+        string trail = _rearmSwap.Trail;
+        string what = HandsSwapLabel;
+        _rearmSwap.Cancel();
+        _handsSwapForFight = false;
+        _handsSwapFrom = 0;
+        _weaponSwapGate?.Release(_handsGateBy, _rearmLastMoved);
+        LastRearmSwapMs = ms;
+        _host.Log(done
+            ? $"[EquipDiag] {what} in hand {ms:0} ms after the swap began ({trail})"
+            : $"[EquipDiag] {what} stopped after {ms:0} ms: {why} ({trail})");
+    }
+
+    /// <summary>The last weapons-back swap's length (ms).</summary>
+    internal double LastRearmSwapMs { get; private set; }
 
     // Logged once per pair: what the slot reads say for two wielded weapons (the off-hand diagnosis).
     private readonly HashSet<string> _twoInHandNoted = new();
@@ -5000,6 +7051,27 @@ public partial class CombatManager : IDisposable
     private readonly Dictionary<int, DateTime> _skillTooLowUntil = new();
 
     /// <summary>
+    /// "It never reached your hand", for a weapon read in hand earlier this session: left out this
+    /// many minutes the first time (it has been wielded, and its requirements are checked before
+    /// every wield, so a laggy or busy server is the likely cause), 3x longer on each give-up in a
+    /// row, never past <see cref="SkillTooLowSkipMin"/>. A flat 30 min took a weapon that had worked
+    /// all session out of the fight after one burst of lag (Silentkelpie's Forgejo rynth/RynthSuite
+    /// PR #12). A weapon never seen in hand keeps the full 30 min (the Tetsubo, 2026-10-18).
+    /// </summary>
+    internal const double NeverReachedWorkedSkipMin = 3;
+    // "Never reached" give-ups in a row per weapon (cleared when it is read in hand).
+    private readonly Dictionary<int, int> _neverReachedStrikes = new();
+
+    /// <summary>Minutes to leave <paramref name="id"/> out after a "never reached your hand" give-up; counts the strike.</summary>
+    internal double NeverReachedSkipMinFor(int id)
+    {
+        int strikes = (_neverReachedStrikes.TryGetValue(id, out int s) ? s : 0) + 1;
+        _neverReachedStrikes[id] = strikes;
+        if (!SwapTracker.EverInHand(id)) return SkillTooLowSkipMin;
+        return Math.Min(SkillTooLowSkipMin, NeverReachedWorkedSkipMin * Math.Pow(3, strikes - 1));
+    }
+
+    /// <summary>
     /// True while <paramref name="id"/> sits out a SkillTooLow refusal. Drakkon (2026-10-16) was
     /// sent to a Nodachi he lacked the skill for whenever a monster was weak to Slash: the off hand
     /// went into the pack for it, three wields were refused, and it began again two minutes later.
@@ -5007,22 +7079,29 @@ public partial class CombatManager : IDisposable
     internal bool SkillTooLowFor(int id)
     {
         if (!_skillTooLowUntil.TryGetValue(id, out DateTime until)) return false;
-        if (DateTime.Now < until) return true;
+        if (RynthClock.Now < until) return true;
         _skillTooLowUntil.Remove(id);
         return false;
     }
 
-    private void NoteSkillTooLow(int id, string? why = null)
+    private void NoteSkillTooLow(int id, string? why = null, double minutes = SkillTooLowSkipMin)
     {
         if (id == 0) return;
-        bool first = !_skillTooLowUntil.ContainsKey(id);
-        _skillTooLowUntil[id] = DateTime.Now.AddMinutes(SkillTooLowSkipMin);
+        bool first = !_skillTooLowUntil.ContainsKey(id) || RynthClock.Now >= _skillTooLowUntil[id];
+        string? unmet = null;
+        if (id == _pickWeaponId)   // the player's own pick is tried again soon
+        {
+            unmet = WieldRequirements.Unmet(_host, _charSkills, unchecked((uint)id));
+            minutes = Math.Min(minutes, unmet == null ? PickSkipMin : PickUnmetSkipMin);
+        }
+        _skillTooLowUntil[id] = RynthClock.Now.AddMinutes(minutes);
         _planCache = null;
         if (first)
         {
-            string msg = $"0x{(uint)id:X8} '{WeaponName(id)}': {why ?? "the server says your skill is too low to wield it"} - left out of the weapon choice for {SkillTooLowSkipMin:0} min";
+            string msg = $"0x{(uint)id:X8} '{WeaponName(id)}': {why ?? "the server says your skill is too low to wield it"}{(unmet == null ? "" : $" ({unmet})")} - left out of the weapon choice for {minutes:0} min";
             _host.Log($"[EquipDiag] {msg}");
-            _host.WriteToChat($"[RynthAi] {msg}.", 1);
+            // A pick is tried again every minute or so: said in chat once, logged each time.
+            if (id != _pickWeaponId || _fixedLeftOutNoted.Add($"{id}:said in chat")) _host.WriteToChat($"[RynthAi] {msg}.", 1);
         }
     }
 
@@ -5030,11 +7109,20 @@ public partial class CombatManager : IDisposable
     /// Asks the swap tracker about <paramref name="chosenId"/> with <paramref name="inHandId"/>
     /// in hand, after folding in a server refusal of the wield in flight. Logs a give-up once.
     /// </summary>
-    private WeaponSwapTracker.Step SwapStep(int chosenId, int inHandId)
+    private WeaponSwapTracker.Step SwapStep(int chosenId, int inHandId) => SwapStepFor(chosenId, inHandId, false, null);
+
+    /// <summary>
+    /// <see cref="SwapStep"/> for the fight's chosen weapon. <paramref name="forThisMonster"/>: the
+    /// player set it for the target (see WeaponSwapTracker.Next); <paramref name="source"/> (the
+    /// plan's reason) goes on a hold's log line.
+    /// </summary>
+    private WeaponSwapTracker.Step SwapStepFor(int chosenId, int inHandId, bool forThisMonster, string? source, bool exempt = false)
     {
-        DateTime now = DateTime.Now;
+        SwapTracker.MaxSwapsPerWindow = _settings.WeaponSwapsPerMinute > 0 ? _settings.WeaponSwapsPerMinute : int.MaxValue;
+        DateTime now = RynthClock.Now;
         FoldServerAnswer(SwapTracker, now);
-        var step = SwapTracker.Next(chosenId, inHandId, now, WeaponName, forKey: activeTargetId);
+        var step = SwapTracker.Next(chosenId, inHandId, now, WeaponName, forKey: activeTargetId, forThisMonster: forThisMonster, exempt: exempt,
+            playerPick: chosenId != 0 && chosenId == _pickWeaponId);
         if (SwapTracker.Notice != null)
         {
             _host.Log($"[EquipDiag] {SwapTracker.Notice}");
@@ -5042,19 +7130,85 @@ public partial class CombatManager : IDisposable
             // The server's own list (v87) says it never reached the hand: the wield can't work
             // (the client refused it unasked). Out of the choice like a "skill too low" answer,
             // not retried every 2 minutes with the off hand taken off each time (the Tetsubo, 2026-10-18).
-            if (SwapTracker.GaveUpId is int gaveUp && EquippedState.TryGet(_host, out _))
-                NoteSkillTooLow(gaveUp, "it never reached your hand (the client refused the wield)");
+            // Only when the list shows it missing now AND it was never seen in a main-hand slot while
+            // its wields were under way (NeverReachedHand).
+            // A weapon that worked this session sits out NeverReachedWorkedSkipMin, 3x longer on each
+            // repeat; one never seen in hand the full SkillTooLowSkipMin.
+            if (SwapTracker.GaveUpId is int gaveUp && NeverReachedHand(gaveUp))
+            {
+                bool worked = SwapTracker.EverInHand(gaveUp);
+                NoteSkillTooLow(gaveUp, worked
+                        ? "it never reached your hand (no answer from the server; it was in hand earlier)"
+                        : "it never reached your hand (the client refused the wield)",
+                    NeverReachedSkipMinFor(gaveUp));
+            }
         }
         SwapTracker.GaveUpId = null;
-        if (step == WeaponSwapTracker.Step.Hold && (DateTime.Now - _lastSwapHoldLogAt).TotalSeconds > 10)
+        if (step == WeaponSwapTracker.Step.InHand && chosenId != 0) _neverReachedStrikes.Remove(chosenId);
+        if (step == WeaponSwapTracker.Step.Hold && (RynthClock.Now - _lastSwapHoldLogAt).TotalSeconds > 10)
         {
-            _lastSwapHoldLogAt = DateTime.Now;
-            _host.Log($"[EquipDiag] keeping 0x{(uint)inHandId:X8} '{WeaponName(inHandId)}' instead of 0x{(uint)chosenId:X8} '{WeaponName(chosenId)}' ({SwapTracker.HoldReason})");
+            _lastSwapHoldLogAt = RynthClock.Now;
+            // The chosen weapon's source too (2026-11-08): R-20261107-141028-b33e's log couldn't say
+            // whether the held Fire Staff was the monster's own pick or the weakness's.
+            string wanted = string.IsNullOrEmpty(source) ? "" : $"; wanted for: {source}";
+            _host.Log($"[EquipDiag] keeping 0x{(uint)inHandId:X8} '{WeaponName(inHandId)}' instead of 0x{(uint)chosenId:X8} '{WeaponName(chosenId)}' ({SwapTracker.HoldReason}{wanted})");
         }
         return step;
     }
 
     private DateTime _lastSwapHoldLogAt = DateTime.MinValue;
+
+    /// <summary>
+    /// The weapon combat chose isn't going on now, and why: "keeping 'A' instead of 'B' (4 swaps in
+    /// 60s)" (the swap cap), "(target switched 300 ms ago)", "(target at 20% health)", "(just swapped
+    /// away from it)", "(resting after failed tries)", "(the off hand stays)". "" when the chosen
+    /// weapon is in hand or on its way. The dashboard's target line shows it (2026-12-08: in a crowd
+    /// these holds kept the wrong element in hand with nothing on screen to say so). Any thread reads it.
+    /// </summary>
+    public string WeaponHoldNote { get; private set; } = "";
+
+    private void NoteWeaponHold(int wantedId, int inHand, string why)
+    {
+        if (why.Length == 0 || wantedId == 0 || wantedId == inHand) { if (WeaponHoldNote.Length > 0) WeaponHoldNote = ""; return; }
+        string hand = inHand == 0 ? "nothing" : $"'{WeaponName(inHand)}'";
+        string note = $"keeping {hand} instead of '{WeaponName(wantedId)}' ({why})";
+        if (note != WeaponHoldNote) WeaponHoldNote = note;
+    }
+
+    /// <summary>
+    /// True only when the engine's equipment list can be read, does not hold
+    /// <paramref name="id"/> now, and the swap tracker never saw it in a main-hand slot while its
+    /// wields were under way (<see cref="NoteSwapWieldsSeen"/>). A readable list alone used to be
+    /// enough, so a weapon that did reach the hand, and that buffing then swapped out for the wand
+    /// before combat looked, was left out of the weapon choice for 30 min. A weapon that truly never
+    /// shows in the list (refused by the client or the server) is still left out.
+    /// </summary>
+    private bool NeverReachedHand(int id)
+    {
+        if (SwapTracker.WasSeenWielded(id)) return false;
+        EquippedState.Invalidate();
+        return EquippedState.TryGet(_host, out var map) && !map.ContainsKey(id);
+    }
+
+    /// <summary>
+    /// While a combat wield is in flight or has recent tries counted, read the engine's equipment
+    /// list (API v87, the server's own wield messages) and tell the swap tracker about every item
+    /// in a main-hand slot (the slots <see cref="InHandWeaponId"/> reads; a weapon in the shield
+    /// slot is not the wield combat asked for). Called every tick by the plugin ahead of its
+    /// buffing hold, which skips <see cref="OnHeartbeat"/>, and from OnHeartbeat itself. Reads
+    /// only, no game command, and never throws.
+    /// </summary>
+    internal void NoteSwapWieldsSeen()
+    {
+        try
+        {
+            if (!SwapTracker.HasAttemptsAt(RynthClock.Now)) return;
+            if (!EquippedState.TryGet(_host, out var map)) return;
+            foreach (var kv in map)
+                if ((kv.Value & MainHandSlots) != 0) SwapTracker.SeenWielded(kv.Key);
+        }
+        catch { /* a failed read must never stop the tick */ }
+    }
 
     /// <summary>
     /// Why a swap the tracker allows should not start now (null = start it). Settling: the
@@ -5075,7 +7229,7 @@ public partial class CombatManager : IDisposable
         int settleMs = _settings.WeaponSwapSettleMs;
         if (settleMs > 0 && _lockWasSwitch && _lockedTargetId == target.Id && _targetLockedAt != DateTime.MinValue)
         {
-            double lockedMs = (DateTime.Now - _targetLockedAt).TotalMilliseconds;
+            double lockedMs = (RynthClock.Now - _targetLockedAt).TotalMilliseconds;
             if (lockedMs >= 0 && lockedMs < settleMs)
             {
                 settling = true;
@@ -5083,7 +7237,8 @@ public partial class CombatManager : IDisposable
             }
         }
 
-        int minHealth = _settings.WeaponSwapMinHealthPct;
+        // The player's own pick goes in however low the monster is (R-20261222-235438-f4ab).
+        int minHealth = chosenId == _pickWeaponId ? 0 : _settings.WeaponSwapMinHealthPct;
         if (minHealth > 0 && WeaponKind(inHand) != 0 && WeaponKind(inHand) == WeaponKind(chosenId))
         {
             float ratio = _worldFilter.GetHealthRatio(target.Id);
@@ -5105,7 +7260,7 @@ public partial class CombatManager : IDisposable
         int lt = LauncherTypeOf(_worldFilter[inHand]);
         if (lt == 0) return true;
         var wielded = PackAmmo().FirstOrDefault(a => a.Wielded);
-        return wielded != null && MissileAmmo.Fits(lt, wielded.AmmoType);
+        return wielded != null && MissileAmmo.CanShoot(lt, wielded.AmmoType);
     }
 
     // Last swap deferral logged: (chosen, in hand, reason kind) and when.
@@ -5115,7 +7270,7 @@ public partial class CombatManager : IDisposable
     private void LogSwapDefer(int chosenId, int inHand, string why)
     {
         var key = (chosenId, inHand, why.StartsWith("target switched", StringComparison.Ordinal));
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         if (key == _lastSwapDeferLogged && (now - _lastSwapDeferLogAt).TotalSeconds < 10) return;
         _lastSwapDeferLogged = key;
         _lastSwapDeferLogAt = now;
@@ -5125,21 +7280,21 @@ public partial class CombatManager : IDisposable
     private string WeaponName(int id) => id == 0 ? "" : (_worldFilter[id]?.Name ?? "");
 
     /// <summary>Send one combat wield of <paramref name="weaponId"/> and tell the swap tracker.</summary>
-    private void SendWield(int weaponId, int inHandId, string why)
+    private void SendWield(int weaponId, int inHandId, string why, string? source = null)
     {
         _host.UseFor((uint)weaponId, "Combat", $"wield: {why}");
         MarkWieldSent(weaponId, inHandId);
-        _host.Log($"[EquipDiag] {why}: 0x{(uint)inHandId:X8} '{WeaponName(inHandId)}' -> 0x{(uint)weaponId:X8} '{WeaponName(weaponId)}' (try {SwapTracker.TriesFor(weaponId)}/{SwapTracker.MaxTries})");
+        _host.Log($"[EquipDiag] {why}: 0x{(uint)inHandId:X8} '{WeaponName(inHandId)}' -> 0x{(uint)weaponId:X8} '{WeaponName(weaponId)}' (try {SwapTracker.TriesFor(weaponId)}/{SwapTracker.MaxTries}){(string.IsNullOrEmpty(source) ? "" : $"; wanted for: {source}")}");
     }
 
     /// <summary>A combat wield of <paramref name="weaponId"/> was just sent: the swap tracker
     /// holds further swaps until it lands, is refused, or times out.</summary>
     private void MarkWieldSent(int weaponId, int inHandId)
     {
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         if (_host.HasGetLastUseDone && _host.TryGetLastUseDone(out int uSeq, out _)) _swapUseDoneSeq = uSeq;
         if (_host.HasGetLastWeenieError && _host.TryGetLastWeenieError(out int wSeq, out _, out _, out _)) _swapWeenieSeq = wSeq;
-        SwapTracker.Sent(weaponId, inHandId, now);
+        SwapTracker.Sent(weaponId, inHandId, now, exempt: DetourActive);   // a debuff wand detour's leg isn't recorded
         EquippedState.Invalidate();
         if (weaponId == _offhandSentId) _offhandSentId = 0;
         _inHandReadAt = DateTime.MinValue;   // read the hand fresh next time
@@ -5159,6 +7314,7 @@ public partial class CombatManager : IDisposable
         if (inPortal) { _swapSawPortal = true; return; }
         if (!_swapSawPortal) return;
         _swapSawPortal = false;
+        NoteDetourPortal();   // Swap to a wand for debuffs: a detour under way puts the weapons back
         SwapTracker.NewPlace();
         AmmoTracker.NewPlace();
         OffhandTracker.NewPlace();
@@ -5225,7 +7381,7 @@ public partial class CombatManager : IDisposable
     /// weapon can't turn into a UseObject that takes it off. Wand-for-wand used to never
     /// happen: Magic mode was trusted, so whatever wand was in hand stayed there (2026-09-30).
     /// </summary>
-    private bool SwapToChosenSameKind(int weaponId, int desiredMode)
+    private bool SwapToChosenSameKind(int weaponId, int desiredMode, bool forThisMonster = false, string? source = null)
     {
         int inHand = InHandWeaponId();
         // Empty hands in the stance already, the chosen weapon positively in a pack: wield it. The
@@ -5247,11 +7403,11 @@ public partial class CombatManager : IDisposable
                 default: return false;
             }
         }
-        if (inHand == 0 || inHand == weaponId) { SwapTracker.Confirmed(weaponId, DateTime.Now); if (inHand == weaponId) _equippedWeaponId = weaponId; return false; }
+        if (inHand == 0 || inHand == weaponId) { SwapTracker.Confirmed(weaponId, RynthClock.Now); if (inHand == weaponId) _equippedWeaponId = weaponId; return false; }
         if (WeaponKind(inHand) != desiredMode) return false;   // a cross-kind case; the branches below handle it
 
         _equippedWeaponId = inHand;
-        switch (SwapStep(weaponId, inHand))
+        switch (SwapStepFor(weaponId, inHand, forThisMonster, source))
         {
             case WeaponSwapTracker.Step.Wait: return true;
             case WeaponSwapTracker.Step.Swap:
@@ -5267,7 +7423,7 @@ public partial class CombatManager : IDisposable
                     if (prep == AmmoPrep.Blocked) return false;   // fight on with the launcher in hand
                 }
                 if (_weaponSwapGate != null && !_weaponSwapGate.TryBeginSwap("combat-weapon-swap")) return false;
-                SendWield(weaponId, inHand, "swap");
+                SendWield(weaponId, inHand, "swap", source);
                 return true;
             default: return false;   // Hold / InHand: fight with what's in hand
         }
@@ -5286,10 +7442,10 @@ public partial class CombatManager : IDisposable
             ResetStanceFlipBackoff();
             return true;
         }
-        if ((DateTime.Now - lastStanceAttempt).TotalMilliseconds > StanceRetryDelayMs()
+        if ((RynthClock.Now - lastStanceAttempt).TotalMilliseconds > StanceRetryDelayMs()
             && _host.ChangeCombatModeFor(CombatMode.Melee, "Combat", "stance"))
         {
-            lastStanceAttempt = DateTime.Now;
+            lastStanceAttempt = RynthClock.Now;
             NoteStanceFlipSent();
         }
         return false;
@@ -5318,9 +7474,9 @@ public partial class CombatManager : IDisposable
         }
         if (targetWeaponId == 0)
         {
-            if ((DateTime.Now - _lastEquipDiagAt).TotalSeconds > 5)
+            if ((RynthClock.Now - _lastEquipDiagAt).TotalSeconds > 5)
             {
-                _lastEquipDiagAt = DateTime.Now;
+                _lastEquipDiagAt = RynthClock.Now;
                 _host.Log($"[EquipDiag] no weapon found (source=none, desired='{desired}', ItemRules={_settings.ItemRules.Count}, MonsterRule='{rule?.Name ?? "null"}', {CanMagicDiag()}) - proceeding unarmed");
             }
             return EnsureUnarmedStance();
@@ -5329,12 +7485,21 @@ public partial class CombatManager : IDisposable
         var weaponObj = _worldFilter[targetWeaponId];
         if (weaponObj == null)
         {
-            if ((DateTime.Now - _lastEquipDiagAt).TotalSeconds > 5)
+            if ((RynthClock.Now - _lastEquipDiagAt).TotalSeconds > 5)
             {
-                _lastEquipDiagAt = DateTime.Now;
+                _lastEquipDiagAt = RynthClock.Now;
                 _host.Log($"[EquipDiag] weapon 0x{targetWeaponId:X8} not in WorldFilter (source={weaponSource}) — proceeding unarmed");
             }
             return EnsureUnarmedStance();
+        }
+
+        // Fast Weapon Swap: a hands swap is under way (weapons back after heals, or this one): it goes on
+        // with this fight's weapons, or ends for a wand. True = wait for it.
+        // A debuff wand detour's legs are hands swaps whatever Fast Weapon Swap says (CombatManager.DebuffWand.cs).
+        if ((_settings.FastWeaponSwap || DetourActive) && _rearmSwap.Active && FightJoinsHandsSwap(target, rule, targetWeaponId, weaponObj))
+        {
+            LastCombatSkipReason = "hand-swap";
+            return false;
         }
 
         // Another weapon in hand: one swap at a time, capped, no flip-flop. When the tracker
@@ -5345,13 +7510,21 @@ public partial class CombatManager : IDisposable
         int inHand = InHandWeaponId();
         bool allowWield = true;
         _curOffhandMode = OffhandChoiceFor(target, rule).Mode;
+        // The player set this weapon for this monster (R-20261107-141028-b33e): the swap tracker's
+        // window cap lets it in for a new target. Only while it is still the plan's weapon (not a
+        // dual-wield stand-in or the wand from FindWandInItems).
+        var ownPlan = PlanFor(target, rule);
+        _pickWeaponId = ownPlan.PlayerPick ? ownPlan.WeaponId : 0;
+        _wantedFor = ownPlan.Source ?? "";
+        bool ForThisMonster(int id) => ownPlan.ForThisMonster && ownPlan.WeaponId == id;
 
         // Dual wield: the chosen weapon already swings in the off hand, beside another listed
         // one-handed weapon in the main hand. Fight with both rather than moving it across.
         if (inHand != 0 && inHand != targetWeaponId
             && (WieldedSlotOf(weaponObj) & OffhandRules.ShieldSlot) != 0   // the slot can read 0: WieldedSlotOf asks the weenie
             && _worldFilter[inHand] is WorldObject mainObj && MainKindOf(mainObj) == MainHandKind.OneHandedMelee
-            && _settings.ItemRules.Any(r => r.Id == inHand))
+            && _settings.ItemRules.Any(r => r.Id == inHand)
+            && DualWieldPartnerFor(targetWeaponId, inHand) is not WorldObject)
         {
             if (_offNoted.Add($"dual:{targetWeaponId}:{inHand}"))
                 _host.Log($"[EquipDiag] 0x{(uint)targetWeaponId:X8} '{weaponObj.Name}' is in the off hand beside 0x{(uint)inHand:X8} '{mainObj.Name}' — fighting with both (dual wield)");
@@ -5359,11 +7532,27 @@ public partial class CombatManager : IDisposable
             targetWeaponId = inHand;
             weaponObj = mainObj;
         }
+        // Dual wield, the chosen weapon in the off hand beside one of another element, its partner
+        // listed: the partner goes in the main hand and the pair fights together (the off hand stays).
+        else if (inHand != 0 && inHand != targetWeaponId
+            && (WieldedSlotOf(weaponObj) & OffhandRules.ShieldSlot) != 0
+            && DualWieldPartnerFor(targetWeaponId, inHand) is WorldObject partnerObj)
+        {
+            if (_offNoted.Add($"pair:{targetWeaponId}:{partnerObj.Id}"))
+                _host.Log($"[EquipDiag] 0x{(uint)targetWeaponId:X8} '{weaponObj.Name}' is in the off hand: its partner 0x{(uint)partnerObj.Id:X8} '{partnerObj.Name}' goes in the main hand (dual wield pair)");
+            weaponSource = $"dual wield pair (wanted 0x{(uint)targetWeaponId:X8} is in the off hand)";
+            targetWeaponId = partnerObj.Id;
+            weaponObj = partnerObj;
+        }
 
+        // Why the chosen weapon isn't going on now (the dashboard's target line shows it).
+        int wantedId = targetWeaponId;
+        string holdWhy = "";
         if (inHand != targetWeaponId && OffhandBlocksMain(targetWeaponId, _curOffhandMode))
         {
             // The off hand can't come off (Offhand None, or resting after failed tries) and the
             // server refuses this weapon with it: keep what's in hand, as for a held swap.
+            holdWhy = "the off hand stays";
             if (inHand != 0 && _worldFilter[inHand] is WorldObject keepObj)
             {
                 weaponSource = $"in hand (off hand stays); wanted 0x{(uint)targetWeaponId:X8}";
@@ -5374,14 +7563,18 @@ public partial class CombatManager : IDisposable
         }
         else if (inHand != targetWeaponId)
         {
-            var step = SwapStep(targetWeaponId, inHand);
-            if (step == WeaponSwapTracker.Step.Wait) { if (inHand != 0) _equippedWeaponId = inHand; return false; }
-            if (step == WeaponSwapTracker.Step.Swap && inHand != 0
+            // A debuff wand detour's swaps are exempt from the dwell and the window cap (DebuffWandDetour
+            // bounds them), and never wait for a target switch to settle or a low target.
+            var step = SwapStepFor(targetWeaponId, inHand, ForThisMonster(targetWeaponId), weaponSource, exempt: DetourActive);
+            if (step == WeaponSwapTracker.Step.Wait) { NoteWeaponHold(wantedId, inHand, ""); if (inHand != 0) _equippedWeaponId = inHand; return false; }
+            if (step == WeaponSwapTracker.Step.Swap && inHand != 0 && !DetourActive
                 && SwapDeferReason(target, targetWeaponId, inHand, out bool settling) is string defer)
             {
                 LogSwapDefer(targetWeaponId, inHand, defer);
+                holdWhy = defer;
                 if (settling)
                 {
+                    NoteWeaponHold(wantedId, inHand, holdWhy);
                     _equippedWeaponId = inHand;
                     LastCombatSkipReason = "swap-settle";
                     return false;
@@ -5395,6 +7588,7 @@ public partial class CombatManager : IDisposable
             }
             if (step == WeaponSwapTracker.Step.Hold)
             {
+                holdWhy = SwapTracker.HoldReason;
                 if (inHand != 0 && _worldFilter[inHand] is WorldObject handObj)
                 {
                     weaponSource = $"in hand ({SwapTracker.HoldReason}); wanted 0x{(uint)targetWeaponId:X8}";
@@ -5404,6 +7598,8 @@ public partial class CombatManager : IDisposable
                 else allowWield = false;
             }
         }
+
+        NoteWeaponHold(wantedId, inHand, holdWhy);
 
         // Remember the weapon in hand (now confirmed in-world) so melee/missile damage
         // (0x01B1) learns under the real weapon, not a resolved-but-unwielded id.
@@ -5417,7 +7613,22 @@ public partial class CombatManager : IDisposable
                         : CombatMode.Melee;
         _chosenWeaponMode = desiredMode;
 
-        bool diagNow = (DateTime.Now - _lastEquipDiagAt).TotalSeconds > 5;
+        // Fast Weapon Swap: a caster in hand and a melee weapon or launcher wanted (a monster came while
+        // healing): peace, the wand out, the weapons on (one frame when the server is quiet), then the
+        // fight's stance. The client's own use took 1.4-1.7 s and paid a forced stance change.
+        // Another caster wanted (2026-11-11, WandSwapRules): the same, then Magic. The client's own use
+        // went Magic, peace, bare hands, peace, Magic.
+        // A debuff wand detour (CombatManager.DebuffWand.cs): both of its legs go this way, the weapon to the
+        // wand too (peace, the weapons into the pack, the wand, Magic), Fast Weapon Swap on or off.
+        if ((WandSwapRules.UseHandsSwap(_settings.FastWeaponSwap, allowWield, inHand, targetWeaponId, WeaponKind(inHand))
+             || DetourHandsSwap(allowWield, inHand, targetWeaponId))
+            && TryStartFightHandsSwap(target, rule, targetWeaponId, desiredMode))
+        {
+            LastCombatSkipReason = "hand-swap";
+            return false;
+        }
+
+        bool diagNow = (RynthClock.Now - _lastEquipDiagAt).TotalSeconds > 5;
 
         // Use CurrentWieldedLocation (stype=10) — has an InqInt fallback that works even
         // when the phys-obj offset probe hasn't fired yet (unlike TryGetObjectWielderInfo).
@@ -5450,7 +7661,7 @@ public partial class CombatManager : IDisposable
                 // diagnostic history that was needed to investigate other issues.
                 if (diagNow)
                 {
-                    _lastEquipDiagAt = DateTime.Now;
+                    _lastEquipDiagAt = RynthClock.Now;
                     _host.Log($"[EquipDiag] wielded via wielder-info fallback (CurrentWieldedLocation read 0) 0x{targetWeaponId:X8} '{weaponObj.Name}'");
                 }
             }
@@ -5458,21 +7669,25 @@ public partial class CombatManager : IDisposable
 
         if (alreadyWielded)
         {
-            // Just swapped to this launcher: wield its ammo (one in flight, confirmed, capped).
-            if (desiredMode == CombatMode.Missile && AmmoFollowUp(targetWeaponId, target, rule))
+            // A launcher swap through peace mode (CombatManager.Ammo.cs, R-20261208-144857-31e2): the
+            // launcher is on, so its ammo goes on next (still in peace) and then the one Missile request below.
+            if (_peaceSwapFor != 0)
             {
-                _lastMissileNoAmmoAt = DateTime.Now;   // waiting on ammo is not a stall
-                LastCombatSkipReason = "no-ammo";
-                return false;
+                if (_peaceSwapFor == targetWeaponId)
+                    _host.Log($"[EquipDiag] swap through peace: 0x{(uint)targetWeaponId:X8} '{weaponObj.Name}' in hand {(RynthClock.Now - _peaceSwapStartedAt).TotalMilliseconds:0} ms in (mode {CombatModeName(CurrentCombatMode)}); its ammo, then {CombatModeName(desiredMode)}");
+                EndPeaceSwap();
             }
 
-            // Don't enter missile mode without ammo — AC rejects it and cycles stance
-            if (desiredMode == CombatMode.Missile && !HasWieldedAmmo())
+            // A launcher in hand: ammo it can shoot goes on (after a swap, or whenever the slot holds none
+            // it can shoot), one in flight, confirmed, capped. Don't enter missile mode without it: AC
+            // rejects it and cycles stance, and a shot would be a dry fire.
+            if (desiredMode == CombatMode.Missile
+                && (AmmoFollowUp(targetWeaponId, target, rule, out bool canShoot) || !canShoot))
             {
                 // Waiting on ammo is not a stall. The attack block's stamp is never reached
                 // from here (Think returns on false), so the stall watchdog's no-ammo
                 // exemption never applied and it ran its whole ladder on an empty quiver.
-                _lastMissileNoAmmoAt = DateTime.Now;
+                _lastMissileNoAmmoAt = RynthClock.Now;
                 LastCombatSkipReason = "no-ammo";   // D4 record-only
                 return false;
             }
@@ -5481,7 +7696,7 @@ public partial class CombatManager : IDisposable
             // Clear the gate here (not only on reaching the stance) so a slow stance
             // flip doesn't leave a stale pending-wield behind it.
             ResetCombatWandWieldGate();
-            SwapTracker.Confirmed(targetWeaponId, DateTime.Now);
+            SwapTracker.Confirmed(targetWeaponId, RynthClock.Now);
 
             if (CurrentCombatMode == desiredMode)
             {
@@ -5502,28 +7717,28 @@ public partial class CombatManager : IDisposable
             // A refusal newer than the clock's start: the request that started it was dropped (a teleport), so restart the clock.
             if (_stanceStuckSince != DateTime.MinValue && ActionPacer.LastEngineRefusalMs > _stanceStuckStartMs)
             {
-                _stanceStuckSince = DateTime.Now;
+                _stanceStuckSince = RynthClock.Now;
                 _stanceStuckStartMs = ActionPacer.NowMs();
             }
-            double stuckMs = _stanceStuckSince == DateTime.MinValue ? 0 : (DateTime.Now - _stanceStuckSince).TotalMilliseconds;
+            double stuckMs = _stanceStuckSince == DateTime.MinValue ? 0 : (RynthClock.Now - _stanceStuckSince).TotalMilliseconds;
             // RE-EQUIP recovery — only for the first couple of attempts in an
             // episode (handles a stale "wielded reads true" on a wand that
             // actually isn't wielded). Capped: UseObject on a genuinely wielded
             // wand is a MOVE to AC, and unbounded re-equip jams the item queue.
             if (_stanceReEquipAttempts < StanceReEquipMaxAttempts
                 && stuckMs > StanceStuckRecoverMs
-                && (DateTime.Now - _lastStanceRecoverAt).TotalMilliseconds > StanceStuckRecoverMs
+                && (RynthClock.Now - _lastStanceRecoverAt).TotalMilliseconds > StanceStuckRecoverMs
                 // Recovery equips like any other path — must hold the swap gate or
                 // it can collide with a buff wand-equip inside the ±3s window.
                 // On refusal the && short-circuits: fall through to the throttled
                 // ChangeCombatMode below and retry next tick.
                 && (_weaponSwapGate == null || _weaponSwapGate.TryBeginSwap("stance-recovery")))
             {
-                _lastStanceRecoverAt = DateTime.Now;
+                _lastStanceRecoverAt = RynthClock.Now;
                 _stanceReEquipAttempts++;
                 _host.Log($"[EquipDiag] STANCE STUCK {stuckMs:0}ms mode={CurrentCombatMode}≠{desiredMode} (wielded reads true) — re-equip attempt {_stanceReEquipAttempts}/{StanceReEquipMaxAttempts} 0x{targetWeaponId:X8}");
                 _host.UseFor((uint)targetWeaponId, "Combat", "stance stuck: equip again");
-                _lastEquipTime = DateTime.Now;
+                _lastEquipTime = RynthClock.Now;
                 lastStanceAttempt = DateTime.MinValue; // let ChangeCombatMode re-fire next tick
                 return false;
             }
@@ -5538,19 +7753,29 @@ public partial class CombatManager : IDisposable
                 _host.WriteToChat($"[RynthAi] Stance wedged: wand wielded but AC won't enter {(desiredMode == CombatMode.Magic ? "Magic" : "combat")} mode after {stuckMs / 1000:0}s. Re-equip stopped (was jamming item actions). Try /ra clearbusy, or relog if it persists.", 2);
             }
 
-            if ((DateTime.Now - lastStanceAttempt).TotalMilliseconds > StanceRetryDelayMs()
+            if ((RynthClock.Now - lastStanceAttempt).TotalMilliseconds > StanceRetryDelayMs()
                 && _host.ChangeCombatModeFor(desiredMode, "Combat", "stance"))
             {
-                if (_stanceStuckSince == DateTime.MinValue) { _stanceStuckSince = DateTime.Now; _stanceStuckStartMs = ActionPacer.NowMs(); }
-                if (diagNow) { _lastEquipDiagAt = DateTime.Now; _host.Log($"[EquipDiag] wielded=true mode={CurrentCombatMode}→{desiredMode} (weapon=0x{targetWeaponId:X8} '{weaponObj.Name}' src={weaponSource}) — sending ChangeCombatMode"); }
-                lastStanceAttempt = DateTime.Now;
+                if (_stanceStuckSince == DateTime.MinValue) { _stanceStuckSince = RynthClock.Now; _stanceStuckStartMs = ActionPacer.NowMs(); }
+                if (diagNow) { _lastEquipDiagAt = RynthClock.Now; _host.Log($"[EquipDiag] wielded=true mode={CurrentCombatMode}→{desiredMode} (weapon=0x{targetWeaponId:X8} '{weaponObj.Name}' src={weaponSource}) — sending ChangeCombatMode"); }
+                lastStanceAttempt = RynthClock.Now;
                 NoteStanceFlipSent();
             }
             else if (diagNow)
             {
-                _lastEquipDiagAt = DateTime.Now;
+                _lastEquipDiagAt = RynthClock.Now;
                 _host.Log($"[EquipDiag] wielded=true mode={CurrentCombatMode}≠{desiredMode} throttled (weapon=0x{targetWeaponId:X8} '{weaponObj.Name}') — waiting for mode change");
             }
+            return false;
+        }
+
+        // A launcher whose ammo changes, swapped to in a combat mode: peace mode first, then the
+        // launcher and its ammo, then one Missile request (R-20261208-144857-31e2, CombatManager.Ammo.cs).
+        // Once in peace this falls through to the wield below (case B), which holds the stance.
+        if (desiredMode == CombatMode.Missile && allowWield && inHand != targetWeaponId
+            && LauncherSwapThroughPeace(targetWeaponId, inHand))
+        {
+            LastCombatSkipReason = "swap-peace";   // D4 record-only
             return false;
         }
 
@@ -5567,11 +7792,21 @@ public partial class CombatManager : IDisposable
             // pick and the Damage tab choose between weapons of one kind, and trusting the
             // mode here meant the chosen one was never put in hand. That covered melee only;
             // a wand in hand in Magic mode was kept whatever the list said (2026-09-30).
-            if (SwapToChosenSameKind(targetWeaponId, desiredMode))
+            if (SwapToChosenSameKind(targetWeaponId, desiredMode, ForThisMonster(targetWeaponId), weaponSource))
                 return false;
-            // The chosen weapon read in hand (the wield-location read was only late): the off hand.
-            if (InHandWeaponId() == targetWeaponId && OffhandFollowUp(target, rule, targetWeaponId))
-                return false;
+            // The chosen weapon read in hand (the wield-location read was only late): a launcher's ammo,
+            // then the off hand.
+            if (InHandWeaponId() == targetWeaponId)
+            {
+                if (desiredMode == CombatMode.Missile
+                    && (AmmoFollowUp(targetWeaponId, target, rule, out bool shootable) || !shootable))
+                {
+                    _lastMissileNoAmmoAt = RynthClock.Now;
+                    LastCombatSkipReason = "no-ammo";
+                    return false;
+                }
+                if (OffhandFollowUp(target, rule, targetWeaponId)) return false;
+            }
             return true;
         }
 
@@ -5589,10 +7824,10 @@ public partial class CombatManager : IDisposable
             // mode bare-handed (throttled) and send no wield.
             if (!allowWield)
             {
-                if ((DateTime.Now - lastStanceAttempt).TotalMilliseconds > StanceRetryDelayMs()
+                if ((RynthClock.Now - lastStanceAttempt).TotalMilliseconds > StanceRetryDelayMs()
                     && _host.ChangeCombatModeFor(desiredMode, "Combat", "stance"))
                 {
-                    lastStanceAttempt = DateTime.Now;
+                    lastStanceAttempt = RynthClock.Now;
                     NoteStanceFlipSent();
                 }
                 return false;
@@ -5628,11 +7863,11 @@ public partial class CombatManager : IDisposable
             // which has always sent both.
             // A weapon still in hand: the wand's use swaps it and the server then puts us in Magic.
             if (FindWieldedNonWandWeapon(targetWeaponId) == 0
-                && (DateTime.Now - lastStanceAttempt).TotalMilliseconds > StanceRetryDelayMs()
+                && (RynthClock.Now - lastStanceAttempt).TotalMilliseconds > StanceRetryDelayMs()
                 && _host.ChangeCombatModeFor(desiredMode, "Combat", "stance"))
             {
                 if (diagNow) _host.Log($"[EquipDiag] hand clear — ChangeCombatMode({desiredMode}) alongside wand equip (mode={CurrentCombatMode})");
-                lastStanceAttempt = DateTime.Now;
+                lastStanceAttempt = RynthClock.Now;
                 NoteStanceFlipSent();
             }
 
@@ -5642,7 +7877,7 @@ public partial class CombatManager : IDisposable
             // item MOVE to AC, and a continuous stream of them keeps the item-action
             // queue jammed so the wield never resolves. Issue one, wait for it,
             // cool down, cap.
-            DateTime wnow = DateTime.Now;
+            DateTime wnow = RynthClock.Now;
 
             if (wnow < _wandWieldCooldownUntil)
                 return false;
@@ -5671,7 +7906,7 @@ public partial class CombatManager : IDisposable
                 return false;
             }
 
-            if (diagNow) { _lastEquipDiagAt = DateTime.Now; _host.Log($"[EquipDiag] hand clear — UseObject(0x{targetWeaponId:X8} '{weaponObj.Name}') wand equip"); }
+            if (diagNow) { _lastEquipDiagAt = RynthClock.Now; _host.Log($"[EquipDiag] hand clear — UseObject(0x{targetWeaponId:X8} '{weaponObj.Name}') wand equip"); }
             _host.UseFor((uint)targetWeaponId, "Combat", "equip the wand");
             MarkWieldSent(targetWeaponId, inHand);
             _wandPendingWieldId = targetWeaponId;
@@ -5689,28 +7924,30 @@ public partial class CombatManager : IDisposable
         //    mode change on top of an unanswered action. With the pacing on, the mode change waits
         //    for the wield's answer (and once the weapon reads wielded, the wielded branch above
         //    sends it); off, both still go in this tick, as before.
-        if (allowWield && (DateTime.Now - _lastEquipTime).TotalMilliseconds > 2000
+        if (allowWield && (RynthClock.Now - _lastEquipTime).TotalMilliseconds > 2000
             && ClearOffhandFor(targetWeaponId, _curOffhandMode) == OffPrep.Ready   // a shield off before a two-hander / launcher
             && (desiredMode != CombatMode.Missile || PrepareAmmoFor(targetWeaponId) == AmmoPrep.Ready)
             && (_weaponSwapGate == null || _weaponSwapGate.TryBeginSwap("combat-equip")))
         {
-            if (diagNow) { _lastEquipDiagAt = DateTime.Now; _host.Log($"[EquipDiag] wielded=FALSE UseObject(0x{targetWeaponId:X8} '{weaponObj.Name}') — equip attempt"); }
+            if (_peaceSwapFor != targetWeaponId && diagNow) { _lastEquipDiagAt = RynthClock.Now; _host.Log($"[EquipDiag] wielded=FALSE UseObject(0x{targetWeaponId:X8} '{weaponObj.Name}') — equip attempt; wanted for: {weaponSource}"); }
             _host.UseFor((uint)targetWeaponId, "Combat", "equip the weapon");
             MarkWieldSent(targetWeaponId, inHand);
-            _lastEquipTime = DateTime.Now;
+            if (_peaceSwapFor == targetWeaponId)
+                _host.Log($"[EquipDiag] swap (in peace): 0x{(uint)inHand:X8} '{WeaponName(inHand)}' -> 0x{(uint)targetWeaponId:X8} '{weaponObj.Name}' (try {SwapTracker.TriesFor(targetWeaponId)}/{SwapTracker.MaxTries})");
+            _lastEquipTime = RynthClock.Now;
         }
-        if ((DateTime.Now - lastStanceAttempt).TotalMilliseconds > StanceRetryDelayMs())
+        if ((RynthClock.Now - lastStanceAttempt).TotalMilliseconds > StanceRetryDelayMs())
         {
             // A launcher swap: no Missile request until the launcher and its ammo are on (the
             // wielded branch above sends it then). See LauncherSwapHoldsStance.
             if (desiredMode == CombatMode.Missile && LauncherSwapHoldsStance(targetWeaponId))
             {
-                if (diagNow) { _lastEquipDiagAt = DateTime.Now; _host.Log($"[EquipDiag] stance held: 0x{targetWeaponId:X8} '{weaponObj.Name}' or its ammo isn't on yet (mode={CurrentCombatMode})"); }
+                if (diagNow) { _lastEquipDiagAt = RynthClock.Now; _host.Log($"[EquipDiag] stance held: 0x{targetWeaponId:X8} '{weaponObj.Name}' or its ammo isn't on yet (mode={CurrentCombatMode})"); }
             }
             else if (_host.ChangeCombatModeFor(desiredMode, "Combat", "stance"))
             {
-                if (diagNow) { _lastEquipDiagAt = DateTime.Now; _host.Log($"[EquipDiag] wielded=FALSE mode={CurrentCombatMode}→{desiredMode} (weapon=0x{targetWeaponId:X8} '{weaponObj.Name}' src={weaponSource} class={weaponObj.ObjectClass}) — ChangeCombatMode"); }
-                lastStanceAttempt = DateTime.Now;
+                if (diagNow) { _lastEquipDiagAt = RynthClock.Now; _host.Log($"[EquipDiag] wielded=FALSE mode={CurrentCombatMode}→{desiredMode} (weapon=0x{targetWeaponId:X8} '{weaponObj.Name}' src={weaponSource} class={weaponObj.ObjectClass}) — ChangeCombatMode"); }
+                lastStanceAttempt = RynthClock.Now;
                 NoteStanceFlipSent();
             }
         }
@@ -5724,7 +7961,7 @@ public partial class CombatManager : IDisposable
     private bool EnsureHandClearForWand(int wandId, bool diagNow)
     {
         int bowId = FindWieldedNonWandWeapon(wandId);
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         if (bowId != 0 && !_combatDirectWandSwapFailed && IsWieldedLive(bowId))
         {
             if (_combatDirectSwapSince == DateTime.MinValue) _combatDirectSwapSince = now;
@@ -5750,7 +7987,7 @@ public partial class CombatManager : IDisposable
 
         if (IsWieldedLive(bowId))
         {
-            int openPack = OpenPackOverride?.Invoke() ?? WorldObjectCache.FindPackFor(_host, _worldFilter, includeMainPack: true, requireFree: 1);
+            int openPack = OpenPackOverride?.Invoke() ?? WorldObjectCache.FindPackFor(_host, _worldFilter, includeMainPack: true, requireFree: 1, new[] { bowId });
             if (openPack == 0 || _combatBowDequipAttempts >= CombatBowDequipMaxAttempts)
             {
                 // No verified-open pack to receive the bow, or repeated failures — the swap
@@ -5827,7 +8064,7 @@ public partial class CombatManager : IDisposable
 
     public bool EnsureMagicReady()
     {
-        _navMagicWantedUntil = DateTime.Now.AddMilliseconds(2000);
+        _navMagicWantedUntil = RynthClock.Now.AddMilliseconds(2000);
         int wandId = FindWandInItems();
         // No target here: the global off-hand setting. With Offhand None and a shield on, the
         // wand can't be wielded (the server refuses a caster beside it): cast bare-handed.
@@ -5841,10 +8078,10 @@ public partial class CombatManager : IDisposable
             // for good, even in Magic mode, so a Recall waypoint never cast and sat
             // out the whole portal timeout.
             if (CurrentCombatMode == CombatMode.Magic) { ResetStanceFlipBackoff(); return true; }
-            if ((DateTime.Now - lastStanceAttempt).TotalMilliseconds > StanceRetryDelayMs()
+            if ((RynthClock.Now - lastStanceAttempt).TotalMilliseconds > StanceRetryDelayMs()
                 && _host.ChangeCombatModeFor(CombatMode.Magic, "Combat", "stance"))
             {
-                lastStanceAttempt = DateTime.Now;
+                lastStanceAttempt = RynthClock.Now;
                 NoteStanceFlipSent();
             }
             return false;
@@ -5860,10 +8097,10 @@ public partial class CombatManager : IDisposable
         if (alreadyWielded)
         {
             if (CurrentCombatMode == CombatMode.Magic) { ResetWandSwapState(); ResetStanceFlipBackoff(); return true; }
-            if ((DateTime.Now - lastStanceAttempt).TotalMilliseconds > StanceRetryDelayMs()
+            if ((RynthClock.Now - lastStanceAttempt).TotalMilliseconds > StanceRetryDelayMs()
                 && _host.ChangeCombatModeFor(CombatMode.Magic, "Combat", "stance"))
             {
-                lastStanceAttempt = DateTime.Now;
+                lastStanceAttempt = RynthClock.Now;
                 NoteStanceFlipSent();
             }
             return false;
@@ -5886,10 +8123,10 @@ public partial class CombatManager : IDisposable
         }
         if (!EnsureHandClearForWand(wandId, diagNow: true))
             return false;
-        if ((DateTime.Now - _lastEquipTime).TotalMilliseconds > 2000)
+        if ((RynthClock.Now - _lastEquipTime).TotalMilliseconds > 2000)
         {
             _host.UseFor((uint)wandId, "Combat", "equip the wand");
-            _lastEquipTime = DateTime.Now;
+            _lastEquipTime = RynthClock.Now;
         }
         return false;
     }
@@ -5917,6 +8154,76 @@ public partial class CombatManager : IDisposable
     /// Melee (or peace with a melee weapon) is one chest-to-chest ray. Magic stays a straight
     /// line with the dungeon silhouette rays, as before.
     /// </summary>
+    /// <summary>The line-of-sight check is skipped for melee within this (same units as Monster Range).</summary>
+    internal const double MeleeIgnoresLosWithin = 4.0;
+
+    /// <summary>Melee hits across a doorway this far (one inside a building, the other on the step outside); farther,
+    /// across the building's wall, it goes in by a door (the hunt's walk), not at the wall under a window.</summary>
+    internal const double MeleeAcrossDoorwayM = 3.5;
+
+    /// <summary>Melee leaves out a monster more than this above or below the character...</summary>
+    internal const double MeleeMaxRiseM = 3.0;
+    /// <summary>...when it is also this steep from here (rise over run, about 37 degrees): a monster up a ramp
+    /// or a hillside is walked to, one on the floor above or a ledge overhead is not.</summary>
+    internal const double MeleeMaxSlope = 0.75;
+
+    /// <summary>A monster <paramref name="dist"/> m away (3D), <paramref name="dz"/> m above (+) or below (-),
+    /// is out of melee's reach: on another floor, or on a ledge or a roof.</summary>
+    /// <summary>True when one of the two cells is a building's room on an outdoor landblock and the other
+    /// is outside (cells under 0x0100 are the landscape). Two dungeon cells are not: a dungeon has no
+    /// outdoor cells, and a monster round a dungeon corner is still reached through the wall.</summary>
+    internal static bool InsideVersusOutside(uint cellA, uint cellB)
+    {
+        bool aIn = (cellA & 0xFFFF) >= 0x0100, bIn = (cellB & 0xFFFF) >= 0x0100;
+        return aIn != bIn;
+    }
+
+    /// <summary>How long a melee target that took no damage across a building's wall stays off (see JudgePendingCast).</summary>
+    internal const int AcrossWallBlacklistSec = 300;
+
+    private bool AcrossBuildingWall(uint meCell, uint targetId)
+        => meCell != 0 && _host.TryGetObjectPosition(targetId, out uint tc, out _, out _, out _) && tc != 0
+           && InsideVersusOutside(meCell, tc);
+
+    /// <summary>Inside and in another cell, a monster more than this above or below is on another floor. A
+    /// building's floor above can be 3.0 m up: "more than MeleeMaxRiseM" let it through (2026-11-16 17:11, a
+    /// Thread: two monsters 3.0 m up in the next cell were locked and swung at from the floor below).</summary>
+    internal const double OtherFloorRiseM = 2.5;
+
+    /// <summary>
+    /// Both inside (a building's rooms or a dungeon's cells), in different cells, and the monster more than
+    /// OtherFloorRiseM above or below: another floor or a balcony. The slope rule (OutOfMeleeReachUpOrDown)
+    /// lets one 8 m off through as a gentle ramp, and it was locked and chased round in circles under it
+    /// (2026-11-16, a Thread: 5.5 m up in a building). Left to the hunt or the patrol, which walk up the stairs.
+    /// </summary>
+    private bool OtherFloorInside(uint meCell, uint targetId, double dz)
+    {
+        if (!(Math.Abs(dz) > OtherFloorRiseM) || (meCell & 0xFFFF) < 0x0100) return false;
+        return _host.TryGetObjectPosition(targetId, out uint tc, out _, out _, out _) && tc != 0
+               && (tc & 0xFFFF) >= 0x0100 && (tc >> 16) == (meCell >> 16) && tc != meCell;
+    }
+
+    internal static bool OutOfMeleeReachUpOrDown(double dist, double dz)
+    {
+        double rise = Math.Abs(dz);
+        if (!(rise > MeleeMaxRiseM)) return false;
+        double run = Math.Sqrt(Math.Max(0, dist * dist - dz * dz));
+        return rise > run * MeleeMaxSlope;
+    }
+
+    /// <summary>
+    /// This monster gets melee: the attack type says so (Melee, or peace with a melee weapon in hand),
+    /// or the fight's plan picks a melee weapon (a wand still in hand from buffing, about to swap).
+    /// </summary>
+    private bool MeleeIsTheAttackOn(WorldObject target, TargetingFSM.AttackType attackType)
+    {
+        int mode = CurrentCombatMode;
+        if (mode == CombatMode.Melee || attackType == TargetingFSM.AttackType.Melee) return true;
+        if (mode == CombatMode.Missile) return false;
+        int planned = PlanFor(target, GetRuleForTarget(target)).WeaponId;
+        return planned != 0 && _worldFilter[planned]?.ObjectClass == AcObjectClass.MeleeWeapon;
+    }
+
     private TargetingFSM.AttackType DetermineAttackTypeForLOS()
     {
         if (_raycastSystem?.TargetingFSM == null) return TargetingFSM.AttackType.Linear;
@@ -5964,7 +8271,7 @@ public partial class CombatManager : IDisposable
 
     private void LogLosDebug(WorldObject wo, bool blocked, in TargetingFSM.LosDetail det)
     {
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         if (_losDebugLast.TryGetValue(wo.Id, out var last))
         {
             double ms = (now - last.At).TotalMilliseconds;
@@ -5985,6 +8292,37 @@ public partial class CombatManager : IDisposable
             ? $" v={det.Velocity:0.0} rise={det.Arc.Sag:0.00} apex={det.Arc.Apex:0.00} clr={_settings.MissileArcClearance:0.0}{(det.ArcChecked ? "" : " (flat: line only)")}"
             : "";
         _host.Log($"[LOS] 0x{(uint)wo.Id:X8} '{wo.Name}' {verdict} | {det.Type}{(det.Dungeon ? " dungeon" : "")}{arcInfo} | {DescribeTargetPos(wo.Id)}");
+    }
+
+    // The character's Use Fast Missiles option (the second option word), and what the server makes of it.
+    private const uint UseFastMissilesOption = 0x10000;
+    private const float FastMissileFactor = 1.2f;
+    // A weapon without a speed of its own is appraised as 1 (ACE's WeaponProfile) and flown at 20 (DefaultProjectileSpeed).
+    private const float NoSpeedOfItsOwn = 1f, DefaultMissileSpeed = 20f;
+
+    /// <summary>ACE launches a missile at the weapon's MaximumVelocity, a fifth faster with the character's Use Fast
+    /// Missiles option on (a lower arc), so when the client knows it (the weapon has been appraised) it replaces the
+    /// fixed bow / crossbow / atlatl setting.</summary>
+    private void UseWeaponLaunchSpeed(TargetingFSM fsm)
+    {
+        fsm.WeaponSpeedKnown = false;
+        int wid = _equippedWeaponId;
+        if (wid == 0) return;
+        var weapon = _worldFilter[wid];
+        if (weapon == null || weapon.ObjectClass != AcObjectClass.MissileWeapon) return;
+        float speed = (float)_worldFilter.GetDoubleProperty(wid, (uint)DoubleValueKey.MaximumVelocity, 0);
+        if (!(speed > 0f)) return;
+        if (speed <= NoSpeedOfItsOwn) speed = DefaultMissileSpeed;
+        if (_host.TryGetCharacterOptions(out _, out uint options2) && (options2 & UseFastMissilesOption) != 0)
+            speed *= FastMissileFactor;
+        speed = Math.Min(speed, 50f);   // the physics engine's cap: a faster weapon launches at that
+        fsm.WeaponSpeedKnown = true;
+        switch (fsm.DetermineAttackType(CombatMode.Missile, weapon.Name ?? ""))
+        {
+            case TargetingFSM.AttackType.BowArc:      fsm.BowArcVelocity      = speed; break;
+            case TargetingFSM.AttackType.CrossbowArc: fsm.CrossbowArcVelocity = speed; break;
+            case TargetingFSM.AttackType.AtlatlArc:   fsm.AtlatlArcVelocity   = speed; break;
+        }
     }
 
     /// <summary>LOS debug: once per missile weapon, what the client knows of its launch speed.</summary>
@@ -6084,7 +8422,7 @@ public partial class CombatManager : IDisposable
     private bool HoldForPointBlankFacing(double currentDist, bool force = false)
     {
         if (CurrentCombatMode != CombatMode.Missile || !_host.HasTurnToHeading) return false;
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         int tid = activeTargetId;
         if (_pointBlankFacing.Settling(now, tid)) return true;
         if (!TryGetHeadingTo(tid, out double desiredDeg, out double error)) return false;
@@ -6154,7 +8492,7 @@ public partial class CombatManager : IDisposable
             _awaitingCastResolution = false;
             return false;
         }
-        if (DateTime.Now >= _castResolutionDeadline)
+        if (RynthClock.Now >= _castResolutionDeadline)
         {
             _awaitingCastResolution = false;
             return false;
@@ -6173,8 +8511,9 @@ public partial class CombatManager : IDisposable
     private void MarkCombatCastIssued()
     {
         _attackedThisTick = true;   // [CombatLatency]: a debuff or attack cast went out
+        _detourState?.NoteCast();   // a wand detour that casts was worth its swap (DebuffWandDetour)
         _awaitingCastResolution = true;
-        _castResolutionDeadline = DateTime.Now.AddMilliseconds(CAST_RESOLUTION_TIMEOUT_MS);
+        _castResolutionDeadline = RynthClock.Now.AddMilliseconds(CAST_RESOLUTION_TIMEOUT_MS);
         _useDoneSeqAtCast = _host.HasUseDoneSeq ? _host.GetUseDoneSeq() : 0;
     }
 
@@ -6223,10 +8562,26 @@ public partial class CombatManager : IDisposable
         // arrows that arrived via OnCreateObject keep WieldedLocation=0 and
         // never match. The forced refresh adds ~one InqInt call per pack item
         // but is cheap and fixes detection definitively.
+        // A launcher of a known ammo type in hand: only ammo it can shoot counts (2026-11-07). Arrows
+        // left on with a crossbow in hand counted, and a shot went out with nothing it could fire.
+        int lt = LauncherTypeOf(_worldFilter[InHandWeaponId()]);
+        bool any = false;
         foreach (var item in _worldFilter.GetDirectInventory(forceRefresh: true))
-            if (LooksLikeWieldedAmmo(item, playerId)) return true;
-
-        return false;
+        {
+            if (!LooksLikeWieldedAmmo(item, playerId)) continue;
+            if (lt == 0) return true;
+            if (!IsAmmoItem(item))
+            {
+                // In the ammunition slot but nothing else says ammo: its type can't be told, so it counts
+                // as before. A name match in another slot (a shield named for arrows) doesn't.
+                if ((WieldedSlotOf(item) & AmmunitionSlot) != 0) any = true;
+                continue;
+            }
+            // Not returned false at once: a stowed stack whose stale record still names the ammunition
+            // slot must not hide the stack really on.
+            if (MissileAmmo.CanShoot(lt, AmmoTypeOfItem(item))) return true;
+        }
+        return any;
     }
 
     // EquipMask bit for the ammunition slot. Items wielded in this slot are ammo
@@ -6269,15 +8624,16 @@ public partial class CombatManager : IDisposable
             return true;
 
         // A thrown weapon (throwing axe/club, shuriken, javelin, phial) sits in the
-        // missile-weapon slot and is its own ammo. Launchers don't stack; thrown weapons do.
+        // missile-weapon slot and is its own ammo (a server's may be single: MissileAmmo.IsThrown).
         // Without this, a thrown-weapon character never counted as having ammo and combat
         // held its target in the wrong mode forever.
-        if ((loc & MissileWeaponSlot) != 0 && item.ObjectClass == AcObjectClass.MissileWeapon
-            && item.Values(LongValueKey.MaxStackSize, 0) > 1)
+        if ((loc & MissileWeaponSlot) != 0 && IsThrownWeapon(item))
             return true;
 
         // Name-based fallback for items in non-ammo slots that still match
-        // ammo names (rare server-custom configurations).
+        // ammo names (rare server-custom configurations). Never a launcher in hand: one named
+        // for bolts or arrows is not its own ammo.
+        if ((loc & MainHandSlots) != 0 && LauncherTypeOf(item) != 0) return false;
         string n = item.Name;
         if (string.IsNullOrEmpty(n)) return false;
         if (n.Contains("Bundle") || n.Contains("Wrapped")) return false;
@@ -6292,6 +8648,7 @@ public partial class CombatManager : IDisposable
         {
             bool isMissile = CurrentCombatMode == CombatMode.Missile;
             uint targetId  = (uint)activeTargetId;
+            _heldAtWall = false;
 
             // Don't fire in missile mode without ammo — let crafting manager handle it
             if (isMissile && !HasWieldedAmmo())
@@ -6310,6 +8667,8 @@ public partial class CombatManager : IDisposable
                 LastCombatSkipReason = "attack-rebind";
                 return false;
             }
+
+            if (WallStopsAttack(activeTargetId, isMissile ? DetermineAttackTypeForLOS() : TargetingFSM.AttackType.Melee)) return false;
 
             // Power: the monster rule's Attack Power (High / Reckless / Variable / Reckless +
             // Variable), else the global Melee/Missile Power (AttackPowerPlanner.cs).
@@ -6333,15 +8692,20 @@ public partial class CombatManager : IDisposable
                           (recklessTrained ? "" : " (Recklessness untrained: no reckless band)") + $", first attack at {power * 100:0}%");
             }
 
-            int uiHeight = isMissile ? _settings.MissileAttackHeight : _settings.MeleeAttackHeight;
+            // The fixed Attack Height, or the Dirty Fighting rotation's pick (CombatManager.DirtyFighting.cs).
+            int uiHeight = AttackHeightForTarget(isMissile);
             int acHeight = uiHeight switch { 0 => 3, 2 => 1, _ => 2 }; // Low=3, Med=2, High=1
 
             // Native attack: select target, Start fills power bar, End fires the attack.
             // Called each attack cycle — the client handles turn-to-face naturally.
-            if (_settings.UseNativeAttack && _host.HasNativeAttack)
+            // NativeForThisAttack can send one as the regular attack (the setting stays on).
+            if (_settings.UseNativeAttack && _host.HasNativeAttack && NativeForThisAttack(RynthClock.Now))
             {
-                _host.SelectItem(targetId);
+                // Marked as RynthAi's own pick: "Fight the monster I select" follows the player's only.
+                ItemInfo.SelfSelect.SelectAsBot(_host, targetId);
                 _host.NativeAttack(acHeight, power);
+                _lastNativeAttackAt = RynthClock.Now;
+                _nativeQuietAttacks++;
             }
             // Direct attack: raw game action (bypasses client facing)
             else if (isMissile)
@@ -6359,41 +8723,123 @@ public partial class CombatManager : IDisposable
         catch { return false; }
     }
 
+    // ── Native attack: reset after a stance change, fall back when it stalls ──────────
+    // 2026-11-06, DreamWeave (a melee character dual-wielding two Hand Wraps): a buff-wand swap
+    // came 0.5 s after a native attack (BuffPre CancelAttack+StopCompletely, Staff, Magic, casts,
+    // Hand Wraps back, Melee), and from then on the character never swung again: 45 StallWatch
+    // episodes in 37 minutes, native=True, "no hit/miss/kill", facing errors up to 180 degrees,
+    // and the client's attacking flag (the heartbeat's atk=1) never set once. Turning Use Native
+    // Attack off fought at once. The native attack is the client's own pipeline
+    // (ClientCombatSystem): its attack-in-progress flag is cleared only by the server's
+    // AttackDone, and while it is set the client queues every attack instead of sending it. The
+    // client sets it even when it "attacks" in Peace or Magic, where it sends nothing (a power bar
+    // or a queued attack finishing after the stance changed), so no AttackDone ever came: every
+    // native attack after the swap was queued forever. Nothing reached the server, so it never
+    // swung and never turned the character to the mob (in melee the server does the turning, for
+    // both paths). The regular attack is the raw game action: the server swings and its AttackDone
+    // clears the client's flag, which is what turning the setting off did. The engine now clears a
+    // stuck flag itself (ClientCombatHooks, NativeAttackRearm); this side covers an engine without
+    // that and anything else that leaves the client's pipeline stuck:
+    //   * a stance change that came mid-fight (a native attack under NativeResetWindowMs before the
+    //     stance left Melee/Missile): the first swing back goes out as the regular attack. Its
+    //     AttackDone resets the client's attack state, and native carries on from the next swing;
+    //   * the stall watchdog's step 1 re-issue goes out as the regular attack the same way;
+    //   * native attacks with no hit, miss or kill for NativeFallbackMs (NativeFallbackAttacks or
+    //     more, across targets): the regular attack for the rest of this fight (this target),
+    //     native again from the next target. Logged once each way. Use Native Attack itself is
+    //     never changed (only the player changes settings).
+
+    /// <summary>True: this attack goes out native. False: as the regular attack (see above).</summary>
+    private bool NativeForThisAttack(DateTime now)
+    {
+        if (_nativeFallbackTargetId != 0)
+        {
+            if (activeTargetId == _nativeFallbackTargetId) return false;
+            _nativeFallbackTargetId = 0;
+            _nativeQuietSince = DateTime.MinValue;
+            _nativeQuietAttacks = 0;
+            _host.Log($"[Combat] native attack again: a new fight (0x{activeTargetId:X8} '{_worldFilter[activeTargetId]?.Name}')");
+        }
+
+        if (_nativeResetPending)
+        {
+            _nativeResetPending = false;
+            _host.Log($"[Combat] native attack: this swing at 0x{activeTargetId:X8} goes out as the regular attack " +
+                      "(after a stance change mid-fight or a stall re-issue; the server's answer resets the client's attack state)");
+            return false;
+        }
+
+        if (_nativeQuietSince == DateTime.MinValue || (now - _lastNativeAttackAt).TotalMilliseconds > NativeQuietGapMs)
+        {
+            _nativeQuietSince = now;
+            _nativeQuietAttacks = 0;
+        }
+        double quietMs = (now - _nativeQuietSince).TotalMilliseconds;
+        if (_nativeQuietAttacks >= NativeFallbackAttacks && quietMs >= NativeFallbackMs)
+        {
+            _nativeFallbackTargetId = activeTargetId;
+            _host.Log($"[Combat] native attack isn't landing (no hit, miss or kill in {quietMs / 1000:0} s over {_nativeQuietAttacks} attacks); " +
+                      "using the regular attack until the next fight");
+            return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Every combat tick (OnHeartbeat): a stance change out of Melee/Missile that came mid-fight
+    /// (a native attack under <see cref="NativeResetWindowMs"/> before it) makes the first swing
+    /// back the regular attack (see NativeForThisAttack).
+    /// </summary>
+    private void WatchNativeStance()
+    {
+        int mode = CurrentCombatMode;
+        bool attackStance = mode == CombatMode.Melee || mode == CombatMode.Missile;
+        if (attackStance == _nativeStanceSeen) return;
+        _nativeStanceSeen = attackStance;
+        if (attackStance || !_settings.UseNativeAttack || _lastNativeAttackAt == DateTime.MinValue) return;
+        if ((RynthClock.Now - _lastNativeAttackAt).TotalMilliseconds < NativeResetWindowMs)
+            _nativeResetPending = true;
+    }
+
+    /// <summary>Host tests: the native attack has fallen back to the regular one for this fight.</summary>
+    internal bool NativeFallbackActive => _nativeFallbackTargetId != 0;
+    /// <summary>Host tests: the next swing goes out as the regular attack.</summary>
+    internal bool NativeResetPending => _nativeResetPending;
+
     // ══════════════════════════════════════════════════════════════════════════
     //  MAGIC COMBAT SYSTEM
     // ══════════════════════════════════════════════════════════════════════════
 
-    private MonsterRule? GetRuleForTarget(WorldObject? target)
+    internal MonsterRule? GetRuleForTarget(WorldObject? target)
     {
         if (target == null) return null;
 
         string metaState = _settings.CurrentState ?? "Default";
 
-        foreach (var r in _settings.MonsterRules)
-        {
-            if (r.Name.Equals("Default", StringComparison.OrdinalIgnoreCase)) continue;
-
-            bool matches;
-            if (!string.IsNullOrWhiteSpace(r.MatchExpression))
-            {
-                // Expression match: eval first; if expression is true AND name is non-empty, also check name.
-                bool exprTrue = _monsterMatchEval?.Evaluate(r.MatchExpression, target, metaState) ?? false;
-                if (!string.IsNullOrWhiteSpace(r.Name))
-                    matches = exprTrue && target.Name.IndexOf(r.Name, StringComparison.OrdinalIgnoreCase) >= 0;
-                else
-                    matches = exprTrue;
-            }
-            else
-            {
-                matches = !string.IsNullOrWhiteSpace(r.Name) &&
-                          target.Name.IndexOf(r.Name, StringComparison.OrdinalIgnoreCase) >= 0;
-            }
-
-            if (matches) return r;
-        }
-
-        return DefaultMonsterRule();
+        // The most specific rule wins (MonsterRuleMatch): the longest name the monster's name
+        // contains, its expression true when it has one; then a nameless expression rule; else
+        // the DEFAULT row. It was the first match in list order, so a rule for one kind and a
+        // root-name rule for every kind ("Gloom Shadow") won by where each sat (2026-12-08).
+        // An expression with no evaluator is false, as before.
+        var rule = MonsterRuleMatch.Find(_settings.MonsterRules, target.Name, r => r.Name, r => r.MatchExpression,
+            (r, expr) => _monsterMatchEval?.Evaluate(expr, target, metaState) ?? false);
+        return rule ?? DefaultMonsterRule();
     }
+
+    /// <summary>The expression-only rule combat follows for this monster, or null (a name rule or Default covers it).</summary>
+    internal MonsterRule? ExpressionRuleFor(int targetId)
+    {
+        var rule = GetRuleForTarget(_worldFilter[targetId]);
+        return rule != null && MonsterRuleMatch.IsExpressionOnly(rule.Name) ? rule : null;
+    }
+
+    /// <summary>
+    /// The Monsters rule for a monster known only by name (no expression is evaluated: a named rule
+    /// matches by name alone), else the DEFAULT row. Pets and /ra equipfor use it.
+    /// </summary>
+    internal static MonsterRule? RuleForName(List<MonsterRule> rules, string? monsterName) =>
+        MonsterRuleMatch.Find(rules, monsterName, r => r.Name)
+        ?? rules.Find(r => MonsterRuleMatch.IsDefault(r.Name));
 
     /// <summary>The Monsters tab's DEFAULT line (the catch-all rule), or null.</summary>
     private MonsterRule? DefaultMonsterRule() => _settings.MonsterRules.FirstOrDefault(
@@ -6415,8 +8861,21 @@ public partial class CombatManager : IDisposable
     {
         _wallFaceHeld = false;
         _manaCastHeld = false;
+        _heldAtWall = false;
         _scriptHeld = false;
+        _equipGateHeld = false;
         if (_spellManager == null || target == null) return;
+        // The target was dropped earlier this tick (JudgePendingOffensiveCast read an answer: out of range, a
+        // ghost) after Think had picked it up. R-20261201-190034-03c5 (Conquest): the debuff went out at it
+        // anyway, as target 0: the client cast at its own selection ("You must select a suitable target before
+        // casting this spell", "This spell cannot be cast on Corpse of ..."), sent nothing, and combat waited
+        // for a server answer that never came: 7 s, a jump, Peace mode, about 13 s stood still each time.
+        if (activeTargetId == 0) return;
+        if (IsPlayerOrPet != null && IsPlayerOrPet(target.Id))
+        {
+            DropTarget("a player or a player's pet: never fought");
+            return;
+        }
 
         // Hard safety veto: never cast offensive magic at something AC's combat
         // system says is not attackable. AC NPCs/vendors are ItemType=Creature,
@@ -6440,14 +8899,13 @@ public partial class CombatManager : IDisposable
         // didn't execute, which is what collapsed war to Force Bolt I and
         // re-poisoned bufftimers.txt every few seconds.
 
-        // Don't cast while a weapon equip is in progress — the wand may not be registered
-        // as wielded yet. _lastEquipTime is set whenever UseObject is called for a wand swap.
-        if ((DateTime.Now - _lastEquipTime).TotalMilliseconds < 3000)
-        {
-            _host.Log($"[CombatCast] equip-gate: wand equip in progress ({(DateTime.Now - _lastEquipTime).TotalMilliseconds:0}ms < 3000ms), skipping cast");
-            LastCombatSkipReason = "equip-gate"; // D4 record-only
+        // Don't cast while a weapon equip is still settling. _lastEquipTime is set by every wield.
+        // This was a flat 3 s, and each held tick counted as an attack (the next try a whole attack
+        // interval later); now the cast goes once the stance has settled after the wield, at most
+        // the old 3 s (WandSwapRules.EquipCastHoldMs). Combat only gets here with the chosen wand in
+        // hand and the client reading Magic.
+        if (EquipCastHoldsNow())
             return;
-        }
         // Cadence is set in Think before this is called: the previous cast must have resolved
         // (UseDone, IsAwaitingCastResolution), its gesture must be over (CanCastNow), and the
         // Attack Spell Delay must have passed since the last cast at this same target (the first
@@ -6455,7 +8913,7 @@ public partial class CombatManager : IDisposable
 
         if (_waitingForDebuffResult)
         {
-            if ((DateTime.Now - _pendingDebuffCastTime).TotalMilliseconds > DEBUFF_RESULT_TIMEOUT_MS)
+            if ((RynthClock.Now - _pendingDebuffCastTime).TotalMilliseconds > DEBUFF_RESULT_TIMEOUT_MS)
             {
                 NoteDebuffLanded();
                 _waitingForDebuffResult = false;
@@ -6469,52 +8927,39 @@ public partial class CombatManager : IDisposable
 
         if (activeTargetId != _lastDebuffTargetId)
         {
-            _debuffs.NewTarget(DateTime.Now);
+            _debuffs.NewTarget(RynthClock.Now);
             _lastDebuffTargetId = activeTargetId;
         }
 
         var rule = GetRuleForTarget(target);
         string element = GetPreferredElement(target, rule);
 
-        if (rule != null)
+        BeginDebuffPass();   // Debuff every monster in range before attacking: the fight's first cast begins it
+        if (rule != null
+            && NextDebuffFor(activeTargetId, rule, element, RynthClock.Now, out string debuffKey, out int debuffSpellId, out int castTier, out bool renewal))
         {
-            var pendingDebuffs = BuildDebuffList(rule, element);
-            DateTime now = DateTime.Now;
-            foreach (var debuffKey in pendingDebuffs)
-            {
-                if (_debuffs.IsOn(activeTargetId, debuffKey, now)) continue;
-                bool renewal = _debuffs.RenewAt(activeTargetId, debuffKey) != null;
+            if (ManaHoldsCast(debuffSpellId)) return;   // mana reserve: Stamina to Mana first, or regenerate
+            CastDebuffAt(activeTargetId, target.Name, debuffKey, debuffSpellId, castTier, renewal);
+            return;
+        }
 
-                int spellId = 0;
-                int castTier = 0;
-                if (debuffKey.StartsWith("Vuln:"))
-                    spellId = FindBestVulnSpellWithTier(debuffKey.Substring(5), out castTier);
-                else if (debuffKey.StartsWith("Custom:"))
-                    spellId = FindBestCustomDebuffWithTier(debuffKey.Substring(7), out castTier);
-                else
-                    spellId = FindBestDebuffSpellWithTier(debuffKey, out castTier);
+        // Debuff every monster in range before attacking (CombatManager.DebuffPass.cs): the next
+        // monster's debuff instead of the attack, while the pass has one.
+        if (DebuffPassOn && TryDebuffPassCast()) return;
 
-                if (spellId == 0) continue;
-                if (ManaHoldsCast(spellId)) return;   // mana reserve: Stamina to Mana first, or regenerate
+        // Swap to a wand for debuffs: the wand is out for the debuffs only. Nothing else is cast; the
+        // detour sees nothing left and the weapons go back (CombatManager.DebuffWand.cs).
+        if (DetourActive)
+        {
+            LastCombatSkipReason = "debuff-wand-detour"; // D4 record-only
+            return;
+        }
 
-                try
-                {
-                    _host.CastSpellFor((uint)activeTargetId, spellId, "Combat", SpellTableStub.GetById(spellId)?.Name ?? $"spell {spellId}");
-                    MarkCombatCastIssued();
-                    StartCastChatTrace(spellId, activeTargetId);
-                    _lastSpellCast = DateTime.Now;
-                    _lastCastWasRing = false;
-                    _pendingDebuffKey = debuffKey;
-                    _pendingDebuffTargetId = activeTargetId;
-                    _pendingDebuffSpellId = spellId;
-                    _pendingDebuffTier = castTier;
-                    _waitingForDebuffResult = true;
-                    _pendingDebuffCastTime = DateTime.Now;
-                    _host.WriteToChat($"[RynthAi] {(renewal ? "Renewing" : "Casting")}: {debuffKey} (T{castTier}) on {target.Name}", 5);
-                }
-                catch { }
-                return;
-            }
+        // Debuffs only (no attack spells): everything in range has its debuffs, so wait for one to run out.
+        if (DebuffsOnlyNow)
+        {
+            LastCombatSkipReason = "debuffs-only"; // D4 record-only
+            return;
         }
 
         // A rule with no attack shape on means no offensive cast at this monster: a script's choice
@@ -6562,6 +9007,20 @@ public partial class CombatManager : IDisposable
         // A ring or a wall hits several monsters: its damage isn't the fight target's alone.
         bool multiTarget = isRing || castShape == ShapeWall;
         if (offensiveSpellId != 0 && ManaHoldsCast(offensiveSpellId)) return;   // mana reserve
+        // The last cast's answer first, while it is still that cast's: a recast in the tick its
+        // UseDone came in would drop it unread. A second TargetNotAcquired at this target marks it
+        // a ghost and drops it (NoteOffensiveAnswer): then nothing is cast at it (2026-11-15).
+        if (offensiveSpellId != 0)
+        {
+            int castAt = activeTargetId;
+            ObserveOffensiveAnswer();
+            if (activeTargetId != castAt || activeTargetId == 0) return;
+        }
+        if (offensiveSpellId != 0 && WallStopsAttack(activeTargetId, castShape == ShapeArc ? TargetingFSM.AttackType.MagicArc : TargetingFSM.AttackType.Linear))
+        {
+            ForgetArcVerdict();   // an arc judged up to 300 ms ago: the next pick judges it again and gives way
+            return;
+        }
         if (offensiveSpellId != 0)
         {
             LastCombatSkipReason = "cast"; // D4 record-only: offensive cast issued this tick
@@ -6569,16 +9028,26 @@ public partial class CombatManager : IDisposable
             // (id + resolved name + element/tier/target). Diagnostic only.
             _lastOffensiveCastLine = $"offensive id={offensiveSpellId} " +
                       $"'{SpellTableStub.GetById(offensiveSpellId)?.Name}' elem={element} " +
-                      $"shape={ShapeName(castShape)} ring={isRing} warTier={warTier} voidTier={voidTier} target='{target.Name}'";
+                      $"shape={ShapeName(castShape)} ring={isRing}{(isRing ? " untargeted" : "")} warTier={warTier} voidTier={voidTier} target='{target.Name}'";
             _host.Log("[CombatCast] " + _lastOffensiveCastLine);
             try
             {
-                _host.CastSpellFor((uint)activeTargetId, offensiveSpellId, "Combat", SpellTableStub.GetById(offensiveSpellId)?.Name ?? $"spell {offensiveSpellId}");
+                // A ring is cast with no target so the character doesn't turn to face the monster first.
+                uint castTarget = CastTargetFor(isRing, activeTargetId);
+                // Not sent (the engine's main-thread queue full, no trampoline): nothing is marked or counted.
+                // It used to count toward the blacklist and the casts to kill.
+                if (!_host.CastSpellFor(castTarget, offensiveSpellId, "Combat", SpellTableStub.GetById(offensiveSpellId)?.Name ?? $"spell {offensiveSpellId}"))
+                {
+                    _host.Log($"[CombatCast] the engine didn't send spell {offensiveSpellId}: nothing counted, asked again next cycle");
+                    LastCombatSkipReason = "cast-not-sent";
+                    return;
+                }
                 MarkCombatCastIssued();
-                StartCastChatTrace(offensiveSpellId, activeTargetId);
+                StartCastChatTrace(offensiveSpellId, (int)castTarget);
                 SessionAttackCasts++;      // D6: offensive attack-cast tally for the casts-per-kill signal
+                NotePassAttack();          // the debuff pass: an arrival may get the next cast
                 CastsSinceLastKill++;      //     reset in OnKillNotification when a kill lands
-                _lastSpellCast = DateTime.Now;
+                _lastSpellCast = RynthClock.Now;
                 _lastCastWasRing = multiTarget;   // walls too: area casts (2026-10-08)
                 _wallFaceAt = DateTime.MinValue;  // the next wall checks its facing afresh
                 // _offensiveCastThisCycle is NOT set here anymore — a cast
@@ -6587,9 +9056,10 @@ public partial class CombatManager : IDisposable
                 // RecordOffensiveCast trigger moved to the chat-confirmation
                 // path so only chat-confirmed casts queue a judgement.
                 _pendingOffensiveSpellId   = offensiveSpellId;
-                _pendingOffensiveCastAt    = DateTime.Now;
+                _pendingOffensiveCastAt    = RynthClock.Now;
                 _pendingOffensiveTargetId  = activeTargetId;
-                NoteOffensiveSeq();
+                NoteCastSent(activeTargetId);
+                NoteOffensiveSeq(untargeted: isRing);
                 // Environment-impact throttle: follow this cast's projectiles (rings and walls
                 // don't fly at the target, so they aren't judged).
                 if (!multiTarget)
@@ -6643,15 +9113,15 @@ public partial class CombatManager : IDisposable
             bool snapWarm = _spellManager?.IsKnownSnapshotWarm == true;
             // Chat at most every 30 s (it used to go out every attack cycle; sustained chat is
             // the AddTextToScroll crash path). The file log keeps every occurrence.
-            if ((DateTime.Now - _lastNoSpellChatAt).TotalMilliseconds >= NoSpellChatIntervalMs)
+            if ((RynthClock.Now - _lastNoSpellChatAt).TotalMilliseconds >= NoSpellChatIntervalMs)
             {
-                _lastNoSpellChatAt = DateTime.Now;
+                _lastNoSpellChatAt = RynthClock.Now;
                 _host.WriteToChat($"[RynthAi] No spell found: elem={element} warTier={warTier} voidTier={voidTier} snapshotWarm={snapWarm} pid={_playerId}", 2);
             }
             _host.Log($"[CombatCast] no offensive spell: elem={element} warTier={warTier} voidTier={voidTier} snapshotWarm={snapWarm} rule={rule?.Name ?? "null"} target='{target.Name}'" +
                       (_lastShapeArcGaveWay ? " (arc blocked, and no other shape or bolt known: no arc cast into the obstacle)" : ""));
             LastCombatSkipReason = "no-offensive-spell"; // D4 record-only (FindBestShapedSpell==0)
-            _lastSpellCast = DateTime.Now;
+            _lastSpellCast = RynthClock.Now;
         }
     }
 
@@ -6671,6 +9141,16 @@ public partial class CombatManager : IDisposable
         // table went to Slash (listed first), so a fire wand cast Blades (2026-09-30).
         if (target == null) return WeaponPlanner.FallbackOrder[0];
         var plan = PlanFor(target, rule);
+        // A debuff wand detour: the wand in hand is only there for the debuffs, which are for the
+        // fight's weapon (its element's vuln), not the wand's element.
+        if (DetourActive) return plan.Element.Length > 0 ? plan.Element : WeaponPlanner.FallbackOrder[0];
+        // The plan's wand isn't the one in hand (the swap was held: the target is nearly dead, a
+        // swap is resting, the off hand blocks it): the wand in hand casts its own element (owner's
+        // rule, 2026-09-30: "the wand should always cast its element"). The plan's element went
+        // out through the other wand: Acid Blasts from a Frost Sceptre while "not swapping Frost
+        // Sceptre for Acid Staff yet (target at 23% health)" (R-20261029-125901-e22d, Conquest).
+        if (HeldWandElement(plan, rule) is string held)
+            return held;
         if (_autoElemDiagCount < 20)
         {
             _autoElemDiagCount++;
@@ -6684,6 +9164,32 @@ public partial class CombatManager : IDisposable
     /// This character can cast <paramref name="element"/> itself (FindBestShapedSpell falls
     /// back to Fire for anything it can't, so a non-zero result alone doesn't say that).
     /// </summary>
+    // Logged once per (plan wand, wand in hand, element): the cast follows the wand in hand.
+    private (int Plan, int Hand, string Elem) _heldWandElemLogged;
+
+    /// <summary>
+    /// The element of the wand in hand when it isn't the plan's weapon and the character can cast
+    /// that element (null = cast the plan's element). Only a wand: a melee or missile weapon in
+    /// hand doesn't choose the spell. A wand whose element isn't known yet, or isn't castable
+    /// (Nether without Void), leaves the plan's element.
+    /// </summary>
+    private string? HeldWandElement(WeaponPlan plan, MonsterRule? rule)
+    {
+        int hand = InHandWeaponId();
+        if (hand == 0 || plan.WeaponId == 0 || hand == plan.WeaponId) return null;
+        if (_worldFilter[hand] is not WorldObject wo || !IsWandObject(wo)) return null;
+        var c = ListedCandidates().FirstOrDefault(x => x.Id == hand);
+        string elem = c?.Element ?? WeaponElements.Normalize(ElementTracker.Read(hand, wo.Name).Element);
+        if (elem.Length == 0 || elem.Equals(plan.Element, StringComparison.OrdinalIgnoreCase) || !CanCastElement(elem, rule)) return null;
+        var key = (plan.WeaponId, hand, elem);
+        if (key != _heldWandElemLogged)
+        {
+            _heldWandElemLogged = key;
+            _host.Log($"[CombatCast] the plan's wand 0x{(uint)plan.WeaponId:X8} '{WeaponName(plan.WeaponId)}' ({plan.Element}) isn't in hand: casting {elem}, the element of 0x{(uint)hand:X8} '{wo.Name}' in hand");
+        }
+        return elem;
+    }
+
     private bool CanCastElement(string element, MonsterRule? rule)
     {
         if (CanCastOverride != null) return CanCastOverride(element);
@@ -6701,12 +9207,81 @@ public partial class CombatManager : IDisposable
         return FindBestShapedSpell(element, rule, out _) != 0;
     }
 
+    /// <summary>
+    /// The first of the rule's debuffs that isn't on <paramref name="targetId"/> and that this
+    /// character can cast (a debuff with no castable spell is passed over), or false.
+    /// </summary>
+    private bool NextDebuffFor(int targetId, MonsterRule rule, string element, DateTime now,
+        out string key, out int spellId, out int tier, out bool renewal)
+    {
+        foreach (var debuffKey in BuildDebuffList(rule, VulnElementFor(targetId, rule, element)))
+        {
+            if (DebuffIsOn(targetId, debuffKey, now)) continue;
+            int id;
+            int castTier;
+            if (debuffKey.StartsWith("Vuln:"))
+                id = FindBestVulnSpellWithTier(debuffKey.Substring(5), out castTier);
+            else if (debuffKey.StartsWith("Custom:"))
+                id = FindBestCustomDebuffWithTier(debuffKey.Substring(7), out castTier);
+            else if (debuffKey.StartsWith("Void:"))
+                id = FindBestVoidDebuffWithTier(debuffKey.Substring(5), out castTier);
+            else
+                id = FindBestDebuffSpellWithTier(debuffKey, out castTier);
+            if (id == 0) continue;
+            key = debuffKey;
+            spellId = id;
+            tier = castTier;
+            renewal = _debuffs.RenewAt(targetId, debuffKey) != null;
+            return true;
+        }
+        key = ""; spellId = 0; tier = 0; renewal = false;
+        return false;
+    }
+
+    /// <summary>One debuff cast at <paramref name="targetId"/>; its result is read from chat (HandleChatForDebuffs).</summary>
+    private bool CastDebuffAt(int targetId, string targetName, string debuffKey, int spellId, int castTier, bool renewal)
+    {
+        if (targetId == 0) return false;   // target 0 = the client's own selection: never (R-20261201-190034-03c5)
+        if (WallStopsAttack(targetId, TargetingFSM.AttackType.Linear))
+        {
+            // A melee fight's wand out at a monster melee reaches through the wall: back to the weapon.
+            if (_detourFromMelee && targetId == activeTargetId)
+                _detourState?.Abort(RynthClock.Now, "a wall stands between, which no spell passes");
+            return false;
+        }
+        try
+        {
+            // Not sent: no result is waited for. It used to time out as landed, so the monster counted
+            // as debuffed until the renewal.
+            if (!_host.CastSpellFor((uint)targetId, spellId, "Combat", SpellTableStub.GetById(spellId)?.Name ?? $"spell {spellId}"))
+            {
+                _host.Log($"[CombatCast] the engine didn't send the debuff {debuffKey} ({spellId}) at 0x{(uint)targetId:X8}: not counted, asked again next cycle");
+                LastCombatSkipReason = "cast-not-sent";
+                return false;
+            }
+            MarkCombatCastIssued();
+            StartCastChatTrace(spellId, targetId);
+            _lastSpellCast = RynthClock.Now;
+            _lastCastWasRing = false;
+            _pendingDebuffKey = debuffKey;
+            _pendingDebuffTargetId = targetId;
+            _pendingDebuffSpellId = spellId;
+            _pendingDebuffTier = castTier;
+            _pendingDebuffFromPass = false;
+            _waitingForDebuffResult = true;
+            _pendingDebuffCastTime = RynthClock.Now;
+            RoutineChat.Write(_host, _settings.ChatCasting, $"[RynthAi] {(renewal ? "Renewing" : "Casting")}: {debuffKey} (T{castTier}) on {targetName}", 5);
+            return true;
+        }
+        catch { return false; }
+    }
+
     private bool HasPendingDebuffs(MonsterRule rule, string element)
     {
         if (rule == null) return false;
-        DateTime now = DateTime.Now;
-        foreach (var debuffKey in BuildDebuffList(rule, element))
-            if (!_debuffs.IsOn(activeTargetId, debuffKey, now)) return true;
+        DateTime now = RynthClock.Now;
+        foreach (var debuffKey in BuildDebuffList(rule, VulnElementFor(activeTargetId, rule, element)))
+            if (!DebuffIsOn(activeTargetId, debuffKey, now)) return true;
         return false;
     }
 
@@ -6766,17 +9341,43 @@ public partial class CombatManager : IDisposable
         return AttackMagicTrained || !IsWandObject(wo);
     }
 
-    private static List<string> BuildDebuffList(MonsterRule rule, string element)
+    /// <summary>
+    /// The element of the rule's Vuln for this monster: the attack's own; for an attack with no vuln spell (Nether),
+    /// the element the monster takes best that has one. "" = none to cast: an Extra Vuln is chosen, which is then the
+    /// one. Nether used to be skipped without a word, and counted as a debuff still to come for ever (2026-12-22).
+    /// </summary>
+    private string VulnElementFor(int targetId, MonsterRule rule, string element)
+    {
+        if (!rule.Vuln || VulnSpells.ContainsKey(element)) return element;
+        if (!string.IsNullOrEmpty(rule.ExVuln) && !rule.ExVuln.Equals("None", StringComparison.OrdinalIgnoreCase)) return "";
+        return VulnElementFrom(WeaknessFor(_worldFilter[targetId])?.Order);
+    }
+
+    /// <summary>The first element of a ranking (best first) that has a vuln spell; no ranking: the usual fallback order's.</summary>
+    internal static string VulnElementFrom(List<(string Element, double Mult)>? order)
+    {
+        if (order != null)
+            foreach (var (e, mult) in order)
+                if (mult > 0 && VulnSpells.ContainsKey(e)) return e;
+        return WeaponPlanner.FallbackOrder[0];
+    }
+
+    private static List<string> BuildDebuffList(MonsterRule rule, string vulnElement)
     {
         var list = new List<string>();
         if (rule.Imperil)   list.Add("Imperil");
-        if (rule.Vuln)      list.Add("Vuln:" + element);
+        if (rule.Vuln && vulnElement.Length > 0) list.Add("Vuln:" + vulnElement);
         if (!string.IsNullOrEmpty(rule.ExVuln) && !rule.ExVuln.Equals("None", StringComparison.OrdinalIgnoreCase))
             list.Add("Vuln:" + rule.ExVuln);
         if (rule.Fester)    list.Add("Fester");
         if (rule.Yield)     list.Add("Yield");
         if (rule.Broadside) list.Add("Broadside");
         if (rule.GravityWell) list.Add("Gravity");
+        if (rule.Corrosion)        list.Add("Void:Corrosion");
+        if (rule.Corruption)       list.Add("Void:Corruption");
+        if (rule.DestructiveCurse) list.Add("Void:Destructive Curse");
+        if (rule.WeakeningCurse)   list.Add("Void:Weakening Curse");
+        if (rule.FesteringCurse)   list.Add("Void:Festering Curse");
         if (!string.IsNullOrWhiteSpace(rule.CustomDebuffs))
             foreach (string part in rule.CustomDebuffs.Split(new[] { ',', ';', '\n' }, StringSplitOptions.RemoveEmptyEntries))
             {
@@ -6806,6 +9407,24 @@ public partial class CombatManager : IDisposable
         for (int t = Math.Min(maxTier, 7); t >= 1; t--)
         {
             id = TrySpellByName($"{name} {GetRomanNumeral(t)}");
+            if (id != 0) { tier = t; return id; }
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// The best level of a Void debuff the character knows ("Incantation of X", then X VII..I),
+    /// capped by Void Magic alone: a character without it gets 0 and the debuff is passed over.
+    /// </summary>
+    private int FindBestVoidDebuffWithTier(string baseName, out int tier)
+    {
+        tier = 0;
+        if (_spellManager == null) return 0;
+        int maxTier = EffectiveMaxTier(AcSkillType.VoidMagic);
+        if (maxTier >= 8) { int id = TrySpellByName($"Incantation of {baseName}"); if (id != 0) { tier = 8; return id; } }
+        for (int t = Math.Min(maxTier, 7); t >= 1; t--)
+        {
+            int id = TrySpellByName($"{baseName} {GetRomanNumeral(t)}");
             if (id != 0) { tier = t; return id; }
         }
         return 0;
@@ -6870,6 +9489,10 @@ public partial class CombatManager : IDisposable
         // self-poisons.
         if (!_spellManager.TryResolveKnownSpellId(name, out int id)) return 0;
 
+        // Refused by the server for components (SpellManager.MarkNoComponents): the tier loop
+        // drops to the next lower level until it expires or more scarabs or tapers come in.
+        if (_spellManager.LacksComponents(id)) return 0;
+
         // Scarab gate DISABLED (EnablePredictiveComponentGate=false). Field-
         // tested 2026-05-17, pid 15372: it rejected every KNOWN Force Arc
         // tier ("NO-SCARAB" 2724/2723) while the char had the scarab — the
@@ -6897,8 +9520,8 @@ public partial class CombatManager : IDisposable
 
     private void EnsureInventoryNameCache()
     {
-        if ((DateTime.Now - _invNamesBuiltAt).TotalMilliseconds < InvNameCacheMs) return;
-        _invNamesBuiltAt = DateTime.Now;
+        if ((RynthClock.Now - _invNamesBuiltAt).TotalMilliseconds < InvNameCacheMs) return;
+        _invNamesBuiltAt = RynthClock.Now;
         _invNamesLower.Clear();
         _compSkipLogged.Clear();
         foreach (var wo in _worldFilter.GetInventory())
@@ -6906,7 +9529,7 @@ public partial class CombatManager : IDisposable
                 _invNamesLower.Add(wo.Name.ToLowerInvariant());
     }
 
-    private int CountMonstersInRange(double rangeYards)
+    internal int CountMonstersInRange(double rangeYards)
     {
         if (_playerId == 0) return 0;
         int pid = (int)_playerId;
@@ -6914,6 +9537,9 @@ public partial class CombatManager : IDisposable
         foreach (var wo in _worldFilter.GetLandscape())
         {
             if (wo.ObjectClass != AcObjectClass.Monster) continue;
+            // Players and their pets the cache files as monsters (a 2026-12-05 Discord report, a PvP
+            // server): never counted, so a crowd of them doesn't make a ring due, the ring that would hit them.
+            if (wo.Id == pid || (IsPlayerOrPet != null && IsPlayerOrPet(wo.Id))) continue;
             // Only a known-dead monster is skipped. An unknown health (-1) is a living monster we
             // haven't selected: ACE sends health only for the selected target, so skipping those
             // left the count at about 1 and a ring was never due (2026-10-14).
@@ -6988,6 +9614,8 @@ public partial class CombatManager : IDisposable
 
     /// <summary>Tests: the wall-path count instead of the scan (the scan needs a live world).</summary>
     internal Func<int>? WallPathCountOverride { get; set; }
+    /// <summary>Tests: the monsters in ring range instead of the landscape count.</summary>
+    internal Func<int>? RingCountOverride { get; set; }
 
     /// <summary>Monsters (the target included) in a wall's path toward <paramref name="targetId"/>:
     /// ahead of the caster, within <paramref name="rangeYards"/>, and within <see cref="WallHalfWidth"/>
@@ -7203,6 +9831,7 @@ public partial class CombatManager : IDisposable
     /// <summary>"ceiling 2.1 m out", "wall in the straight line": why an arc verdict is blocked.</summary>
     internal static string DescribeArcBlock(in TargetingFSM.LosDetail d)
     {
+        if (d.TerrainBlocked) return $"a hill {d.TerrainAlong:0} m out";
         if (d.LineBlocked) return "wall in the straight line";
         if (d.Arc.OutOfReach) return "out of reach";
         if (d.Arc.Blocked)
@@ -7267,8 +9896,35 @@ public partial class CombatManager : IDisposable
 
         // Ring override: when UseRing is enabled, check if enough monsters are within
         // ring range. If so, upgrade to ring; otherwise keep the base shape (arc/streak/blast/bolt).
-        bool ringDue = rule != null && rule.UseRing && _settings.RingRange > 0
-            && CountMonstersInRange(_settings.RingRange) >= Math.Max(1, _settings.MinRingTargets);
+        bool ringOn = rule != null && rule.UseRing;
+        int ringNear = -1;
+        bool ringDue = false;
+        if (ringOn && _settings.RingRange > 0)
+        {
+            ringNear = RingCountOverride?.Invoke() ?? CountMonstersInRange(_settings.RingRange);
+            ringDue = ringNear >= Math.Max(1, _settings.MinRingTargets);
+        }
+        // Like a wall, a ring is due only when one is known: a caster with Use Ring on and no ring
+        // learned used to cast nothing once a pack came into ring range and stood in the fight
+        // ("No spell found: elem=Nether", #rynth-issues 2026-10-23, DreamWeave). Without one, the
+        // rule's other shape is cast. Void's rings are Clouded Soul / Ring of Skulls (2026-11-01).
+        int ringId = 0;
+        if (ringDue)
+        {
+            ringId = FindRingSpell(element, skill, useVoid);
+            if (ringId == 0)
+            {
+                ringDue = false;
+                // Said for the cast itself only: the element probes (Auto's weakness pick, the
+                // wand-in-hand check) ask every element, and used to report rings of elements
+                // that were never going to be cast.
+                if (arcTargetId != 0) ReportNoRingKnown(element, skill, useVoid);
+            }
+        }
+        // A rule with Ring on that casts no ring says why in the log (2026-11-06: "it doesn't like
+        // to use rings even when set" - nothing said that too few monsters were near).
+        if (ringOn && arcTargetId != 0 && ringId == 0)
+            NoteRingNotCast(rule!, ringNear, ringDue);
 
         // Wall override (Wall Range on): a wall when enough monsters are in its path toward the
         // target and the character knows a wall of this element (none for Nether). Asked only for a
@@ -7295,14 +9951,14 @@ public partial class CombatManager : IDisposable
             return wallId;
         }
 
-        if (!TryGetShapeBase(element, shapeIdx, useVoid, out string baseName, out string? t7, out bool forcedWar)) return 0;
-        if (forcedWar) skill = AcSkillType.WarMagic;
-
         if (shapeIdx == ShapeRing)
         {
-            int ringId = FindBestRingSpell(element, skill);
-            if (ringId != 0) { isRing = true; castShape = ShapeRing; return ringId; }
+            isRing = true; castShape = ShapeRing;
+            return ringId;
         }
+
+        if (!TryGetShapeBase(element, shapeIdx, useVoid, out string baseName, out string? t7, out bool forcedWar)) return 0;
+        if (forcedWar) skill = AcSkillType.WarMagic;
 
         // Strict TYPE adherence: cast ONLY the shape configured in the
         // Monsters tab (Arc/Bolt/Streak/Blast) — plus the ring override handled
@@ -7335,32 +9991,119 @@ public partial class CombatManager : IDisposable
     }
 
     private readonly HashSet<string> _blastFallbackLogged = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _noRingLogged = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The best ring of <paramref name="element"/> the character knows (0 = none): War's lore
+    /// rings, Void's Clouded Soul / Ring of Skulls, else the generic "{ring base} {tier}" of the
+    /// shape table.
+    /// </summary>
+    private int FindRingSpell(string element, AcSkillType skill, bool useVoid)
+    {
+        if (!TryGetShapeBase(element, ShapeRing, useVoid, out string ringBase, out string? ringT7, out bool forcedWar)) return 0;
+        // War has no row for this element (Nether for a caster without Void Magic): its bolts are
+        // Fire's (TryGetShapeBase), and so are its rings. The ring used to be looked up under the
+        // element itself, which has no War ring, so such a caster never rang (2026-11-06).
+        if (forcedWar) { skill = AcSkillType.WarMagic; element = "Fire"; }
+        int id = FindBestRingSpell(element, skill);
+        return id != 0 ? id : FindBestOffensiveSpellId(ringBase, skill, ringT7);
+    }
+
+    /// <summary>
+    /// A ring was due but none of <paramref name="element"/> is known: the file log says so once
+    /// per element, with the reason (the tier, the spellbook not read yet, or the rings tried);
+    /// the chat at most every <see cref="NoSpellChatIntervalMs"/> per element. For the cast
+    /// itself only, never an element probe.
+    /// </summary>
+    private void ReportNoRingKnown(string element, AcSkillType skill, bool useVoid)
+    {
+        string why = RingMissingReason(element, skill, useVoid);
+        if (_noRingLogged.Add(element + (useVoid ? "/void" : "")))
+            _host.Log($"[CombatCast] no {element} ring spell known ({why}): casting the rule's other shape when a ring is due");
+        DateTime nowRing = RynthClock.Now;
+        if (!_ringMissingChatAt.TryGetValue(element, out DateTime lastRing)
+            || (nowRing - lastRing).TotalMilliseconds >= NoSpellChatIntervalMs)
+        {
+            _ringMissingChatAt[element] = nowRing;
+            _host.WriteToChat($"[RynthAi] Ring spell not found for {element} ({why})", 2);
+        }
+    }
+
+    /// <summary>Why no ring of <paramref name="element"/> was found: "War Magic tier 4: rings are
+    /// level 5 and 7", "the spellbook isn't read yet", or "tried: Halo of Frost II, Halo of Frost".</summary>
+    internal string RingMissingReason(string element, AcSkillType skill, bool useVoid)
+    {
+        if (!useVoid && !SpellShapes.ContainsKey(element)) { skill = AcSkillType.WarMagic; element = "Fire"; }
+        string school = skill == AcSkillType.VoidMagic ? "Void Magic" : "War Magic";
+        int tier = EffectiveMaxTier(skill);
+        if (tier < 5) return $"{school} tier {tier}: rings are level 5 and 7";
+        if (_spellManager != null && !_spellManager.IsKnownSnapshotWarm) return "the spellbook isn't read yet";
+        if (skill == AcSkillType.VoidMagic)
+            return $"tried: {string.Join(", ", VoidRingsLevel7)}, {VoidRingLevel5}";
+        if (!RingLoreNames.TryGetValue(element, out string[]? lore) || lore.Length < 2) return "War has no ring of this element";
+        string plain = PlainRings.TryGetValue(element, out string? p) ? ", " + p : "";
+        return tier >= 7 ? $"tried: {lore[1]}, {lore[0]}{plain}" : $"tried: {lore[0]}{plain}; {lore[1]} is level 7";
+    }
+
+    // Why a rule with Ring on cast no ring (2026-11-06): the log says it when the reason changes and
+    // then at most every RingNotCastLogMs per rule and reason, never every attack.
+    internal const double RingNotCastLogMs = 30_000;
+    private readonly Dictionary<string, DateTime> _ringNotCastLoggedAt = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _ringOffLogged = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// A real cast under a rule with Ring on, and no ring this time: Ring Range 0 (rings off, said
+    /// once per rule), or fewer than Min Ring Targets monsters within Ring Range (the count is
+    /// said). A ring that was due but isn't known is <see cref="ReportNoRingKnown"/>'s.
+    /// </summary>
+    private void NoteRingNotCast(MonsterRule rule, int near, bool countMet)
+    {
+        string name = rule.Name ?? "";
+        if (_settings.RingRange <= 0)
+        {
+            if (_ringOffLogged.Add(name))
+                _host.Log($"[CombatCast] rule '{name}' has Ring on, but Ring Range is {_settings.RingRange}: rings are off (Settings > Ring Range)");
+            return;
+        }
+        int need = Math.Max(1, _settings.MinRingTargets);
+        if (countMet || near >= need) return;   // the count was met: no ring known (ReportNoRingKnown)
+        string key = name + "|count";
+        DateTime now = TargetClock();
+        if (_ringNotCastLoggedAt.TryGetValue(key, out DateTime last) && (now - last).TotalMilliseconds < RingNotCastLogMs) return;
+        _ringNotCastLoggedAt[key] = now;
+        _host.Log($"[CombatCast] rule '{name}' has Ring on: no ring yet, {near} monster{(near == 1 ? "" : "s")} within Ring Range " +
+                  $"{_settings.RingRange} and Min Ring Targets is {need} (counted from the character, the target included)");
+    }
 
     private int FindBestRingSpell(string element, AcSkillType skill)
     {
-        // Void Magic doesn't have lore-named rings (Cassius'/Halo/etc. are all War
-        // Magic spells). Returning 0 here makes FindBestShapedSpell fall through to
-        // FindBestOffensiveSpellId(elementShapes[1], skill) where elementShapes comes
-        // from VoidSpellShapes — e.g. "Nether Ring" or "Corrosion Ring" — and the
-        // Void caster gets the right Void ring tier instead of an unknown War spell.
         if (skill == AcSkillType.VoidMagic)
-            return 0;
+            return FindBestVoidRingSpell();
 
         if (!RingLoreNames.TryGetValue(element, out string[]? loreNames) || loreNames.Length < 2) return 0;
 
         int maxTier = EffectiveMaxTier(skill);
 
+        // The rings are level 5 and 7 (SpellData: power 200 and 300): the named one (Cassius' Ring of
+        // Fire, Halo of Frost, ...) and the plain one (Flame Ring, Acid Ring, Force Ring, Lightning Ring)
+        // at 5, the named "II" at 7. The named ring used to wait for tier 6, and the plain ones were
+        // looked for with numerals ("Ring of Fire V"), names no server has: a caster at tier 5 never
+        // got a ring (2026-10-25).
         if (maxTier >= 7)
         {
             int id = TrySpellByName(loreNames[1]); if (id != 0) return id;
             id = TrySpellByName(loreNames[1].Replace("'", "\u2019")); if (id != 0) return id;
             id = TrySpellByName(loreNames[1].Replace("'", "`")); if (id != 0) return id;
         }
-        if (maxTier >= 6)
+        if (maxTier >= 5)
         {
             int id = TrySpellByName(loreNames[0]); if (id != 0) return id;
             id = TrySpellByName(loreNames[0].Replace("'", "\u2019")); if (id != 0) return id;
             id = TrySpellByName(loreNames[0].Replace("'", "`")); if (id != 0) return id;
+            if (PlainRings.TryGetValue(element, out string? plain))
+            {
+                id = TrySpellByName(plain); if (id != 0) return id;
+            }
         }
         if (maxTier >= 8)
         {
@@ -7376,17 +10119,28 @@ public partial class CombatManager : IDisposable
             }
         }
 
-        // Reached from every element probe (CanCastElement inside GetPreferredElement) as well
-        // as the cast itself, several times per attack cycle while a pack stands in ring range:
-        // say it (chat + file log) once per element per NoSpellChatIntervalMs.
-        DateTime nowRing = DateTime.Now;
-        if (!_ringMissingChatAt.TryGetValue(element, out DateTime lastRing)
-            || (nowRing - lastRing).TotalMilliseconds >= NoSpellChatIntervalMs)
-        {
-            _ringMissingChatAt[element] = nowRing;
-            _host.WriteToChat($"[RynthAi] Ring spell not found for {element} (tried: {loreNames[1]}, {loreNames[0]})", 2);
-            _host.Log($"[CombatCast] ring spell not found for {element} (tried: {loreNames[1]}, {loreNames[0]})");
-        }
+        // None known: the cast's caller says why (ReportNoRingKnown). This is reached from every
+        // element probe as well, which used to chat about rings of elements never cast.
+        return 0;
+    }
+
+    // Void Magic's rings (SpellData category 641, ACE's NetherRing): Clouded Soul is level 5 (power
+    // 200), Clouded Soul II and Ring of Skulls II level 7 (power 300). They have lore names only, so
+    // the old "Nether Ring {tier}" lookup never found one and a Void caster never cast a ring
+    // (2026-11-01).
+    private static readonly string[] VoidRingsLevel7 = { "Clouded Soul II", "Ring of Skulls II" };
+    private const string VoidRingLevel5 = "Clouded Soul";
+
+    private int FindBestVoidRingSpell()
+    {
+        int maxTier = EffectiveMaxTier(AcSkillType.VoidMagic);
+        if (maxTier >= 7)
+            foreach (string name in VoidRingsLevel7)
+            {
+                int id = TrySpellByName(name); if (id != 0) return id;
+            }
+        if (maxTier >= 5)
+            return TrySpellByName(VoidRingLevel5);
         return 0;
     }
 

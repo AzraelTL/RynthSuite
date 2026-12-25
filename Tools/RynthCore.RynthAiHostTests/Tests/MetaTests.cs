@@ -46,6 +46,7 @@ internal static class MetaTests
         r.Add("meta: need-to-buff with no buff manager, unknown condition types", NeedToBuffAndUnknown);
         r.Add("meta action: chat commands, /ra, /vt and /mt", ChatCommands);
         r.Add("meta action: the /vt verbs and options the metas use that were missing (2026-10-17)", VtPortedVerbs);
+        r.Add("meta action (12-01 command audit): reverseroute true|false sets the direction, query says it; addnavjump; SwitchWandToDebuff leaves dispel items alone", VtCommandAudit);
         r.Add("meta action: SetMetaState, CallMetaState and ReturnFromCall", CallReturn);
         r.Add("meta action: All runs every child in order", AllAction);
         r.Add("meta action: embedded nav route", EmbeddedNav);
@@ -675,7 +676,8 @@ internal static class MetaTests
         }
         FakeHost.NotAttackable.Add(crier);
         var host = FakeHost.Create();
-        // The lurker never got a health update (untracked); the dead one reads 0.
+        // The lurker never got a health update (untracked: ACE sends health only once a monster is selected,
+        // appraised or hit, so most monsters nearby have none); the dead one reads 0.
         var cache = FakeHost.MakeCache(host, Player, new[] { drudge, farDrudge, crier, dead, lurker },
             new Dictionary<uint, float> { [drudge] = 1f, [farDrudge] = 0.5f, [crier] = 1f, [dead] = 0f });
         var rig = new Rig(host, Player);
@@ -684,23 +686,30 @@ internal static class MetaTests
         rig.S.MonsterRules.Add(new MonsterRule { Name = "^Drudge" });
 
         Check.True(rig.Holds(C.MonsterNameCountWithinDistance, "Drudge,20,1"), "one drudge within 20");
-        Check.False(rig.Holds(C.MonsterNameCountWithinDistance, "Drudge,20,2"), "dead and untracked ones do not count");
-        Check.True(rig.Holds(C.MonsterNameCountWithinDistance, "drudge,100,2"), "two within 100 (ignores case, inclusive)");
-        Check.False(rig.Holds(C.MonsterNameCountWithinDistance, "Drudge,99.9,2"), "the far one is at 100");
+        Check.True(rig.Holds(C.MonsterNameCountWithinDistance, "Drudge,20,2"), "the untracked lurker counts (R-20261119-123029-4bd1)");
+        Check.False(rig.Holds(C.MonsterNameCountWithinDistance, "Drudge,20,3"), "the dead one does not");
+        Check.True(rig.Holds(C.MonsterNameCountWithinDistance, "drudge,100,3"), "three within 100 (ignores case, inclusive)");
+        Check.False(rig.Holds(C.MonsterNameCountWithinDistance, "Drudge,99.9,3"), "the far one is at 100");
         Check.False(rig.Holds(C.MonsterNameCountWithinDistance, "Crier,20,1"), "not attackable");
         Check.False(rig.Holds(C.MonsterNameCountWithinDistance, "Drudge,x,1"), "bad distance");
         Check.False(rig.Holds(C.MonsterNameCountWithinDistance, "Drudge,20"), "missing count");
         Check.False(rig.Holds(C.MonsterNameCountWithinDistance, "(,20,1"), "bad regex");
         Check.True(rig.Holds(C.MonsterNameCountWithinDistance, "Drudge,20,0"), "at least 0 always holds");
 
-        Check.True(rig.Holds(C.NoMonstersWithinDistance, "9"), "none within 9 (crier, dead, untracked skipped)");
+        Check.True(rig.Holds(C.NoMonstersWithinDistance, "4"), "none within 4 (the crier at 1 is not attackable)");
+        Check.False(rig.Holds(C.NoMonstersWithinDistance, "5"), "the untracked lurker at 5 is a monster (the dead one there is not)");
         Check.False(rig.Holds(C.NoMonstersWithinDistance, "10"), "the drudge at 10");
+        // A ghost (combat's GhostTracker: the server no longer has it) is left out, like the combat scan leaves it.
+        rig.M.SetGhostCheck(id => id == unchecked((int)lurker));
+        Check.True(rig.Holds(C.NoMonstersWithinDistance, "9"), "the lurker is a ghost: none within 9");
+        Check.False(rig.Holds(C.MonsterNameCountWithinDistance, "Drudge,20,2"), "a ghost is not counted by name either");
+        rig.M.SetGhostCheck(null);
         Check.False(rig.Holds(C.NoMonstersWithinDistance, ""), "empty means 20");
         Check.False(rig.Holds(C.NoMonstersWithinDistance, "0"), "0 means 20");
         Check.False(rig.Holds(C.NoMonstersWithinDistance, "junk"), "junk means 20");
 
-        // Priority counts use the Monsters list (Default excluded) and, unlike the two above,
-        // do count a monster that never had a health update.
+        // Priority counts use the Monsters list (Default excluded) and, like the two above,
+        // count a monster that never had a health update.
         Check.True(rig.Holds(C.MonsterPriorityCountWithinDistance, "2,20"), "drudge + untracked lurker");
         Check.False(rig.Holds(C.MonsterPriorityCountWithinDistance, "3,20"), "not three within 20");
         Check.True(rig.Holds(C.MonsterPriorityCountWithinDistance, "3,100"), "three within 100");
@@ -830,7 +839,15 @@ internal static class MetaTests
         Check.False(rig.Holds(C.BurdenPercentage_GE, "151"), "not 151%");
         Check.False(rig.Holds(C.BurdenPercentage_GE, "heavy"), "non-numeric");
         FakeHost.Ints[(Player, 96)] = 0;
-        Check.False(rig.Holds(C.BurdenPercentage_GE, "0"), "capacity 0");
+        Check.False(rig.Holds(C.BurdenPercentage_GE, "0"), "capacity 0, no Strength");
+        // No property 96 (the usual client, R-20261217-040940-ddcb): capacity from Strength and augs.
+        FakeHost.Ints.Remove((Player, 96));
+        FakeHost.Attributes[(Player, 1u, 0)] = 10;                 // 1,500 capacity
+        Check.True(rig.Holds(C.BurdenPercentage_GE, "100"), "no property 96: 1,500 of Strength 10 x 150 = 100%");
+        Check.False(rig.Holds(C.BurdenPercentage_GE, "101"), "no property 96: not 101%");
+        FakeHost.Ints[(Player, 230)] = 1;                       // + 300 capacity
+        Check.True(rig.Holds(C.BurdenPercentage_GE, "83"), "one carry aug: 1,500 of 1,800 = 83%");
+        Check.False(rig.Holds(C.BurdenPercentage_GE, "84"), "one carry aug: not 84%");
         Check.False(new Rig(FakeHost.Create()).Holds(C.BurdenPercentage_GE, "0"), "no player id");
     }
 
@@ -916,6 +933,43 @@ internal static class MetaTests
         Check.Eq(reversed.S.ActiveNavIndex, 2, "index mirrored");
     }
 
+    // 2026-12-01 command audit (every command a meta sends must work, or metas break): commands taken
+    // but done wrong. reverseroute flipped on every call whatever its true/false; addnavjump wasn't known;
+    // SwitchWandToDebuff switched dispel items on.
+    private static void VtCommandAudit()
+    {
+        FakeHost.Reset();
+        var rig = new Rig(FakeHost.Create(), Player);
+        rig.S.CurrentRoute = NavRouteParser.LoadFromLines(NavLines(2,
+            (0, 1, 1, NoTrailer), (0, 2, 2, NoTrailer), (0, 3, 3, NoTrailer)));
+        rig.S.ActiveNavIndex = 0;
+        RunAction(rig, A.ChatCommand, "/vt reverseroute true");
+        Check.Near(rig.S.CurrentRoute.Points[0].EW, 3, 1e-9, "true: reversed");
+        RunAction(rig, A.ChatCommand, "/vt reverseroute true");
+        Check.Near(rig.S.CurrentRoute.Points[0].EW, 3, 1e-9, "true again (each state entry): still reversed, not flipped back");
+        Check.True(rig.M.RouteReversed, "it knows it is reversed");
+        RunAction(rig, A.ChatCommand, "/vt reverseroute false");
+        Check.Near(rig.S.CurrentRoute.Points[0].EW, 1, 1e-9, "false: the file's own order");
+        RunAction(rig, A.ChatCommand, "/vt reverseroute false");
+        Check.Near(rig.S.CurrentRoute.Points[0].EW, 1, 1e-9, "false again: unchanged");
+        RunAction(rig, A.ChatCommand, "/vt reverseroute");
+        Check.Near(rig.S.CurrentRoute.Points[0].EW, 3, 1e-9, "no argument: the other way");
+        Check.True(rig.M.TryHandleVtCommand("/vt reverseroutequery"), "reverseroutequery is taken");
+        rig.S.CurrentRoute = NavRouteParser.LoadFromLines(NavLines(2, (0, 5, 5, NoTrailer), (0, 6, 6, NoTrailer)));
+        Check.False(rig.M.RouteReversed, "a route newly loaded is in its own order");
+        RunAction(rig, A.ChatCommand, "/vt reverseroute false");
+        Check.Near(rig.S.CurrentRoute.Points[0].EW, 5, 1e-9, "false on the new route: left as it is");
+
+        RunAction(rig, A.ChatCommand, "/vt addnavjump 270 true 650");
+        Check.True(rig.Ra.Contains("/ra nav addjump 650 shift heading 270"), "/vt addnavjump -> /ra nav addjump with the heading: " + string.Join(" | ", rig.Ra));
+        RunAction(rig, A.ChatCommand, "/vt addnavjump 90 false 2000");
+        Check.True(rig.Ra.Contains("/ra nav addjump 1000 heading 90"), "held 1000 ms at most, no shift");
+
+        rig.S.UseDispelItems = false;
+        RunAction(rig, A.ChatCommand, "/vt opt set SwitchWandToDebuff true");
+        Check.False(rig.S.UseDispelItems, "SwitchWandToDebuff no longer turns dispel items on");
+    }
+
     // /vt verbs and options found in ub-IT and the metas on disk (universalremote.met, SASocietyTasks.met,
     // FoundryIzexi.met, DerethExploration (1).met) that RynthAi didn't handle.
     private static void VtPortedVerbs()
@@ -988,9 +1042,7 @@ internal static class MetaTests
         RunAction(rig, A.ChatCommand, "/vt opt set lootallcorpses false");
         Check.Eq(rig.S.LootOwnership, 0, "lootallcorpses false -> my kills");
         RunAction(rig, A.ChatCommand, "/vt opt set usearcs 3");
-        Check.True(rig.S.UseArcs, "usearcs 3 -> on");
-        RunAction(rig, A.ChatCommand, "/vt opt set usearcs 0");
-        Check.False(rig.S.UseArcs, "usearcs 0 -> off");
+        RunAction(rig, A.ChatCommand, "/vt opt set usearcs 0");   // taken, and nothing to turn off (LosWallTests)
         RunAction(rig, A.ChatCommand, "/vt opt set minimumhealkitsuccesschance 55");
         Check.Eq(rig.S.KitMinSuccessPct, 55, "minimumhealkitsuccesschance 55 %");
         RunAction(rig, A.ChatCommand, "/vt opt set minimumhealkitsuccesschance 0.8");

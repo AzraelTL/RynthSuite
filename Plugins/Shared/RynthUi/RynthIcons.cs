@@ -21,6 +21,7 @@ internal static class RynthIcons
     public const string ArrowRight = "\uE06C";
     public const string ArrowSquareIn = "\uE5DC";
     public const string ArrowSquareOut = "\uE5DE";
+    public const string ArrowUUpLeft = "\uE08A";
     public const string ArrowUp = "\uE08E";
     public const string ArrowsClockwise = "\uE094";
     public const string ArrowsInLineVertical = "\uE532";
@@ -40,6 +41,7 @@ internal static class RynthIcons
     public const string ChartLineUp = "\uE156";
     public const string ChatCircleText = "\uE16E";
     public const string Check = "\uE182";
+    public const string CheckCircle = "\uE184";
     public const string CheckSquare = "\uE186";
     public const string ClipboardText = "\uE198";
     public const string ClockCounterClockwise = "\uE1A0";
@@ -60,6 +62,7 @@ internal static class RynthIcons
     public const string Fire = "\uE242";
     public const string Flask = "\uE79E";
     public const string FloppyDisk = "\uE248";
+    public const string FolderOpen = "\uE256";
     public const string Footprints = "\uEA88";
     public const string Funnel = "\uE266";
     public const string Gear = "\uE270";
@@ -87,10 +90,13 @@ internal static class RynthIcons
     public const string MapTrifold = "\uE31A";
     public const string Minus = "\uE32A";
     public const string Monitor = "\uE32E";
+    public const string Moon = "\uE330";
     public const string NavigationArrow = "\uEADE";
     public const string Package = "\uE390";
     public const string Path = "\uE39C";
+    public const string Pause = "\uE39E";
     public const string PencilSimple = "\uE3B4";
+    public const string PersonSimpleRun = "\uE730";
     public const string Play = "\uE3D0";
     public const string Plus = "\uE3D4";
     public const string PushPin = "\uE3E2";
@@ -99,6 +105,7 @@ internal static class RynthIcons
     public const string Ruler = "\uE6B8";
     public const string Scales = "\uE750";
     public const string Scissors = "\uEAE0";
+    public const string Scroll = "\uEB7A";
     public const string Shield = "\uE40A";
     public const string ShieldSlash = "\uE410";
     public const string ShieldWarning = "\uE412";
@@ -128,4 +135,5 @@ internal static class RynthIcons
     public const string Warning = "\uE4E0";
     public const string Wrench = "\uE5D4";
     public const string X = "\uE4F6";
+    public const string XCircle = "\uE4F8";
 }

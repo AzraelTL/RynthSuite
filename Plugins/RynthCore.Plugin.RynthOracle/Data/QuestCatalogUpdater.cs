@@ -25,6 +25,9 @@ internal sealed class QuestCatalogUpdater
 
     public bool Running => _task is { IsCompleted: false };
 
+    /// <summary>A day or more since the last check started.</summary>
+    public static bool Due(DateTime nowUtc, DateTime lastCheckUtc) => nowUtc - lastCheckUtc >= Interval;
+
     /// <summary>Starts a check unless one is running. Pump thread.</summary>
     public void Start()
     {

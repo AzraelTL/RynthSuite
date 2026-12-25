@@ -16,6 +16,8 @@ internal sealed class WeaponElementTracker
     private readonly RynthCoreHost _host;
     private readonly Func<DateTime> _now;
     private readonly Dictionary<int, int> _requests = new();
+    // Weapons Pump was given that weren't identified yet: their appraisal is due.
+    private readonly HashSet<int> _due = new();
     private int _inFlightId;
     private DateTime _inFlightAt = DateTime.MinValue;
     private DateTime _lastRequestAt = DateTime.MinValue;
@@ -29,7 +31,7 @@ internal sealed class WeaponElementTracker
     public WeaponElementTracker(RynthCoreHost host, Func<DateTime>? now = null)
     {
         _host = host;
-        _now = now ?? (() => DateTime.Now);
+        _now = now ?? (() => RynthClock.Now);
     }
 
     /// <summary>What is known about <paramref name="id"/>'s element right now.</summary>
@@ -56,12 +58,31 @@ internal sealed class WeaponElementTracker
     }
 
     /// <summary>
+    /// True while <paramref name="id"/> is queued for its appraisal (given to <see cref="Pump"/>) and it
+    /// hasn't come: its wield requirements come with the appraisal, so until then they aren't known.
+    /// False once it is in, once its identifies are spent (the server's answer to a wield decides then),
+    /// for a weapon never queued, or with no RequestId.
+    /// </summary>
+    public bool AwaitingAppraisal(int id)
+    {
+        if (id == 0 || !_host.HasRequestId || !_due.Contains(id)) return false;
+        if (IsIdentified(id)) { _due.Remove(id); return false; }
+        if (_inFlightId == id && (_now() - _inFlightAt).TotalMilliseconds < RequestTimeoutMs) return true;   // the last ask's answer may still come
+        return !_requests.TryGetValue(id, out int n) || n < MaxRequestsPerItem;
+    }
+
+    /// <summary>
     /// Sends at most one identify, for the first of <paramref name="ids"/> that isn't identified
     /// yet. Call it every few hundred milliseconds; it paces itself. Returns the id asked for (0 = none).
     /// </summary>
     public int Pump(IEnumerable<int> ids)
     {
         if (!_host.HasRequestId) return 0;
+        foreach (int id in ids)
+        {
+            if (id == 0) continue;
+            if (IsIdentified(id)) _due.Remove(id); else _due.Add(id);
+        }
         DateTime now = _now();
         if (_inFlightId != 0)
         {
@@ -91,6 +112,7 @@ internal sealed class WeaponElementTracker
     public void Reset()
     {
         _requests.Clear();
+        _due.Clear();
         _inFlightId = 0;
     }
 

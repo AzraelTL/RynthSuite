@@ -62,7 +62,7 @@ public partial class BuffManager
             return;
         }
         ApplyBuffProfile(profile);
-        _host.WriteToChat($"[RynthAi] Buffing: profile '{profile.Name}' ({ActiveBuffProfileCount} spell(s)).", 5);
+        RoutineChat.Write(_host, _settings.ChatStatus, $"[RynthAi] Buff profile: {profile.Name} ({ActiveBuffProfileCount} spells)", 5);
     }
 
     /// <summary>Uses <paramref name="profile"/>'s enabled entries as the buff list (tests call this directly).</summary>
@@ -70,16 +70,26 @@ public partial class BuffManager
     {
         _profileByKey.Clear();
         var keys = new List<string>(profile.Entries.Count);
+        var notBuffs = new List<string>();
         foreach (var e in profile.Entries)
         {
             if (!e.Enabled || string.IsNullOrWhiteSpace(e.Key)) continue;
             // One cast per base name: two tiers of the same line would fight over one family.
             if (_profileByKey.ContainsKey(e.Key)) continue;
+            // A heal, a transfer or a dispel never stays on: as a "buff" it would be cast on every
+            // pass. A debuff is no buff. Buffing never casts one (IsLastingBuff); the vitals do the heals.
+            if (e.SpellId != 0 && !IsLastingBuff(e.SpellId))
+            {
+                notBuffs.Add(e.Name);
+                continue;
+            }
             _profileByKey[e.Key] = e;
             keys.Add(e.Key);
         }
         _profileKeys = keys;
         ActiveBuffProfileName = profile.Name;
+        if (notBuffs.Count > 0)
+            _host.Log($"[RynthAi] Buff profile '{profile.Name}': left out {string.Join(", ", notBuffs)} (a heal, dispel or debuff, not a buff: the vitals do heals).");
     }
 
     private void ClearBuffProfile(string chatLine)
@@ -101,7 +111,7 @@ public partial class BuffManager
 
     /// <summary>Casting skill for a buff: the catalog school for profile spells, else by name.</summary>
     internal AcSkillType SkillFor(string baseName) =>
-        _profileByKey.TryGetValue(baseName, out var e) && e.School.Length > 0
+        (_profileByKey.TryGetValue(baseName, out var e) || _extraByKey.TryGetValue(baseName, out e)) && e.School.Length > 0
             ? SpellCatalog.SkillForSchool(e.School)
             : SkillForBuff(baseName);
 
@@ -112,18 +122,21 @@ public partial class BuffManager
     /// </summary>
     private int ResolveProfileFallback(string baseName, AcSkillType skill)
     {
-        if (!_profileByKey.TryGetValue(baseName, out var entry) || !_spellManager.IsKnownSnapshotWarm) return 0;
+        if (!(_profileByKey.TryGetValue(baseName, out var entry) || _extraByKey.TryGetValue(baseName, out entry))
+            || !_spellManager.IsKnownSnapshotWarm) return 0;
 
         int maxTier = _spellManager.GetHighestBuffSpellTier(skill);
         SpellCatalogEntry? best = null;
         foreach (var c in SpellCatalog.Family(entry.FamilyId))
         {
-            if (!c.IsBuff || c.Level > maxTier || !_spellManager.IsKnownSpellId(c.Id)) continue;
+            // Fellowship versions are Use fellowship buffs in a fellowship's to pick (FellowshipVersion), not the profile's.
+            if (!c.IsBuff || c.Level > maxTier || !_spellManager.IsKnownSpellId(c.Id) || IsFellowshipSpell(c)) continue;
+            if (LevelLacksComponents(c.Id)) continue;   // refused by the server for components: a lower level
             if (best == null || Rank(c) > Rank(best)) best = c;
         }
         if (best != null) return best.Id;
         // Family unknown to the catalog: the exact spell picked in the Spells window.
-        return entry.SpellId != 0 && _spellManager.IsKnownSpellId(entry.SpellId) ? entry.SpellId : 0;
+        return entry.SpellId != 0 && _spellManager.IsKnownSpellId(entry.SpellId) && !LevelLacksComponents(entry.SpellId) ? entry.SpellId : 0;
 
         static long Rank(SpellCatalogEntry c) =>
             (long)c.Level * 1_000_000 + (c.IsSelf || c.IsItemTarget ? 100_000 : 0) + c.Power;

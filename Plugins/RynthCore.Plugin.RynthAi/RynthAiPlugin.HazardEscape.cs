@@ -38,7 +38,7 @@ public sealed partial class RynthAiPlugin
     private const long HazardBeforeHitMs = 750;
 
     private static readonly Regex HotspotDamageRx = new(
-        @"^You suffer (\d+) (?:points of )?damage from (?:the )?([A-Za-z][A-Za-z ]*?)[.!]*$",
+        @"^You suffer (\d[\d,.]*[KMBT]?) (?:points of )?damage from (?:the )?([A-Za-z][A-Za-z ]*?)[.!]*$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     private readonly (long At, uint Cell, float X, float Y)[] _hazardTrail = new (long, uint, float, float)[HazardTrailSize];
@@ -73,7 +73,7 @@ public sealed partial class RynthAiPlugin
         source = "";
         if (string.IsNullOrEmpty(text)) return false;
         Match m = HotspotDamageRx.Match(text.Trim());
-        if (!m.Success || !int.TryParse(m.Groups[1].Value, out amount)) return false;
+        if (!m.Success || !RynthCore.Plugin.Shared.CombatText.TryParseAmount(m.Groups[1].ValueSpan, out amount)) return false;
         source = m.Groups[2].Value.Trim().ToLowerInvariant();
         return true;
     }

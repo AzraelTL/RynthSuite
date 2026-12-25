@@ -18,7 +18,11 @@ public static unsafe class PluginExports
     // "RynthAi.Activity" v1 for RynthSort (what the bot is doing, so pack moves stay out of its way),
     // "RynthAi.Combat" v1 for RynthLua (a script choosing attack and heal spells, Shared/RynthAiCombatApi.cs),
     // "RynthAi.Hub" v1 for RynthILT (the Mini Remote hosting its ILT tabs, /myquests, spell names, loot
-    // matching, the .usd importer, session stats; Shared/RynthAiHubApi.cs, HubInterface.cs).
+    // matching, the .usd importer, session stats; Shared/RynthAiHubApi.cs, HubInterface.cs),
+    // "RynthAi.Yield" v1 for RynthDefective (the player's key press goes before RynthAi's next action;
+    // Shared/RynthAiYieldApi.cs, YieldInterface.cs),
+    // "RynthAi.Routes" v1 for a plugin that has RynthAi make dungeon routes (/ra dunroute, dunpatrol-save;
+    // JSON in and out, Shared/RynthAiRoutesApi.cs, RoutesInterface.cs).
     // Fixed signature: void* (const char* iface, uint version).
     [UnmanagedCallersOnly(EntryPoint = "RynthPluginQueryInterface", CallConvs = new[] { typeof(CallConvCdecl) })]
     private static IntPtr QueryInterface(IntPtr ifaceAnsi, uint version)
@@ -30,6 +34,8 @@ public static unsafe class PluginExports
             if (table == IntPtr.Zero) table = StatusInterface.Query(iface, version);
             if (table == IntPtr.Zero) table = ActivityInterface.Query(iface, version);
             if (table == IntPtr.Zero) table = HubInterface.Query(iface, version);
+            if (table == IntPtr.Zero) table = YieldInterface.Query(iface, version);
+            if (table == IntPtr.Zero) table = RoutesInterface.Query(iface, version);
             return table != IntPtr.Zero ? table : CombatHookInterface.Query(iface, version);
         }
         catch
@@ -53,6 +59,10 @@ public static unsafe class PluginExports
         catch (Exception ex) { LogShutdownError(plugin, "StatusInterface.Release", ex); }
         try { ActivityInterface.Release(); }
         catch (Exception ex) { LogShutdownError(plugin, "ActivityInterface.Release", ex); }
+        try { YieldInterface.Release(); }
+        catch (Exception ex) { LogShutdownError(plugin, "YieldInterface.Release", ex); }
+        try { RoutesInterface.Release(); }
+        catch (Exception ex) { LogShutdownError(plugin, "RoutesInterface.Release", ex); }
         try { HubInterface.Release(); }   // Version 0; the table stays (RynthILT's render thread may hold it)
         catch (Exception ex) { LogShutdownError(plugin, "HubInterface.Release", ex); }
         try { CombatHookInterface.Shutdown(); }   // the hook goes native at once (RynthLua re-claims after a reload)
@@ -140,7 +150,8 @@ public static unsafe class PluginExports
         {
             if (surface == null) return 0;
             ReadOnlySpan<byte> name = MemoryMarshal.CreateReadOnlySpanFromNullTerminated(surface);
-            if (name.EndsWith(":popout"u8)) name = name[..^":popout"u8.Length];
+            bool popped = name.EndsWith(":popout"u8);
+            if (popped) name = name[..^":popout"u8.Length];
             var plugin = Runtime.Plugin;
             if (plugin == null) return 0;
             System.Numerics.Vector2 want;
@@ -148,6 +159,78 @@ public static unsafe class PluginExports
             if (name.SequenceEqual("miniremote-host"u8))
             {
                 return plugin.MarkEngineMiniRemote() ? 1 : 0;
+            }
+            else if (name.SequenceEqual("window:dashboard"u8))
+            {
+                // RynthAi's own dashboard window (RynthAiPlugin.Dashboard.cs): 1 drawn, 0 not ready, -2 failed.
+                int drawn = plugin.RenderDashboard(popped, out want);
+                if (drawn != 1) return drawn;
+            }
+            else if (name.SequenceEqual("window:timedcommands"u8))
+            {
+                // The Timed Commands window (RynthAiPlugin.TimedCommands.cs): 1 drawn, 0 not ready, -2 failed.
+                int drawn = plugin.RenderTimedCommands(popped, out want);
+                if (drawn != 1) return drawn;
+            }
+            else if (name.SequenceEqual("window:daynight"u8))
+            {
+                // The Day/Night timer (RynthAiPlugin.DayNight.cs, was RynthDefective's): 1 drawn, 0 not ready, -2 failed.
+                int drawn = plugin.RenderDayNight(out want);
+                if (drawn != 1) return drawn;
+            }
+            else if (name.SequenceEqual("window:commandbuttons"u8))
+            {
+                // The Command Buttons window (RynthAiPlugin.CommandButtons.cs): 1 drawn, 0 not ready, -2 failed.
+                int drawn = plugin.RenderCommandButtons(popped, out want);
+                if (drawn != 1) return drawn;
+            }
+            else if (name.SequenceEqual("window:monsterstats"u8))
+            {
+                // The Monster Stats window (RynthAiPlugin.MonsterStats.cs): 1 drawn, 0 not ready, -2 failed.
+                int drawn = plugin.RenderMonsterStats(popped, out want);
+                if (drawn != 1) return drawn;
+            }
+            else if (name.SequenceEqual("window:activegear"u8))
+            {
+                // The Active Gear window (RynthAiPlugin.ActiveGear.cs): 1 drawn, 0 not ready, -2 failed.
+                int drawn = plugin.RenderActiveGear(popped, out want);
+                if (drawn != 1) return drawn;
+            }
+            else if (name.SequenceEqual("window:tradeshop"u8))
+            {
+                // The Trade Shop window (RynthAiPlugin.TradeShop.cs): 1 drawn, 0 not ready, -2 failed.
+                int drawn = plugin.RenderTradeShop(popped, out want);
+                if (drawn != 1) return drawn;
+            }
+            else if (name.SequenceEqual("window:meta"u8))
+            {
+                // The Meta window (RynthAiPlugin.Editors.cs, the engine's until 2026-12-10): 1 drawn, 0 not ready, -2 failed.
+                int drawn = plugin.RenderMetaEditor(popped, out want);
+                if (drawn != 1) return drawn;
+            }
+            else if (name.SequenceEqual("window:looteditor"u8))
+            {
+                // The Loot Editor window (RynthAiPlugin.Editors.cs, the engine's until 2026-12-10): 1 drawn, 0 not ready, -2 failed.
+                int drawn = plugin.RenderLootEditor(popped, out want);
+                if (drawn != 1) return drawn;
+            }
+            else if (name.SequenceEqual("window:nav"u8))
+            {
+                // The Nav window (RynthAiPlugin.Editors.cs, the engine's until 2026-12-10): 1 drawn, 0 not ready, -2 failed.
+                int drawn = plugin.RenderNavWindow(popped, out want);
+                if (drawn != 1) return drawn;
+            }
+            else if (name.SequenceEqual("window:featuresearch"u8))
+            {
+                // The Find a Feature window (RynthAiPlugin.FeatureSearch.cs): 1 drawn, 0 not ready, -2 failed.
+                int drawn = plugin.RenderFeatureSearch(popped, out want);
+                if (drawn != 1) return drawn;
+            }
+            else if (name.SequenceEqual("window:acmaps"u8))
+            {
+                // The ACMAPS Maps window (RynthAiPlugin.AcMaps.cs): 1 drawn, 0 not ready, -2 failed.
+                int drawn = plugin.RenderAcMaps(popped, out want);
+                if (drawn != 1) return drawn;
             }
             else if (name.StartsWith("section:"u8))
             {
@@ -161,7 +244,7 @@ public static unsafe class PluginExports
                 bool remote = name.SequenceEqual("miniremote-remote"u8);
                 bool window = remote || name.SequenceEqual("miniremote-window"u8);
                 if (!window && !name.SequenceEqual("miniremote"u8)) return 0;
-                if (!plugin.RenderEmbeddedMiniRemote(window, out want, tabs: !remote)) return 0;
+                if (!plugin.RenderEmbeddedMiniRemote(window, out want, tabs: !remote, popped: popped)) return 0;
             }
             if (wantWidth != null) *wantWidth = want.X;
             if (wantHeight != null) *wantHeight = want.Y;
@@ -231,17 +314,28 @@ public static unsafe class PluginExports
     public static void OnEnchantmentRemoved(uint enchantmentId) => Runtime.OnEnchantmentRemoved(enchantmentId);
 
     // API v78 server messages: only what RynthAiPlugin asked for (SetServerMessageInterest in
-    // Initialize: the transient-text game event, for "The door is locked!"). `data` lives only
-    // during the call; the text is copied out by the parser.
+    // Initialize: the transient-text game event, for "The door is locked!", the four combat
+    // events, for the Monster Stats, and the fellowship events, for Heal Others). `data` lives only during the call; the parsers copy out what
+    // they keep (the text, the monster's name).
     [UnmanagedCallersOnly(EntryPoint = "RynthPluginOnServerMessage", CallConvs = new[] { typeof(CallConvCdecl) })]
     public static void OnServerMessage(uint opcode, byte* data, int length)
     {
         try
         {
             var msg = RynthCore.PluginSdk.Net.ServerMessage.FromCallback(opcode, data, length);
-            if (msg.IsGameEvent && msg.EventType == RynthCore.PluginSdk.Net.GameEventType.TransientString
+            if (msg.Opcode == RynthAiPlugin.UpdateMotionOpcode) { Runtime.Plugin?.NoteMotion(msg.Body); return; }   // follow
+            if (msg.Opcode == RynthAiPlugin.PlayEffectOpcode) { Runtime.Plugin?.NoteEffect(msg.Body); return; }   // vulned monsters first
+            if (!msg.IsGameEvent) return;
+            if (msg.EventType == RynthCore.PluginSdk.Net.GameEventType.TransientString
                 && RynthCore.PluginSdk.Net.SystemText.TryParse(msg.EventBody, true, out var text))
+            {
                 Runtime.Plugin?.NoteDoorServerText(text.Text);
+                Runtime.Plugin?.NoteLootRightsText(text.Text);
+            }
+            else if (MonsterStats.CombatEvents.IsCombatEvent(msg.EventType))
+                Runtime.Plugin?.NoteCombatEvent(msg.EventType, msg.EventBody);
+            else if (RynthAiPlugin.IsFellowshipEvent(msg.EventType))
+                Runtime.Plugin?.NoteFellowshipEvent(msg.EventType, msg.EventBody);   // Follow's leader, Heal Others
         }
         catch { }
     }
@@ -652,6 +746,16 @@ public static unsafe class PluginExports
         catch { }
     }
 
+    /// <summary>
+    /// The Monsters list's Clear list (the engine's Damage panel, after its yes): every rule but
+    /// Default removed from the profile in use and saved, said in chat (2026-11-27).
+    /// </summary>
+    [UnmanagedCallersOnly(EntryPoint = "RynthPluginClearMonsterRules", CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static void ClearMonsterRules()
+    {
+        try { Runtime.Plugin?.DashboardRenderer?.ClearMonsterRulesAndSay(); } catch { }
+    }
+
     // ── Settings bridge (engine-side Avalonia SettingsPanel) ────────────────
 
     private static IntPtr _settingsPtr = IntPtr.Zero;
@@ -661,7 +765,11 @@ public static unsafe class PluginExports
     {
         try
         {
-            string json = Runtime.Plugin?.DashboardRenderer?.BuildSettingsJson() ?? "{}";
+            // Nothing until the character's profile is loaded (not "{}": the engine read that as a full
+            // settings copy of its own defaults, and its next save wrote them over the profile, 2026-11-05).
+            var renderer = Runtime.Plugin?.DashboardRenderer;
+            if (renderer == null || !renderer.ProfileLoaded) return IntPtr.Zero;
+            string json = renderer.BuildSettingsJson();
             IntPtr newPtr = Marshal.StringToHGlobalAnsi(json);
             IntPtr oldPtr = Interlocked.Exchange(ref _settingsPtr, newPtr);
             if (oldPtr != IntPtr.Zero)
@@ -717,7 +825,19 @@ public static unsafe class PluginExports
             if (ansiJson == IntPtr.Zero) return;
             string? json = Marshal.PtrToStringAnsi(ansiJson);
             if (string.IsNullOrEmpty(json)) return;
+            ApplyNavCommand(json);
+        }
+        catch { }
+    }
+
+    /// <summary>A Nav panel command (the engine's, through the export, or RynthAi's own Nav window). Plugin tick.</summary>
+    internal static void ApplyNavCommand(string json)
+    {
+        try
+        {
             var cmd = JsonSerializer.Deserialize(json, RynthAiJsonContext.Default.NavCommand);
+            // The Nav panel's Route / Follow / Hunt buttons and a jump's Try it (RynthAiPlugin.NavPanel.cs).
+            if (cmd != null && Runtime.Plugin?.HandleNavPanelCommand(cmd) == true) return;
             switch (cmd?.Cmd)
             {
                 case "dunPatrol":       Runtime.Plugin?.HandleDungeonNavPatrol();              break;
@@ -733,6 +853,42 @@ public static unsafe class PluginExports
             }
         }
         catch { }
+    }
+
+    // ── Item Tool (the engine's Item Tool panel: chest looter + Quick give) ─────────────────
+    // The panel polls the status JSON and posts its buttons' words. The command export is the
+    // panel's alone: a Quick give started through it is a button Tom pressed (the plugin treats
+    // chat lines from metas, scripts and the remote differently, RynthAiPlugin.ItemTool.cs).
+
+    private static IntPtr _itemToolPtr = IntPtr.Zero;
+
+    [UnmanagedCallersOnly(EntryPoint = "RynthPluginGetItemToolJson", CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static IntPtr GetItemToolJson()
+    {
+        try
+        {
+            string json = Runtime.Plugin?.BuildItemToolJson() ?? "{}";
+            IntPtr newPtr = Marshal.StringToHGlobalAnsi(json);
+            IntPtr oldPtr = Interlocked.Exchange(ref _itemToolPtr, newPtr);
+            if (oldPtr != IntPtr.Zero)
+                Marshal.FreeHGlobal(oldPtr);
+            return newPtr;
+        }
+        catch
+        {
+            return IntPtr.Zero;
+        }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "RynthPluginItemToolCommand", CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static void ItemToolCommand(IntPtr ansiArgs)
+    {
+        try
+        {
+            string args = ansiArgs != IntPtr.Zero ? (Marshal.PtrToStringAnsi(ansiArgs) ?? string.Empty) : string.Empty;
+            Runtime.Plugin?.QueueItemToolCommand(args.Trim(), trusted: true);
+        }
+        catch { /* never let a managed exception cross the native boundary */ }
     }
 
     private static IntPtr _patrolInfoPtr = IntPtr.Zero;
@@ -840,6 +996,21 @@ public static unsafe class PluginExports
         return newPtr;
     }
 
+    private static IntPtr _mobLocationsPathPtr = IntPtr.Zero;
+
+    /// <summary>
+    /// RynthCore's World Map (Show > Mobs) and Atlas (type Mob), 2026-12-11: the full path of this
+    /// server's monster location file (CreatureData\&lt;server&gt;\mob_locations.json), UTF-8; "" while the
+    /// server isn't known (before login, after logout). The engine reads that one file, off its render
+    /// thread, when it changes. Frees the previous buffer on the next call (the UI data hub is the caller).
+    /// </summary>
+    [UnmanagedCallersOnly(EntryPoint = "RynthPluginGetMobLocationsPath", CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static IntPtr GetMobLocationsPath()
+    {
+        try { return Utf8Swap(ref _mobLocationsPathPtr, Runtime.Plugin?.MobLocationsPathForEngine() ?? string.Empty); }
+        catch { return IntPtr.Zero; }
+    }
+
     private static IntPtr _sectionsPtr = IntPtr.Zero;
     private static string? _sectionsJson;
 
@@ -868,7 +1039,7 @@ public static unsafe class PluginExports
     public static int LootEditRevision()
     {
         try { return Runtime.Plugin?.LootEditor.Revision() ?? 0; }
-        catch { return 0; }
+        catch (Exception ex) { LootEditFailed(ex); return 0; }
     }
 
     [UnmanagedCallersOnly(EntryPoint = "RynthPluginGetLootEditJson", CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -879,7 +1050,7 @@ public static unsafe class PluginExports
             string? json = Runtime.Plugin?.LootEditor.StateJson();
             return json == null ? IntPtr.Zero : Utf8Swap(ref _lootStatePtr, json);
         }
-        catch { return IntPtr.Zero; }
+        catch (Exception ex) { LootEditFailed(ex); return IntPtr.Zero; }
     }
 
     [UnmanagedCallersOnly(EntryPoint = "RynthPluginGetLootEditRuleJson", CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -890,7 +1061,7 @@ public static unsafe class PluginExports
             string? json = Runtime.Plugin?.LootEditor.RuleJson(index);
             return json == null ? IntPtr.Zero : Utf8Swap(ref _lootRulePtr, json);
         }
-        catch { return IntPtr.Zero; }
+        catch (Exception ex) { LootEditFailed(ex); return IntPtr.Zero; }
     }
 
     [UnmanagedCallersOnly(EntryPoint = "RynthPluginGetLootEditVocabJson", CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -901,7 +1072,7 @@ public static unsafe class PluginExports
             string? json = Runtime.Plugin?.LootEditor.VocabJson();
             return json == null ? IntPtr.Zero : Utf8Swap(ref _lootVocabPtr, json);
         }
-        catch { return IntPtr.Zero; }
+        catch (Exception ex) { LootEditFailed(ex); return IntPtr.Zero; }
     }
 
     [UnmanagedCallersOnly(EntryPoint = "RynthPluginSendLootEditCommand", CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -914,7 +1085,13 @@ public static unsafe class PluginExports
             if (string.IsNullOrEmpty(json)) return;
             Runtime.Plugin?.LootEditor.Command(json);
         }
-        catch { }
+        catch (Exception ex) { LootEditFailed(ex); }
+    }
+
+    /// <summary>A Loot Editor call threw: RynthAi says why (an older core's loot library, R-20261124-085015-5215).</summary>
+    private static void LootEditFailed(Exception ex)
+    {
+        try { Runtime.Plugin?.NoteLootEditorFailure(ex); } catch { }
     }
 
     [UnmanagedCallersOnly(EntryPoint = "RynthPluginAddSelectedWeapon", CallConvs = new[] { typeof(CallConvCdecl) })]

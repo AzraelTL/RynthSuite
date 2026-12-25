@@ -24,10 +24,55 @@ internal static class MeleeStallTests
         r.Add("ghost: a swing, a move, a server message or another target means it is alive", GhostAlive);
         r.Add("ghost: skipped until the server updates or creates it, it moves, or the landblock changes", GhostTrackerClears);
         r.Add("ghost: combat skips a marked ghost, counts it in the lock line, and takes it back when the server updates it", GhostSkippedByCombat);
+        r.Add("ghost pack (R-20261127 bc02): silent monsters next to a ghost are skipped too, never removed; a heard-from or far one isn't", GhostPackSkipped);
+        r.Add("ghost pack (R-20261127 bc02): a suspect is real again on an update or a move, tried again after 3 min", GhostSuspectClears);
         r.Add("melee interval: the first swing at a new target doesn't wait out the old 1000 ms", PhysicalNewTargetInterval);
+        r.Add("melee reach: no closer after the re-issue = out of reach, left longer each time", ReachVerdict);
+        r.Add("melee reach: walking closer, next to it, or another target is not out of reach", ReachWorking);
+        r.Add("melee reach: after 5 in a row with no swing the ladder gets its turn (a wedged client); a swing starts over", ReachGivesWayToLadder);
     }
 
     private static readonly DateTime T0 = new(2026, 10, 12, 20, 47, 35);
+
+    private static void ReachVerdict()
+    {
+        var w = new MeleeReachWatch();
+        w.NoteReissue(1, 4.5);
+        Check.True(w.CantReach(1, 4.6, DateTime.MinValue), "3 s later still 4.6 m off (the 2026-11-06 Olthoi behind a wall)");
+        Check.Eq(w.NoteFailure(1, T0), 60, "first time: 60 s");
+        w.NoteReissue(1, 4.5);
+        Check.True(w.CantReach(1, 4.5, DateTime.MinValue), "again");
+        Check.Eq(w.NoteFailure(1, T0), 120, "second time: longer");
+        Check.Eq(w.NoteFailure(1, T0), 240, "third");
+        Check.Eq(w.NoteFailure(1, T0), 300, "capped at 5 minutes");
+        w.Forget(1);
+        Check.Eq(w.NoteFailure(1, T0), 60, "forgotten: from the start");
+    }
+
+    private static void ReachWorking()
+    {
+        var w = new MeleeReachWatch();
+        Check.False(w.CantReach(1, 4.5, DateTime.MinValue), "no re-issue yet: nothing measured");
+        w.NoteReissue(1, 9.0);
+        Check.False(w.CantReach(1, 5.0, DateTime.MinValue), "closed 4 m: the walk is working");
+        Check.False(w.CantReach(2, 9.0, DateTime.MinValue), "another target than the one measured");
+        w.NoteReissue(1, 1.8);
+        Check.False(w.CantReach(1, 1.8, DateTime.MinValue), "next to it: a stall here isn't about walking, the ladder keeps it");
+    }
+
+    private static void ReachGivesWayToLadder()
+    {
+        var w = new MeleeReachWatch();
+        for (int id = 1; id <= MeleeReachWatch.MaxStreak; id++)
+        {
+            w.NoteReissue(id, 4.5);
+            Check.True(w.CantReach(id, 4.5, DateTime.MinValue), $"target {id} of the streak");
+            w.NoteFailure(id, T0);
+        }
+        w.NoteReissue(9, 4.5);
+        Check.False(w.CantReach(9, 4.5, DateTime.MinValue), "5 in a row and nothing swung: maybe the client, the ladder goes on");
+        Check.True(w.CantReach(9, 4.5, T0.AddSeconds(1)), "a swing since: that streak is over");
+    }
 
     private static void EarlyStepWhenQuiet()
     {
@@ -191,6 +236,73 @@ internal static class MeleeStallTests
         Thread.Sleep(80);
         c.ScanNearbyTargets();
         Check.True(c.ScannedTargets.Any(t => (uint)t.Id == ghost), "scanned again");
+    }
+
+    // ── Ghosts come in packs (R-20261127-183401-bc02) ─────────────────────────────────────────
+    // Five Butcherous Eaters 11 m down behind a hill, all ghosts: each cost 10-30 s of arrows into
+    // the hillside before it was caught. Now the silent ones next to a caught ghost go with it.
+    private static void GhostPackSkipped()
+    {
+        FakeHost.Reset();
+        Place(Player, "Me", 96, 96, creature: false);
+        FakeHost.PlayerPose = (Lb | 0x0329, 96f, 96f, 0f);
+        uint ghost = 0xF08416EA, mate = 0xF043353B, mate2 = 0xF0841273, heard = 0xF0845E91, far = 0xF083C6E9;
+        Place(ghost, "Butcherous Eater", 96, 130f);
+        Place(mate, "Butcherous Eater", 99, 131f);     // 3.2 m from it, silent 80 s
+        Place(mate2, "Butcherous Eater", 90, 128f);    // 6.3 m, silent 65 s
+        Place(heard, "Butcherous Eater", 97, 133f);    // 3.2 m, but the server spoke of it 5 s ago
+        Place(far, "Butcherous Eater", 96, 150f);      // 20 m off, silent
+        var s = new LegacyUiSettings { MonsterRange = 60 };
+        var host = FakeHost.Create();
+        var cache = FakeHost.MakeCache(host, Player, new[] { ghost, mate, mate2, heard, far });
+        var c = new CombatManager(host, s, cache);
+        c.SetPlayerId(Player);
+        c.SetDamageStores(null, new RynthCore.Plugin.RynthAi.CreatureData.MonsterDamageStore());
+        DateTime now = RynthCore.Plugin.RynthAi.RynthClock.Now;
+        c.Ghosts.NoteServerUpdate((int)mate, now.AddSeconds(-80));
+        c.Ghosts.NoteServerUpdate((int)mate2, now.AddSeconds(-65));
+        c.Ghosts.NoteServerUpdate((int)heard, now.AddSeconds(-5));
+        c.Ghosts.NoteServerUpdate((int)far, now.AddSeconds(-90));
+
+        c.MarkGhost((int)ghost, "Butcherous Eater", 65_000, "test");
+        Check.True(c.Ghosts.IsGhost((int)mate) && c.Ghosts.IsSuspect((int)mate), "the silent one 3 m away: skipped as a suspect");
+        Check.True(c.Ghosts.IsSuspect((int)mate2), "and the one 6 m away");
+        Check.False(c.Ghosts.IsGhost((int)heard), "the server spoke of this one 5 s ago: not a suspect");
+        Check.False(c.Ghosts.IsGhost((int)far), "20 m off: not part of the pack");
+        Check.False(c.Ghosts.IsSuspect((int)ghost), "the caught one is a ghost, not a suspect");
+        Check.True(FakeHost.Logs.Any(l => l.Contains("[Ghost] 2 more next to it") && l.Contains("0xF043353B") && l.Contains("not removed from the client")),
+            "one line names the two");
+
+        Thread.Sleep(80);
+        c.ScanNearbyTargets();
+        Check.False(c.ScannedTargets.Any(t => (uint)t.Id == mate || (uint)t.Id == mate2), "suspects aren't scanned");
+        Check.True(c.ScannedTargets.Any(t => (uint)t.Id == heard), "the heard-from one is");
+    }
+
+    private static void GhostSuspectClears()
+    {
+        var g = new GhostTracker();
+        const uint Lb = 0xF864;
+        Check.True(g.MarkSuspect(5, "Butcherous Eater", Mob, Lb, T0), "marked");
+        Check.False(g.MarkSuspect(5, "Butcherous Eater", Mob, Lb, T0), "once");
+        g.NoteServerUpdate(5, T0.AddSeconds(10));
+        Check.False(g.IsGhost(5), "a server update: real");
+
+        g.MarkSuspect(6, "Butcherous Eater", Mob, Lb, T0);
+        g.CheckMoved(id => new GhostSpot(Mob.X + 1, Mob.Y, Mob.Z));
+        Check.False(g.IsGhost(6), "it moved: real");
+
+        g.MarkSuspect(7, "Butcherous Eater", Mob, Lb, T0);
+        g.Mark(8, "Butcherous Eater", Mob, Lb, T0);
+        g.ExpireSuspects(T0.AddMinutes(2));
+        Check.True(g.IsGhost(7), "2 min: still skipped");
+        g.ExpireSuspects(T0.AddMinutes(3).AddSeconds(1));
+        Check.False(g.IsGhost(7), "3 min with no word: tried again");
+        Check.True(g.IsGhost(8), "a caught ghost doesn't expire");
+
+        g.MarkSuspect(9, "Butcherous Eater", Mob, Lb, T0);
+        g.Mark(9, "Butcherous Eater", Mob, Lb, T0);
+        Check.False(g.IsSuspect(9), "caught after all: a ghost now");
     }
 
     private static void Place(uint id, string name, float x, float y, bool creature = true)

@@ -139,6 +139,10 @@ public sealed partial class RynthLuaPlugin
     /// <summary>Test harness only: whether a script's Lua state is still alive.</summary>
     internal bool ScriptIsLoaded(string name) => _scripts.TryGetValue(name, out var ctx) && ctx.Host.Loaded;
 
+    /// <summary>Test harness only: worker coroutines a running script has made (-1 when it isn't running).</summary>
+    internal int ScriptWorkersCreated(string name) =>
+        _scripts.TryGetValue(name, out var ctx) && ctx.Host.Loaded ? ctx.Host.WorkersCreated : -1;
+
     private void RegisterGame(Script s, ScriptContext ctx)
     {
         var game = new Table(s);

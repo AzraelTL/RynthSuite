@@ -9,6 +9,7 @@
 //  naming that monster:
 //      ACE:     "You blast Drudge Skulker for 153 points with Whirling Blade VII."
 //      retail:  "You scorch Mosswart Worshipper for 1,234 points of fire damage!"
+//      custom:  "You nick Ironclaw for 48.7K points with Incantation of Force Streak."
 //  with optional prefixes ("Critical hit! ", "Sneak Attack! ", "Overpower! ").
 //  The victim's name is what tells the lines apart; nothing else in them does.
 //
@@ -23,7 +24,8 @@ namespace RynthCore.Plugin.Shared;
 internal static class CombatText
 {
     /// <summary>
-    /// Reads one of OUR damage lines. True with the victim's name (no leading "the") and the
+    /// Reads one of OUR damage lines. True with the victim's name (no article: "the" is one, the
+    /// "The" of "The Blighted Battlemage" is part of the name) and the
     /// amount; false for anything else: a monster hitting us (or our body part), drains and
     /// heals ("points of mana"), experience, evades. Allocation-light: one Substring for the name.
     /// </summary>
@@ -55,21 +57,15 @@ internal static class CombatText
 
         // The number right before " points".
         int i = pts - 1;
-        long val = 0, mult = 1;
-        bool any = false;
-        while (i >= 0 && (char.IsDigit(text[i]) || text[i] == ','))
-        {
-            if (text[i] != ',') { val += (text[i] - '0') * mult; mult *= 10; any = true; }
-            i--;
-        }
-        if (!any || val <= 0 || val > 1_000_000) return false;
+        while (i >= 0 && text[i] != ' ') i--;
+        if (!TryParseAmount(text.AsSpan(i + 1, pts - i - 1), out int val) || val <= 0) return false;
 
         // "... <victim> for <n>": the victim runs from after the verb to " for ".
         const string forWord = " for ";
         int forAt = i - forWord.Length + 1;
         if (forAt <= verbEnd || string.CompareOrdinal(text, forAt, forWord, 0, forWord.Length) != 0) return false;
         int nameStart = verbEnd + 1;
-        if (StartsWithWord(text, nameStart, "the")) nameStart += 4;
+        if (string.CompareOrdinal(text, nameStart, "the ", 0, 4) == 0) nameStart += 4;
         if (forAt <= nameStart) return false;
         string name = text.Substring(nameStart, forAt - nameStart).Trim();
         // "You ... yourself", "your ..." are not monsters.
@@ -78,9 +74,51 @@ internal static class CombatText
             return false;
 
         victim = name;
-        amount = (int)val;
+        amount = val;
         return true;
     }
+
+    /// <summary>The most one hit is read as; a bigger one counts as this much.</summary>
+    public const int MaxAmount = 2_000_000_000;
+
+    /// <summary>
+    /// A number as a combat line writes it: "153", "1,234", and the short form some servers use for
+    /// big hits, "48.7K", "97K", "1.2M" (InfiniteLeaftide, R-20261224-221459-4613: read as no number,
+    /// so every hit over 10,000 counted as no damage and the monster was skipped after three casts).
+    /// </summary>
+    public static bool TryParseAmount(ReadOnlySpan<char> s, out int amount)
+    {
+        amount = 0;
+        double scale = 1;
+        if (s.Length > 1)
+        {
+            scale = s[^1] switch { 'K' or 'k' => 1e3, 'M' or 'm' => 1e6, 'B' or 'b' => 1e9, 'T' or 't' => 1e12, _ => 1 };
+            if (scale > 1) s = s[..^1];
+        }
+        double v = 0, place = 0;
+        bool any = false;
+        foreach (char c in s)
+        {
+            if (c == ',' && place == 0) continue;
+            if (c == '.' && scale > 1 && place == 0) { place = 1; continue; }   // a fraction only before K, M, B, T
+            if (c < '0' || c > '9') return false;
+            any = true;
+            if (place == 0) v = v * 10 + (c - '0');
+            else { place /= 10; v += (c - '0') * place; }
+        }
+        if (!any) return false;
+        amount = (int)Math.Min(Math.Round(v * scale), MaxAmount);
+        return true;
+    }
+
+    /// <summary>A name without a leading "The ". A line that starts with a name can't say whether its
+    /// "The" is the article or part of the name, so names out of those are compared without it.</summary>
+    public static string WithoutThe(string name)
+        => name.Length > 4 && name.StartsWith("The ", StringComparison.OrdinalIgnoreCase) ? name.Substring(4) : name;
+
+    /// <summary>The same monster's name, whatever became of a leading "The ".</summary>
+    public static bool SameName(string? a, string? b)
+        => a != null && b != null && string.Equals(WithoutThe(a), WithoutThe(b), StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The monster's name out of a corpse's name ("Corpse of Drudge Skulker"), else null.</summary>
     public static string? CorpseOwnerName(string? corpseName)

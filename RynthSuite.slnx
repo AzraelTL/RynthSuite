@@ -3,6 +3,7 @@
     <Project Path="Plugins/RynthCore.Plugin.RynthAi/RynthCore.Plugin.RynthAi.csproj" />
     <Project Path="Plugins/RynthCore.Plugin.RynthChat/RynthCore.Plugin.RynthChat.csproj" />
     <Project Path="Plugins/RynthCore.Plugin.RynthNet/RynthCore.Plugin.RynthNet.csproj" />
+    <Project Path="Plugins/RynthCore.Plugin.RynthRadar/RynthCore.Plugin.RynthRadar.csproj" />
   </Folder>
   <Folder Name="/Shared/">
     <Project Path="Shared/RynthCore.LootSdk/RynthCore.LootSdk.csproj" />
@@ -10,6 +11,8 @@
   <Folder Name="/Tools/">
     <Project Path="Tools/RynthCore.MonsterEditor/RynthCore.MonsterEditor.csproj" />
     <Project Path="Tools/RynthCore.LootEditor/RynthCore.LootEditor.csproj" />
+    <Project Path="Tools/RynthNav.RouteEditor/RynthNav.RouteEditor.csproj" />
+    <Project Path="Tools/RynthNav.RouteEditor.UiTests/RynthNav.RouteEditor.UiTests.csproj" />
     <Project Path="Tools/RynthLua.CompatTests/RynthLua.CompatTests.csproj" />
     <Project Path="Tools/RynthCore.RynthAiTests/RynthCore.RynthAiTests.csproj" />
     <Project Path="Tools/RynthCore.RynthAiHostTests/RynthCore.RynthAiHostTests.csproj" />

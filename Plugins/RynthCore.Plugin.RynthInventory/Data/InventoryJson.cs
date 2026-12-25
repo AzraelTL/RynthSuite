@@ -97,6 +97,16 @@ internal static class InventoryJson
             sb.Append(", \"maxUses\": ").Append(it.MaxUses.ToString(Inv));
         }
         if (it.SetId != 0) sb.Append(", \"set\": ").Append(it.SetId.ToString(Inv));
+        if (it.Ratings.Length > 0)
+        {
+            sb.Append(", \"ratings\": {");
+            for (int i = 0; i < it.Ratings.Length; i++)
+            {
+                if (i > 0) sb.Append(", ");
+                sb.Append('"').Append(it.Ratings[i].Stype.ToString(Inv)).Append("\": ").Append(it.Ratings[i].Value.ToString(Inv));
+            }
+            sb.Append('}');
+        }
         if (it.Spells.Length > 0)
         {
             sb.Append(", \"spells\": [");
@@ -255,6 +265,15 @@ internal static class InventoryJson
             foreach (JsonElement x in sp.EnumerateArray())
                 if (x.ValueKind == JsonValueKind.Number && x.TryGetUInt32(out uint id)) list.Add(id);
             it.Spells = list.ToArray();
+        }
+        if (e.TryGetProperty("ratings", out JsonElement rt) && rt.ValueKind == JsonValueKind.Object)
+        {
+            var list = new List<ItemRating>();
+            foreach (JsonProperty p in rt.EnumerateObject())
+                if (int.TryParse(p.Name, NumberStyles.None, Inv, out int stype) && p.Value.ValueKind == JsonValueKind.Number
+                    && p.Value.TryGetInt32(out int v) && v != 0)
+                    list.Add(new ItemRating(stype, v));
+            it.Ratings = list.ToArray();
         }
         string[] names = GetStrings(e, "spellNames");
         it.SpellNames = names.Length == it.Spells.Length ? names : Array.Empty<string>();

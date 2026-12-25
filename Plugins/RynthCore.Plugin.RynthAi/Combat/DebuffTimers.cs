@@ -5,7 +5,7 @@ namespace RynthCore.Plugin.RynthAi;
 
 /// <summary>
 /// Which of a monster rule's debuffs (Imperil, the vulns, Fester, Yield, Broadside, Gravity
-/// Well, custom ones) are on which target, and when each is due again. A landed debuff with a
+/// Well, the Void ones, custom ones) are on which target, and when each is due again. A landed debuff with a
 /// known duration is renewed a little before it wears off (2026-10-20: they were cast once
 /// per target, so a long fight with a high-HP monster lost them after 4-5 minutes). One with
 /// no known duration, or given up on after <see cref="MaxFailures"/> fizzles or resists, is
@@ -24,9 +24,13 @@ internal sealed class DebuffTimers
     private readonly HashSet<(int Target, string Key)> _done = new();
     private readonly Dictionary<(int Target, string Key), int> _failures = new();
 
-    /// <summary>On the target and not due yet, or not to be cast at it again.</summary>
-    public bool IsOn(int target, string key, DateTime now) =>
-        _done.Contains((target, key)) || (_renewAt.TryGetValue((target, key), out DateTime at) && now < at);
+    /// <summary>
+    /// On the target and not due yet, or not to be cast at it again. With
+    /// <paramref name="renewDueCountsAsOff"/> false, one that landed counts as on even when it is due.
+    /// </summary>
+    public bool IsOn(int target, string key, DateTime now, bool renewDueCountsAsOff = true) =>
+        _done.Contains((target, key))
+        || (_renewAt.TryGetValue((target, key), out DateTime at) && (!renewDueCountsAsOff || now < at));
 
     /// <summary>When a landed debuff is due again; null when it has no timer.</summary>
     public DateTime? RenewAt(int target, string key) =>

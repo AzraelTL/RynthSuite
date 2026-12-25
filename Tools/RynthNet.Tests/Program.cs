@@ -28,6 +28,10 @@ internal static partial class Program
         StableOrder();
         Vitals();
         WindowChecks();
+        Replies();
+        LookChecks();
+        FlapChecks();
+        MarkerChecks();
 
         Console.WriteLine($"{_checks} checks, {_failed} failed");
         return _failed == 0 ? 0 : 1;

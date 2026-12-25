@@ -48,6 +48,8 @@ internal sealed class ItemRecord
     public int Uses, MaxUses;
     /// <summary>EquipmentSetId (STypeInt 265) once identified; 0 none.</summary>
     public int SetId;
+    /// <summary>Gear ratings (PropertyInt 370-389) once identified, non-zero ones only (RatingSearch).</summary>
+    public ItemRating[] Ratings = Array.Empty<ItemRating>();
     public uint[] Spells = Array.Empty<uint>();
     /// <summary>Names for <see cref="Spells"/> when the scanner knew them (same order).</summary>
     public string[] SpellNames = Array.Empty<string>();
@@ -93,8 +95,9 @@ internal sealed class CharacterSnapshot
     /// <summary>Server + character, the identity readers merge on (names are unique per server).</summary>
     public string Key => MakeKey(Server, Character);
 
+    /// <summary>The server by its compact key, so one server saved under two spellings ("Infinite Leaftide", "InfiniteLeaftide") is one character.</summary>
     public static string MakeKey(string server, string character) =>
-        (server ?? string.Empty).Trim().ToLowerInvariant() + "\u001f" + (character ?? string.Empty).Trim().ToLowerInvariant();
+        RynthCore.Plugin.Shared.ServerNameKey.Compact(server) + "\u001f" + (character ?? string.Empty).Trim().ToLowerInvariant();
 
     /// <summary>The newest time anything in this snapshot was seen.</summary>
     public DateTime NewestUtc
@@ -134,6 +137,12 @@ internal sealed class CharacterSnapshot
         h.Add((uint)i.Spells.Length);
         foreach (uint s in i.Spells) h.Add(s);
         h.Add(i.Identified ? 1u : 0u);
+        // Ratings last, and only when present, so files without them hash as before.
+        if (i.Ratings.Length > 0)
+        {
+            h.Add((uint)i.Ratings.Length);
+            foreach (ItemRating r in i.Ratings) { h.Add((uint)r.Stype); h.Add((uint)r.Value); }
+        }
     }
 }
 

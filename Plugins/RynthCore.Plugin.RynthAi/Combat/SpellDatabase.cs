@@ -16,6 +16,11 @@ public static class SpellDatabase
     // How long an enchantment lasts, in seconds before Archmage's Endurance (column 6): the
     // debuff renewal times landed debuffs by it (2026-10-20). Absent or 0: no timer.
     private static readonly Dictionary<int, int> _durations = new();
+    // The component formula (column 5) and whether the spell is cast on yourself only (column 10,
+    // True for "Strength Self VI" and the self lore names like "Might of the Lugians"): the buff bot
+    // finds a self buff's other-cast version by them (2026-12-11, BuffBotSpells).
+    private static readonly Dictionary<int, string> _formulas = new();
+    private static readonly HashSet<int> _selfOnly = new();
     private static bool _loaded = false;
 
     private static readonly Dictionary<int, string> _builtinSpells = new Dictionary<int, string>
@@ -49,6 +54,8 @@ public static class SpellDatabase
         _spellMeta.Clear();
         _idsByCategory.Clear();
         _durations.Clear();
+        _formulas.Clear();
+        _selfOnly.Clear();
         _loaded = false;
 
         try
@@ -82,6 +89,10 @@ public static class SpellDatabase
                     }
                     if (columns.Length >= 6 && int.TryParse(columns[5].Trim(), out int seconds) && seconds > 0)
                         _durations[spellId] = seconds;
+                    if (columns.Length >= 5 && columns[4].Trim().Length > 0)
+                        _formulas[spellId] = columns[4].Trim();
+                    if (columns.Length >= 10 && columns[9].Trim().Equals("True", StringComparison.OrdinalIgnoreCase))
+                        _selfOnly.Add(spellId);
                 }
             }
 
@@ -145,6 +156,22 @@ public static class SpellDatabase
 
     /// <summary>How long the spell's enchantment lasts in seconds (before Archmage's Endurance), 0 when it has none.</summary>
     public static int DurationSeconds(int spellId) => _durations.TryGetValue(spellId, out int s) ? s : 0;
+
+    /// <summary>The spell's component formula from the data ("" when unknown).</summary>
+    public static string Formula(int spellId) => _formulas.TryGetValue(spellId, out string? f) ? f : "";
+
+    /// <summary>True when the data marks the spell as cast on yourself only (a self buff).</summary>
+    public static bool IsSelfOnly(int spellId) => _selfOnly.Contains(spellId);
+
+    /// <summary>Every id with exactly this name (any case), in data order; empty when none.</summary>
+    public static List<int> IdsByName(string name)
+    {
+        var ids = new List<int>();
+        foreach (var kvp in _spellNames)
+            if (kvp.Value.Equals(name, StringComparison.OrdinalIgnoreCase)) ids.Add(kvp.Key);
+        ids.Sort();
+        return ids;
+    }
 
     /// <summary>Every spell id of a category (ACE SpellCategory), in data order.</summary>
     public static IReadOnlyList<int> IdsInCategory(int category)

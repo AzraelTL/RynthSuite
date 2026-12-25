@@ -29,6 +29,8 @@
   <ItemGroup>
     <ProjectReference Include="..\..\..\RynthCore\src\RynthCore.PluginCore\RynthCore.PluginCore.csproj" />
     <ProjectReference Include="..\..\..\RynthCore\src\RynthCore.PluginSdk\RynthCore.PluginSdk.csproj" />
+    <!-- The Ask tab's AI key, encrypted for this Windows user (DPAPI; Data\AskAi.cs). -->
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.15" />
   </ItemGroup>
 
   <ItemGroup>
@@ -50,6 +52,8 @@
   <ItemGroup>
     <!-- Fellowship reader (client memory, VirtualQuery-guarded), shared source with RynthAi. -->
     <Compile Include="..\RynthCore.Plugin.RynthAi\Combat\FellowshipTracker.cs" Link="Shared\FellowshipTracker.cs" />
+    <!-- Its timing clock (RynthClock: intervals that don't jump when the clocks change, 2026-10-21). -->
+    <Compile Include="..\RynthCore.Plugin.RynthAi\RynthClock.cs" Link="Shared\RynthClock.cs" />
     <!-- RynthAi's session stats ("RynthAi.Hub" SessionStats): the Character tab's session rates
          count the same session as the Mini Remote's Session Stats. -->
     <Compile Include="..\Shared\RynthAiHubApi.cs" Link="Shared\RynthAiHubApi.cs" />
@@ -62,6 +66,15 @@
     <!-- "RynthServer.QuestPack": the active server plugin's quest pack, merged into the Quests list. -->
     <Compile Include="..\Shared\RynthServerQuestPackApi.cs" Link="Shared\RynthServerQuestPackApi.cs" />
     <Compile Include="..\Shared\ServerQuestPackClient.cs" Link="Shared\ServerQuestPackClient.cs" />
+    <!-- "RynthServer.QuestGuide": the active server plugin's own quest guide (its wiki's quests), shown in
+         the Guide tab; the guide's format is shared with whoever writes one. -->
+    <Compile Include="..\Shared\RynthServerQuestGuideApi.cs" Link="Shared\RynthServerQuestGuideApi.cs" />
+    <Compile Include="..\Shared\QuestGuideData.cs" Link="Shared\QuestGuideData.cs" />
+    <Compile Include="..\Shared\ServerQuestGuideClient.cs" Link="Shared\ServerQuestGuideClient.cs" />
+    <!-- The MediaWiki quest page reader (the AC Community Wiki feed's; a server plugin may link it for its own wiki). -->
+    <Compile Include="..\Shared\QuestWikiText.cs" Link="Shared\QuestWikiText.cs" />
+    <!-- How a chat command answers (2026-10-28): the shared reply queue and colours. -->
+    <Compile Include="..\Shared\CommandReply.cs" Link="Shared\CommandReply.cs" />
   </ItemGroup>
 
   <ItemGroup>

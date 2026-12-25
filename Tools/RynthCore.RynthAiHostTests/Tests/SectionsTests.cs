@@ -41,6 +41,7 @@ internal static class SectionsTests
     private static void OptionsClickRouting()
     {
         Check.Eq(MiniRemoteHeader.OptionsLeftClickCommand(true), "/rc ui open Settings", "a chat parser: the engine opens RynthAi Settings");
+        Check.Eq(MiniRemoteHeader.OptionsLeftClickCommand(true, undocked: true), null, "popped out: the Mini Remote popup (Settings is listed inside)");
         Check.Eq(MiniRemoteHeader.OptionsLeftClickCommand(true), MovedTabs.Settings, "through MovedTabs.Settings");
         Check.True(MiniRemoteHeader.OptionsLeftClickCommand(false) == null, "no chat parser: no command, the click opens the Mini Remote popup");
         Check.True(MovedTabs.CommandFor("settings") == null, "Settings is not a moved Mini Remote tab");

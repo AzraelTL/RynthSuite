@@ -248,8 +248,24 @@ internal static class ComponentDatabase
         return Encoding.ASCII.GetString(b).TrimEnd('\0');
     }
 
+    /// <summary>The client's dat folder as the host says (RynthAiPlugin sets it at start, API v102); null = search.</summary>
+    public static volatile string? DataFolder;
+
     private static string? FindPortalDat()
     {
+        // 0. The host's folder for the client's dats (rynth-host: the link client's, not rynth-host's own)
+        try
+        {
+            string? dir = DataFolder;
+            if (!string.IsNullOrEmpty(dir))
+                foreach (var name in new[] { "client_portal.dat", "portal.dat" })
+                {
+                    string full = Path.Combine(dir, name);
+                    if (File.Exists(full)) return full;
+                }
+        }
+        catch { }
+
         // 1. Process directory (we're injected into acclient.exe — dat is alongside it)
         try
         {

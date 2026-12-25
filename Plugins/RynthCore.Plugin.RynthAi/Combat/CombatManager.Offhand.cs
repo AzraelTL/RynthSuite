@@ -54,9 +54,48 @@ public partial class CombatManager
     private (int Id, string Source) _lastOffPlan = (-1, "");
     private DateTime _lastOffHoldLogAt = DateTime.MinValue;
     private readonly HashSet<string> _offNoted = new();
+    private const string DefaultOffhandSource = "Default offhand";
+
+    // The off hand worn when the character died: it may have dropped with the corpse, and nothing else
+    // remembers one that isn't in the Items list. Put back on once it is in the pack again.
+    private int _deathOffhandId;
+    private DateTime _deathOffhandAt = DateTime.MinValue;
+    private const double DeathOffhandMinutes = 60;
+
+    /// <summary>
+    /// The character died (forum report "offhand not always being equipped after buffing/dying", again
+    /// 2026-12-16; R fba1). What is in the off hand now, else what was there at the last swing.
+    /// </summary>
+    public void NotePlayerDeath()
+    {
+        int off = OffhandInSlot(fresh: true);
+        if (off == 0 && _stowedOffhandId != 0) off = _stowedOffhandId;
+        if (off == 0 && (RynthClock.Now - _fightWeaponsAt).TotalSeconds <= 120) off = _fightOffId;
+        if (off == 0) return;
+        _deathOffhandId = off;
+        _deathOffhandAt = RynthClock.Now;
+        _offSlotReadAt = DateTime.MinValue;   // read the hands again next time
+        _stowedOffhandId = 0;   // it may lie in the corpse now: OffhandToPutBack asks for it once it is carried
+        _host.Log($"[EquipDiag] died with 0x{(uint)off:X8} '{WeaponName(off)}' for the off hand: it goes back on once it is in the pack");
+    }
+
+    /// <summary>The off hand to put back: what RynthAi took off itself, else the one worn at a death, once carried again.</summary>
+    private int OffhandToPutBack(int offNow)
+    {
+        if (_deathOffhandId != 0)
+        {
+            // Worn again, or something else is: done. Its own slot read lags the death a moment, so not at once.
+            double sinceDeath = (RynthClock.Now - _deathOffhandAt).TotalSeconds;
+            if ((offNow != 0 && (offNow != _deathOffhandId || sinceDeath > 30)) || sinceDeath > DeathOffhandMinutes * 60) _deathOffhandId = 0;
+            else if (offNow == 0 && _stowedOffhandId == 0 && _worldFilter[_deathOffhandId] != null && _worldFilter.PlayerHas(_deathOffhandId) == true)
+                _stowedOffhandId = _deathOffhandId;
+        }
+        return _stowedOffhandId;
+    }
 
     private void ResetOffhandState()
     {
+        _deathOffhandId = 0;
         OffhandTracker.Reset();
         _offDequipPendingId = _offDequipTries = 0;
         _offDequipAt = _offDequipRestUntil = DateTime.MinValue;
@@ -103,7 +142,7 @@ public partial class CombatManager
         if (wo.ObjectClass == AcObjectClass.MissileWeapon)
         {
             if (IsAmmoItem(wo)) return MainHandKind.None;
-            return wo.Values(LongValueKey.MaxStackSize, 0) > 1 ? MainHandKind.Thrown : MainHandKind.Launcher;
+            return IsThrownWeapon(wo) ? MainHandKind.Thrown : MainHandKind.Launcher;
         }
         if (wo.ObjectClass == AcObjectClass.MeleeWeapon)
             return IsTwoHandedItem(wo) ? MainHandKind.TwoHanded : MainHandKind.OneHandedMelee;
@@ -114,7 +153,7 @@ public partial class CombatManager
     /// <see cref="OffhandReadMs"/>, always live while an off-hand action is in flight.</summary>
     internal int OffhandInSlot(bool fresh = false)
     {
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         if (!fresh && OffhandTracker.PendingId == 0 && _offDequipPendingId == 0
             && (now - _offSlotReadAt).TotalMilliseconds < OffhandReadMs)
             return _offSlotId;
@@ -188,12 +227,12 @@ public partial class CombatManager
         string source = "";
         if (_damageStore != null && _host.HasGetObjectWcid && _host.TryGetObjectWcid(unchecked((uint)target.Id), out uint wcid) && wcid != 0)
         {
-            uint off = _damageStore.GetManualOffhand(wcid);
+            uint off = _damageStore.GetPickedOffhand(wcid, target.Name, CreatureNameOf);
             if (off != 0) { pick = unchecked((int)off); source = "Damage tab offhand"; }
         }
         if (pick == 0 && OffhandRules.IsRuleItem(ruleVal)) { pick = ruleVal; source = $"Monsters rule '{rule!.Name}' offhand"; }
         if (pick == 0 && ruleVal == 0 && defaultRow != null && OffhandRules.IsRuleItem(defaultRow.OffhandId))
-        { pick = defaultRow.OffhandId; source = "Default offhand"; }
+        { pick = defaultRow.OffhandId; source = DefaultOffhandSource; }
         if (pick != 0 && !_settings.ItemRules.Exists(r => r.Id == pick))
         {
             NoteUnlisted(pick, source);
@@ -214,9 +253,18 @@ public partial class CombatManager
             var wo = _worldFilter[r.Id];
             if (wo == null) continue;
             if (IsShieldItem(wo)) list.Add(new OffhandCandidate(r.Id, wo.Name, true, r.Id == offInSlot));
-            else if (IsOffhandWeaponItem(wo)) list.Add(new OffhandCandidate(r.Id, wo.Name, false, r.Id == offInSlot));
+            else if (IsOffhandWeaponItem(wo)) list.Add(new OffhandCandidate(r.Id, wo.Name, false, r.Id == offInSlot, ListedElementOf(r.Id)));
         }
         return list;
+    }
+
+    /// <summary>A weapon's element as the weapon choice reads it: the one set in the Items list, else its properties.</summary>
+    internal string ListedElementOf(int id)
+    {
+        var r = _settings.ItemRules.Find(x => x.Id == id);
+        string elem = WeaponElements.Normalize(r?.Element);
+        if (elem.Length == 0 && id != 0) elem = ElementTracker.Read(id, _worldFilter[id]?.Name).Element;
+        return elem;
     }
 
     /// <summary>The off hand to go with <paramref name="mainId"/> against <paramref name="target"/>.</summary>
@@ -225,20 +273,54 @@ public partial class CombatManager
         var (mode, pick, source) = OffhandChoiceFor(target, rule);
         int off = OffhandInSlot();
         var kind = MainKindOf(_worldFilter[mainId]);
+        // A dual-wield pair goes on together: the off-hand weapon of the main weapon's element.
+        string mainElement = kind == MainHandKind.OneHandedMelee ? ListedElementOf(mainId) : "";
         var plan = OffhandPlanner.Choose(mode, kind, mainId, ListedOffhand(off), DualWieldTrained, _settings.PreferDualWield,
-            _host.HasWieldItem, pick, source);
+            _host.HasWieldItem, pick, source, mainElement, explicitIsDefault: source == DefaultOffhandSource);
 
         // Nothing listed planned: put back what RynthAi took off itself, when the hands allow it.
-        if (plan.Id == 0 && mode != OffhandMode.None && _stowedOffhandId != 0 && _stowedOffhandId != mainId)
+        // Report "offhand not always being equipped after buffing/dying" (#rynth-issues, 11-28):
+        //  - Dual wield: buffing's wand (or a death mid-swap) put both weapons in the pack, and only
+        //    the off hand's was remembered. With neither in hand the weapon choice can pick that one
+        //    for the main hand; the old main weapon then never came back. It goes in the off hand now.
+        //  - Offhand None on the rule (hands off) kept buffing's stowed shield in the pack for good:
+        //    buffing goes by the global setting, so it took it off. What RynthAi took off itself
+        //    goes back on whatever the mode; under None only into an empty off hand (it never takes
+        //    anything off then).
+        int putBack = OffhandToPutBack(off);
+        if (putBack != 0 && putBack == mainId && _fightOffId == mainId
+            && _fightMainId != 0 && _fightMainId != mainId && _fightMainId != off)
+            putBack = _fightMainId;
+        if (plan.Id == 0 && putBack != 0 && putBack != mainId && (mode != OffhandMode.None || off == 0 || off == putBack))
         {
-            var stowed = _worldFilter[_stowedOffhandId];
-            if (stowed == null || _stowedOffhandId == off) _stowedOffhandId = 0;
+            var stowed = _worldFilter[putBack];
+            if (stowed == null || putBack == off) _stowedOffhandId = 0;
             else if ((kind == MainHandKind.OneHandedMelee
                       && (IsShieldItem(stowed) || (IsOffhandWeaponItem(stowed) && _host.HasWieldItem)))
                      || (kind == MainHandKind.Thrown && IsShieldItem(stowed)))   // a thrown weapon keeps a shield
-                plan = new OffhandPlan(_stowedOffhandId, "putting back what was taken off");
+                plan = new OffhandPlan(putBack, "putting back what was taken off");
         }
         return plan;
+    }
+
+    /// <summary>
+    /// Dual wield: <paramref name="wantedId"/> (the weapon choice) already swings in the off hand
+    /// beside <paramref name="inHand"/>, of another element. Its partner: another listed one-handed
+    /// weapon of the wanted element the character can wield now, for the main hand (null = none,
+    /// or the hands already hold the wanted element).
+    /// </summary>
+    private WorldObject? DualWieldPartnerFor(int wantedId, int inHand)
+    {
+        string elem = ListedElementOf(wantedId);
+        if (elem.Length == 0 || elem.Equals(ListedElementOf(inHand), StringComparison.OrdinalIgnoreCase)) return null;
+        foreach (var c in ListedCandidates())
+        {
+            if (c.Id == wantedId || c.Id == inHand || c.Kind != CombatMode.Melee
+                || !c.Element.Equals(elem, StringComparison.OrdinalIgnoreCase)) continue;
+            if (_worldFilter[c.Id] is WorldObject wo && MainKindOf(wo) == MainHandKind.OneHandedMelee && IsOffhandWeaponItem(wo))
+                return wo;
+        }
+        return null;
     }
 
     // ── Before a main wield ──────────────────────────────────────────────────
@@ -258,12 +340,14 @@ public partial class CombatManager
         var kind = MainKindOf(_worldFilter[mainId]);
         if (OffhandRules.OffhandAllowed(kind, offWo != null && IsShieldItem(offWo))) return false;
         string why;
+        // A weapon the player picked for the monster goes in whatever Offhand says (it is put back after).
+        if (mode == OffhandMode.None && mainId == _pickWeaponId) mode = OffhandMode.Auto;
         if (mode == OffhandMode.None) why = "Offhand is None, so it stays";
-        else if (DateTime.Now < _offDequipRestUntil) why = "it didn't come off; resting";
+        else if (RynthClock.Now < _offDequipRestUntil) why = "it didn't come off; resting";
         else return false;
-        if ((DateTime.Now - _lastOffHoldLogAt).TotalSeconds > 10)
+        if ((RynthClock.Now - _lastOffHoldLogAt).TotalSeconds > 10)
         {
-            _lastOffHoldLogAt = DateTime.Now;
+            _lastOffHoldLogAt = RynthClock.Now;
             _host.Log($"[EquipDiag] not wielding 0x{(uint)mainId:X8} '{WeaponName(mainId)}' ({OffhandRules.KindLabel(kind)}): 0x{(uint)off:X8} '{offWo?.Name ?? "?"}' is in the off hand and {why} — the server refuses it otherwise");
         }
         return true;
@@ -282,7 +366,7 @@ public partial class CombatManager
         var offWo = _worldFilter[off];
         var kind = MainKindOf(_worldFilter[mainId]);
         if (OffhandRules.OffhandAllowed(kind, offWo != null && IsShieldItem(offWo))) return OffPrep.Ready;
-        if (mode == OffhandMode.None) return OffPrep.Blocked;
+        if (mode == OffhandMode.None && mainId != _pickWeaponId) return OffPrep.Blocked;
         var prep = DequipOffhand(off, $"before wielding 0x{(uint)mainId:X8} '{WeaponName(mainId)}' ({OffhandRules.KindLabel(kind)})", gateHeld);
         if (prep == OffPrep.Busy && _stowedOffhandId == 0) _stowedOffhandId = off;
         return prep;
@@ -291,7 +375,7 @@ public partial class CombatManager
     /// <summary>Put <paramref name="offId"/> (in the off hand) into an open pack: one move in flight, capped.</summary>
     private OffPrep DequipOffhand(int offId, string why, bool gateHeld = false)
     {
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         if (_offDequipPendingId != offId) _offDequipTries = 0;
         if (_offDequipPendingId == offId && (now - _offDequipAt).TotalMilliseconds < OffDequipResolveMs)
             return OffPrep.Busy;
@@ -305,7 +389,7 @@ public partial class CombatManager
             _host.Log($"[EquipDiag] off hand 0x{(uint)offId:X8} '{name}' didn't come off after {OffDequipMaxTries} tries — leaving the hands as they are for 2 min");
             return OffPrep.Blocked;
         }
-        int packId = OpenPackOverride?.Invoke() ?? WorldObjectCache.FindPackFor(_host, _worldFilter, includeMainPack: true, requireFree: 1);
+        int packId = OpenPackOverride?.Invoke() ?? WorldObjectCache.FindPackFor(_host, _worldFilter, includeMainPack: true, requireFree: 1, new[] { offId });
         if (packId == 0 || !_host.HasMoveItemInternal)
         {
             if (packId == 0) WorldObjectCache.WarnPackFull(_host, "can't put the shield away to change weapons");
@@ -332,7 +416,7 @@ public partial class CombatManager
     /// </summary>
     private bool OffhandFollowUp(WorldObject target, MonsterRule? rule, int mainId)
     {
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         FoldServerAnswer(OffhandTracker, now);
         var plan = OffhandPlanFor(target, rule, mainId);
         int off = OffhandInSlot();

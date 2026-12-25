@@ -84,6 +84,20 @@ internal static class Harness
         }
 
         Fn("chat", a => { W.IncomingChat(Str(a, 0), (int)Num(a, 1, 0)); return DynValue.Nil; });
+        // The server prompt answers: what the script armed, and the last prompt the "server" sent.
+        Fn("promptArm", a =>
+        {
+            var t = new Table(s);
+            t["Type"] = (double)FakeHost.ArmType; t["MinPercent"] = (double)FakeHost.ArmMinPercent;
+            t["TimeoutMs"] = (double)FakeHost.ArmTimeoutMs; t["Calls"] = (double)FakeHost.ArmCalls;
+            return DynValue.NewTable(t);
+        });
+        Fn("setLastPrompt", a =>
+        {
+            FakeHost.PromptSeq = (int)Num(a, 0); FakeHost.PromptType = (uint)Num(a, 1); FakeHost.PromptContext = (uint)Num(a, 2);
+            FakeHost.PromptPercent = (int)Num(a, 3, -1); FakeHost.PromptOutcome = (int)Num(a, 4); FakeHost.PromptAgeMs = (int)Num(a, 5);
+            return DynValue.Nil;
+        });
         Fn("chatInput", a =>
         {
             int eat = 0;
@@ -261,6 +275,12 @@ internal static class Harness
         });
         // A second script in the same plugin (another script competing for a handler).
         Fn("runScript", a => { Plugin!.RunCode(Str(a, 0), Str(a, 1)); return DynValue.Nil; });
+        // A script file in the (temp) Scripts folder, for "/lua start <name>" (replies.lua).
+        Fn("writeScript", a =>
+        {
+            System.IO.File.WriteAllText(System.IO.Path.Combine(RynthLuaPaths.Scripts, Str(a, 0) + ".lua"), Str(a, 1));
+            return DynValue.Nil;
+        });
         Fn("stopScript", a => DynValue.NewBoolean(Plugin!.StopScript(Str(a, 0))));
         Fn("scriptLoaded", a => DynValue.NewBoolean(Plugin!.ScriptIsLoaded(Str(a, 0))));
         Fn("scriptConsole", a => DynValue.NewString(Plugin!.ScriptConsoleText(Str(a, 0))));

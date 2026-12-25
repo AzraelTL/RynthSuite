@@ -26,6 +26,9 @@ public sealed class AmmoRecipe
     /// </summary>
     public int Rank { get; }
 
+    /// <summary>The kind of ammo without the launcher's noun: "Deadly Prismatic", "Greater Fire", "Plain".</summary>
+    public string Tier { get; }
+
     internal string HeadKey { get; }
     internal string ShaftKey { get; }
 
@@ -37,6 +40,7 @@ public sealed class AmmoRecipe
         Category = category;
         Difficulty = difficulty;
         Rank = difficulty + (output.Contains("Prismatic", StringComparison.OrdinalIgnoreCase) ? AmmoRecipes.PrismaticFirst : 0);
+        Tier = AmmoRecipes.TierOfOutput(output, category);
         HeadKey = AmmoRecipes.Normalize(head);
         ShaftKey = AmmoRecipes.Normalize(shaft);
     }
@@ -72,8 +76,9 @@ public static partial class AmmoRecipes
     /// <paramref name="tooHard"/> is the best one skipped for skill, so the caller can say so.
     /// </summary>
     public static AmmoRecipe? BestCraftable(IEnumerable<string> carriedNames, WeaponCategory category,
-                                            int fletching, out AmmoRecipe? tooHard)
+                                            int fletching, out AmmoRecipe? tooHard, string? tier = null)
     {
+        bool pinned = !IsHighest(tier);
         var carried = new HashSet<string>();
         foreach (string n in carriedNames)
             if (!string.IsNullOrEmpty(n)) carried.Add(Normalize(n));
@@ -82,12 +87,76 @@ public static partial class AmmoRecipes
         foreach (var r in Index.ByRank)
         {
             if (r.Category != category) continue;
+            if (pinned && !SameTier(r.Tier, tier!)) continue;
             if (!carried.Contains(r.HeadKey) || !carried.Contains(r.ShaftKey)) continue;
             if (SuccessChance(fletching, r.Difficulty) >= MinSuccessChance) return r;
             tooHard ??= r;
         }
         return null;
     }
+
+    // ── Which kind to make (a 2026-12-11 Discord report: Greater Prismatic bundles forgotten in the
+    // pack were used; "make only Deadly Prismatic"). The default, Highest available, is the best kind
+    // the pack and Fletching make reliably (BestCraftable's rank order: Deadly > Greater > plain);
+    // a pinned kind makes only that one, so other bundles in the pack are never touched.
+
+    /// <summary>The setting's value for no pin (an empty setting means the same).</summary>
+    public const string HighestAvailable = "Highest available";
+
+    /// <summary>True for no pin: empty, or "Highest available" / "highest" / "best".</summary>
+    public static bool IsHighest(string? tier)
+    {
+        if (string.IsNullOrWhiteSpace(tier)) return true;
+        string n = Normalize(tier);
+        return n == "highestavailable" || n == "highest" || n == "best" || n == "auto";
+    }
+
+    /// <summary>"Deadly Prismatic Arrow" (Bow) → "Deadly Prismatic"; "Arrow" → "Plain".</summary>
+    public static string TierOfOutput(string output, WeaponCategory category)
+    {
+        string o = (output ?? string.Empty).Trim();
+        string[] nouns = category switch
+        {
+            WeaponCategory.Crossbow => new[] { "Quarrel", "Bolt" },
+            WeaponCategory.Atlatl   => new[] { "Atlatl Dart", "Dart" },
+            _                       => new[] { "Arrow" },
+        };
+        foreach (string noun in nouns)
+            if (o.EndsWith(noun, StringComparison.OrdinalIgnoreCase))
+            {
+                string t = o.Substring(0, o.Length - noun.Length).Trim();
+                return t.Length == 0 ? "Plain" : t;
+            }
+        return o;
+    }
+
+    /// <summary>Two kinds are the same ignoring case, spaces and dashes ("deadly prismatic").</summary>
+    public static bool SameTier(string a, string b) => Normalize(a) == Normalize(b);
+
+    /// <summary>Every kind of ammo the recipes make, best first (by the best recipe's rank).</summary>
+    public static IReadOnlyList<string> Tiers => Index.Tiers;
+
+    /// <summary>The known kind a setting or a typed word names (any case/spacing), "" for Highest available, null when unknown.</summary>
+    public static string? ResolveTier(string? typed)
+    {
+        if (IsHighest(typed)) return string.Empty;
+        foreach (string t in Index.Tiers)
+            if (SameTier(t, typed!)) return t;
+        return null;
+    }
+
+    /// <summary>
+    /// About how much ammo one combine makes, for planning a top-off (Make ammo when low). The world
+    /// database's success amounts (read 2026-11-23): a plain "Bundle of" shaft makes 100 (Crystal
+    /// heads 250), a "Wrapped Bundle of" shaft 1000 (a few Greater Deadly and elemental wrapped
+    /// bundles 2500). The shaft decides, so this reads the shaft: 100 or 1000, never more than made.
+    /// </summary>
+    public static int EstimatedYield(AmmoRecipe recipe) =>
+        recipe.ShaftName.StartsWith("Wrapped", StringComparison.OrdinalIgnoreCase) ? 1000 : 100;
+
+    /// <summary>Infinite heads are not used up by a combine (only the shaft bundle is).</summary>
+    public static bool HeadIsInfinite(AmmoRecipe recipe) =>
+        recipe.HeadName.StartsWith("Infinite", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Rank of finished ammo on the recipes' scale (<see cref="AmmoRecipe.Rank"/>), or 1
     /// for ammo no recipe makes (quest arrows and the like) so crafted ammo outranks it.</summary>
@@ -103,6 +172,7 @@ public static partial class AmmoRecipes
         if (string.IsNullOrEmpty(name)) return false;
         string n = Normalize(name);
         if (n.Contains("bundle") || n.Contains("wrapped")) return false;
+        if (n.Contains("charm")) return false;   // "Split Arrow Charm": a switch, using it turned it on and off (cd9f)
         if (n.Contains("arrowhead") || n.Contains("arrowshaft")) return false;
         if (n.Contains("quarrelhead") || n.Contains("quarrelshaft")) return false;
         if (n.Contains("darthead") || n.Contains("dartshaft")) return false;
@@ -143,6 +213,7 @@ public static partial class AmmoRecipes
     {
         public static readonly AmmoRecipe[] ByRank = All.OrderByDescending(r => r.Rank).ToArray();
         public static readonly Dictionary<(WeaponCategory, string), int> OutputRank = Build();
+        public static readonly string[] Tiers = ByRank.Select(r => r.Tier).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
         private static Dictionary<(WeaponCategory, string), int> Build()
         {

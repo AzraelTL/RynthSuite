@@ -80,9 +80,13 @@ internal static class NativeLootTests
         Check.Eq(a1, LootAction.Keep, "Keep listed first");
         Check.True(ReferenceEquals(r1, keep), "the first rule object is returned");
 
+        // R-20261206-164854-7602: a Salvage rule never takes what a Keep rule further down takes.
         var (a2, r2) = LootEvaluator.Classify(Profile(salvage, keep), gem, null);
-        Check.Eq(a2, LootAction.Salvage, "Salvage listed first");
-        Check.True(ReferenceEquals(r2, salvage), "order decides, not action");
+        Check.Eq(a2, LootAction.Keep, "Salvage listed first: the Keep rule below still wins");
+        Check.True(ReferenceEquals(r2, keep), "the Keep rule object is returned");
+        var sell = Rule("Sell gems", LootAction.Sell, new ObjectClassCondition { ObjectClass = AcObjectClass.Gem });
+        Check.Eq(LootEvaluator.Classify(Profile(salvage, sell), gem, null).action, LootAction.Salvage, "Salvage above Sell: list order");
+        Check.Eq(LootEvaluator.Classify(Profile(sell, salvage), gem, null).action, LootAction.Sell, "Sell above Salvage: list order");
 
         // A non-matching rule in front does not block a later match.
         var armorOnly = Rule("Armor", LootAction.Keep, new ObjectClassCondition { ObjectClass = AcObjectClass.Armor });

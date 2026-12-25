@@ -29,7 +29,11 @@ internal enum PatrolCoverage
 internal sealed record DungeonPatrolOptions
 {
     public const int    MaxDeadEndCellsMin = 0,     MaxDeadEndCellsMax = 30,     MaxDeadEndCellsDefault = 10;
-    public const double WallClearanceMin = 0.5,  WallClearanceMax = 2.0,   WallClearanceDefault = 1.0;
+    // 2026-12-14: 1.0 / 2.0 before. "At least this far from walls where there is room": a bigger distance centres the
+    // walk in a corridor narrower than twice it (the crossings take the most clearance the room allows) and keeps it well
+    // off the walls in open rooms. 2.5 m is about what a hand-made route through Crystalline (0x00C7, the tightest
+    // corridors around) keeps, and it never cost a corridor.
+    public const double WallClearanceMin = 0.5,  WallClearanceMax = 4.0,   WallClearanceDefault = 2.5;
     public const double LookInRoomMin = 3.0,     LookInRoomMax = 40.0,     LookInRoomDefault = 10.0;
     public const double SightMin = 5.0,          SightMax = 60.0,          SightDefault = 20.0;
 

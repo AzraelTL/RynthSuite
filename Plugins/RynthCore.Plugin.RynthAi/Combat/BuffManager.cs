@@ -47,6 +47,8 @@ public partial class BuffManager : IDisposable
     // off buffs under RebuffTopOffSecondsRemaining; Force Rebuff recasts everything.
     private bool _isAutoBatchRebuff = false;
     private int _lastLivePlayerEnchantCount = -1;   // previous live registry read; -1 = none yet
+    private DateTime _firstEmptyReadAt = DateTime.MinValue;   // an empty first read, not yet believed
+    private const double LoginEmptyConfirmSec = 20;
     private int _pendingSpellId = 0;
     private Action<string>? _onCastResolved;
 
@@ -183,14 +185,26 @@ public partial class BuffManager : IDisposable
     private readonly Dictionary<int, DateTime> _buffFailCooldownUntil = new();
     private const double BuffFailCooldownSec = 120.0;
 
-    // A vital spell LEVEL the server refused for missing components (Revitalize, Heal, Stamina
-    // to Mana...): that level is passed over for NoComponentsLevelSec and the next lower level
-    // with components is cast instead. It used to park the whole family, then retry the same
-    // top level the character had no components for (2026-10-08).
-    private readonly Dictionary<int, DateTime> _noComponentsUntil = new();
-    private const double NoComponentsLevelSec = 600.0;
-    private bool LevelLacksComponents(int spellId)
-        => _noComponentsUntil.TryGetValue(spellId, out DateTime until) && DateTime.Now < until;
+    // A spell LEVEL the server refused for missing components (a vital: Revitalize, Heal, Stamina
+    // to Mana...; a buff since 2026-11-27): that level is passed over for SpellManager
+    // .NoComponentsSec and the next lower level is cast instead. It used to park the whole family,
+    // then retry the same top level the character had no components for (2026-10-08); a buff still
+    // did that until 2026-11-27. The list is SpellManager's, shared with combat's spell choice.
+    private bool LevelLacksComponents(int spellId) => _spellManager.LacksComponents(spellId);
+
+    /// <summary>
+    /// A hard refusal answers the last cast sent (ActionPacer.LastCastSpellId); it is the pending
+    /// buff's or vital's unless another cast (combat's) went out after it. Before, an attack refused
+    /// for components while a heal was pending parked the heal. True with nothing to tell.
+    /// </summary>
+    private static bool RefusalIsForPending(int pendingSpellId)
+    {
+        int last = ActionPacer.LastCastSpellId;
+        return pendingSpellId == 0 || last == 0 || last == pendingSpellId;
+    }
+
+    /// <summary>A spell the server refused for components: (spell name, what RynthAi does instead). The plugin shows it (Huds/CastWarningHud).</summary>
+    internal Action<string, string>? NoComponentsWarning { get; set; }
 
     // Per-family SILENT no-show counter. Distinct from _buffFailCooldownUntil
     // (which catches chat-explicit hard rejects). This catches the /god case:
@@ -283,7 +297,7 @@ public partial class BuffManager : IDisposable
     private readonly CastTracker _cast;
 
     /// <summary>Clock for the cast-safety timing (give-up, server wait, held-cast nudge, stance
-    /// settle). The host tests replace it; everything else here reads DateTime.Now.</summary>
+    /// settle). The host tests replace it; everything else here reads RynthClock.Now.</summary>
     internal Func<DateTime> Clock { get => _cast.Clock; set => _cast.Clock = value; }
     private DateTime Now => _cast.Now;
 
@@ -293,6 +307,9 @@ public partial class BuffManager : IDisposable
     internal BuffCastChain Chain => _chain;
     /// <summary>This tick skipped the animation gate (the fast path): only a buff cast may go out.</summary>
     private bool _fastChainTick;
+    /// <summary>This tick skipped the animation gate for a vital cast in the between-fights top-off
+    /// (FastVitalChainNow): only a vital spell cast may go out; a kit, potion or buff waits a tick.</summary>
+    private bool _fastVitalTick;
     private string _fastChainWhy = "";
 
     // Held-cast nudge (2026-10-05): a cast the server holds open (incantation, no result) is
@@ -310,6 +327,8 @@ public partial class BuffManager : IDisposable
     private const double BusyHealRetryMs   = 1500;
     // Refusals in a row (with backoff, about 3.5 s or more) before StopCompletely: longer than any real gesture.
     private const int BusyStopAtStreak     = 4;
+    // The player's hand-cast refusal line was logged for this run (cleared by a refusal outside one).
+    private bool _handRefusalLogged;
 
     // "Not enough mana" refusal (see OnChatWindowText): the refused family rests
     // briefly and buffing pauses; neither is a silent-no-show strike.
@@ -349,8 +368,157 @@ public partial class BuffManager : IDisposable
     /// <summary>Tests: whether a monster is within Monster Range (else CombatManager decides).</summary>
     internal Func<bool>? InCombatOverride { get; set; }
 
-    private bool InCombatNow() => InCombatOverride?.Invoke()
-        ?? _combatManager?.HasCloseThreat(System.Math.Max(1, _settings.MonsterRange)) == true;
+    private bool InCombatNow()
+    {
+        bool beingHit = HealthFellRecently();   // first: it keeps its record on every pass
+        return InCombatOverride?.Invoke()
+            ?? (_combatManager?.HasCloseThreat(System.Math.Max(1, _settings.MonsterRange)) == true || beingHit);
+    }
+
+    // Health falling means a fight, whatever the scan says. A mob behind a wall isn't in the scan,
+    // so a character it was hitting read as idle: every hit put him under Top Off HP, the heal took
+    // the tick, and nothing else ran until it stopped (2026-11-06: 45 s of kits with the mob hitting
+    // him once a second). With the fight lines he heals at Heal At and otherwise gets on with it.
+    private const double HealthFellCountsMs = 5000;
+    private int _healthFellLastPct = -1;
+    private DateTime _healthFellAt = DateTime.MinValue;
+
+    private bool HealthFellRecently()
+    {
+        int pct = _vitals.HealthPct;
+        DateTime now = RynthClock.Now;
+        if (_healthFellLastPct >= 0 && pct < _healthFellLastPct) _healthFellAt = now;
+        _healthFellLastPct = pct;
+        return _healthFellAt != DateTime.MinValue && (now - _healthFellAt).TotalMilliseconds < HealthFellCountsMs;
+    }
+
+    // ── Buffs in a fight (2026-11-07; 2026-11-20; the rule since 2026-12-01) ──
+    // 2026-11-07: a character cast four weapon auras (2.4 s each) one after another with a golem's Force Bolts
+    // hitting him and his health under Heal At; the emergency heal then waited for the last aura's cast and
+    // he died. Since then no buff cast starts in a fight while health is under Heal At: the heals go first.
+    // 2026-11-20 (DreamWeave Thread 0x5C47, two buffs dispelled mid-fight and recast with a Rager on him):
+    // every buff waited for the fight's end. At a spot that never empties that never came (2026-11-25,
+    // R-20261125-130039-e3bc: buffs waited almost 7 hours, ran out, the character died); a 2-minute cap
+    // followed. Since 2026-12-01: once a buff is under the set timer, the rebuff starts regardless; the idle
+    // rebuff is the higher timer and picks quiet moments, and when a monster comes the fight goes on until a
+    // buff reaches the regular timer.
+    // So: a buff at or under Rebuff With (RebuffSecondsRemaining), or gone, is rebuffed now, fight or not;
+    // a run it starts carries on in a fight. Only health under Heal At in a fight holds a cast back. The
+    // earlier line (Rebuff When Idle's margin) is used only while idle (IdleTopOffNow); an early run stops
+    // when a monster comes (EndIdleTopOffRun), and in a fight a buff is due only at Rebuff With again.
+    // Dispels (2026-12-01, an option): with Recast dispelled buffs in a fight
+    // (RecastDispelledInFight) off, a fight with only gone buffs due (none present and at Rebuff With) waits
+    // for its end, as 2026-11-20; a run under way, or one a buff at Rebuff With starts, still goes.
+    private bool _buffFightWaitOn;                         // a wait with buffs to cast was logged
+    private DateTime _buffFightWaitSince = DateTime.MinValue;
+    private DateTime _buffFightNeedCheckedAt = DateTime.MinValue;
+    private bool _buffFightRunLogged;                      // "rebuffing in the fight" logged for this fight
+
+    /// <summary>True when no new buff cast may start: in a fight with health under Heal At. Logs the start
+    /// (when there are buffs to cast) and the end of each wait, and once per fight a rebuff that goes in it.</summary>
+    public bool BuffsWaitForFight()
+    {
+        bool fight = InCombatNow();
+        bool hurt = _settings.HealAt > 0 && _vitals.HealthPct > 0 && _vitals.HealthPct < _settings.HealAt;
+        DateTime now = RynthClock.Now;
+        if (!fight) _buffFightRunLogged = false;
+        bool dispelWait = fight && !hurt && !_settings.RecastDispelledInFight && !_isForceRebuffing
+                          && NeedsAnyBuff() && !AnyBuffOnTimer(BuildDynamicBuffList(), _settings.RebuffSecondsRemaining);
+        bool wait = fight && (hurt || dispelWait);
+        if (!wait)
+        {
+            if (_buffFightWaitOn)
+                _host.Log($"[Buff] buffs go on: {(!fight ? "the fight is over" : $"health {_vitals.HealthPct}%, back over Heal At")} (they waited {(now - _buffFightWaitSince).TotalSeconds:0} s).");
+            _buffFightWaitOn = false;
+            if (fight && !_buffFightRunLogged && (_isForceRebuffing || (now - _buffFightNeedCheckedAt).TotalMilliseconds >= 1000))
+            {
+                _buffFightNeedCheckedAt = now;
+                if (_isForceRebuffing || NeedsAnyBuff())
+                {
+                    _buffFightRunLogged = true;
+                    _host.Log(_isForceRebuffing && !_isAutoBatchRebuff
+                        ? $"[Buff] rebuffing in the fight ({FightWhy(false)}): the Force Rebuff you asked for."
+                        : $"[Buff] rebuffing in the fight ({FightWhy(false)}): a buff is at or under Rebuff With ({_settings.RebuffSecondsRemaining} s) or gone, so it goes now.");
+                }
+            }
+            return false;
+        }
+        // Logged only when something is held back (a fight with every buff up isn't a wait); asked once a second.
+        if (!_buffFightWaitOn && (now - _buffFightNeedCheckedAt).TotalMilliseconds >= 1000)
+        {
+            _buffFightNeedCheckedAt = now;
+            if (NeedsAnyBuff())
+            {
+                _buffFightWaitOn = true;
+                _buffFightWaitSince = now;
+                _host.Log(dispelWait
+                    ? $"[Buff] buffs wait: {FightWhy(false)}; a dispelled buff waits for the fight's end (Recast dispelled buffs in a fight is off)."
+                    : $"[Buff] buffs wait: {FightWhy(hurt)}; the heals first, the buffs once health is back over Heal At or the fight is over.");
+            }
+        }
+        return true;
+    }
+
+    private string FightWhy(bool hurt)
+    {
+        string why = InCombatOverride != null ? "a fight"
+            : _combatManager?.HasCloseThreat(System.Math.Max(1, _settings.MonsterRange)) == true
+                ? $"a monster within Monster Range ({_settings.MonsterRange} yd)"
+                : "health falling (something is hitting you)";
+        return hurt ? $"{why}, health {_vitals.HealthPct}% under Heal At {_settings.HealAt}%" : why;
+    }
+
+    // ── Rebuff When Idle (RebuffWhenIdle + RebuffIdleMarginMinutes; VTank's "idlebufftopoff") ──
+    // The checkbox was saved and shown since the first version but nothing read it (a player asked,
+    // 2026-10-30, whether "buff only when idle" was implemented). What it means (the owner): an earlier
+    // timer for idle moments. The regular rebuff is unchanged: a buff at or under Rebuff With
+    // (RebuffSecondsRemaining), or dispelled, is recast at once, fight or not (2026-11-20 to 12-01 it waited
+    // for the fight's end; now only health under Heal At in a fight holds it, BuffsWaitForFight). With the option
+    // on and the bot idle (IdleForTopOff: no fight target, no monster within Monster Range, no corpse
+    // to loot, no salvage), a rebuff run also starts once a buff is at or under Rebuff With plus the
+    // margin (default 2 minutes). Such an early run never starts in a fight, and one under way stops
+    // at the next safe point (no cast in flight) when the bot stops being idle; the regular rules take
+    // over. Margin 0: nothing added. Force Buff, heals and vitals are not touched.
+
+    /// <summary>The bot is idle enough for an early top-off (set by RynthAiPlugin.IdleForBuffTopOff;
+    /// tests set it). Null = never: no early top-off.</summary>
+    internal Func<bool>? IdleForTopOff { get; set; }
+
+    /// <summary>Rebuff When Idle's margin in seconds (0 when off or set to 0).</summary>
+    internal int IdleMarginSec => _settings.RebuffWhenIdle ? Math.Max(0, _settings.RebuffIdleMarginMinutes) * 60 : 0;
+
+    /// <summary>An early top-off may run now: the option is on with a margin, and the bot is idle.</summary>
+    internal bool IdleTopOffNow()
+    {
+        if (IdleMarginSec <= 0 || IdleForTopOff == null) return false;
+        try { return IdleForTopOff(); } catch { return false; }
+    }
+
+    /// <summary>The line a buff is rebuffed at now: Rebuff With, plus the idle margin while an idle
+    /// top-off may run.</summary>
+    internal int RebuffLineSec() => _settings.RebuffSecondsRemaining + (IdleTopOffNow() ? IdleMarginSec : 0);
+
+    /// <summary>The rebuff run under way was started by the idle margin alone (nothing was at or under
+    /// Rebuff With): it stops when the bot stops being idle.</summary>
+    private bool _isIdleTopOffRun;
+
+    /// <summary>The line an automatic run tops off under (with RebuffTopOffSecondsRemaining): Rebuff With,
+    /// plus the margin for an early top-off run, so the buff that started it is always in it.</summary>
+    private int BatchRebuffLineSec => _settings.RebuffSecondsRemaining + (_isIdleTopOffRun ? IdleMarginSec : 0);
+
+    /// <summary>Early top-off runs started (tests, status).</summary>
+    internal int IdleTopOffRuns { get; private set; }
+
+    /// <summary>An early top-off run stops (a fight, a corpse, salvage): the regular rules take over.</summary>
+    private void EndIdleTopOffRun()
+    {
+        _isForceRebuffing = false;
+        _isAutoBatchRebuff = false;
+        _isIdleTopOffRun = false;
+        ClearRunFamilies();
+        _chain.PassEnd("idle top-off stopped", s => _host.Log(s));
+        _host.Log("[Buff] Rebuff When Idle: the bot is no longer idle (a fight, a corpse or salvage): the early top-off stops; buffs under Rebuff With are still rebuffed as usual.");
+    }
 
     /// <summary>
     /// A spell's mana cost: its BaseMana from the portal.dat SpellTable, the most it can cost
@@ -380,8 +548,8 @@ public partial class BuffManager : IDisposable
     /// not usable). Cached for a second: the arbiter asks every tick.</summary>
     private int TopStaminaToManaId()
     {
-        if ((DateTime.Now - _topS2MAt).TotalMilliseconds < 1000) return _topS2MId;
-        _topS2MAt = DateTime.Now;
+        if ((RynthClock.Now - _topS2MAt).TotalMilliseconds < 1000) return _topS2MId;
+        _topS2MAt = RynthClock.Now;
         _topS2MId = IsSkillUsable(AcSkillType.LifeMagic)
             ? _spellManager.GetDynamicSelfBuffId("Stamina to Mana Self", AcSkillType.LifeMagic, LevelLacksComponents)
             : 0;
@@ -398,6 +566,38 @@ public partial class BuffManager : IDisposable
         if (cost <= 0 || max <= 0 || cost >= max) return 0;
         int reserve = (int)Math.Ceiling(cost * ManaReserveFactor);
         return Math.Min(reserve, cost + (max - cost) / 2);
+    }
+
+    /// <summary>Logged once per stretch under Get Mana At: buffing goes on because nothing can refill
+    /// mana (CheckBuffs' mana floor).</summary>
+    private bool _manaFloorNoRefillLogged;
+
+    /// <summary>Heals the mana floor keeps mana for when nothing can refill it.</summary>
+    internal const int ManaFloorHeals = 2;
+
+    /// <summary>
+    /// The mana the Get Mana At floor keeps when nothing can refill it: ManaFloorHeals casts of the
+    /// Heal Self vitals would cast now (0 when none is known or Life Magic isn't usable).
+    /// </summary>
+    internal int ManaFloorHealReserve()
+    {
+        int heal = IsSkillUsable(AcSkillType.LifeMagic)
+            ? _spellManager.GetDynamicSelfBuffId("Heal Self", AcSkillType.LifeMagic, LevelLacksComponents)
+            : 0;
+        int cost = heal != 0 ? SpellManaCost(heal) : 0;
+        return cost > 0 ? ManaFloorHeals * cost : 0;
+    }
+
+    /// <summary>True when no mana potion could be drunk at all (Use Potions off, or none listed or
+    /// in the pack); false while one exists but waits (drunk under 2.5 s ago, a cast holds it).</summary>
+    private bool NoManaPotionToDrink()
+    {
+        if (!_settings.UsePotions || _worldObjectCache == null) return true;
+        if (HasListedPotion("ManaPotion")) return false;
+        foreach (var wo in _worldObjectCache.GetDirectInventory(forceRefresh: false))
+            if (!IsKitName(wo.Name) && string.Equals(RynthCore.Plugin.RynthAi.LegacyUi.LegacyWeaponsUi.PotionType(wo), "ManaPotion", StringComparison.OrdinalIgnoreCase))
+                return false;
+        return true;
     }
 
     /// <summary>Combat fights with magic (CombatManager's chosen weapon is a wand; before it chose,
@@ -432,14 +632,14 @@ public partial class BuffManager : IDisposable
         if (id == 0 || !StaminaAllowsStaminaToMana()) return false;
         int family = SpellTableStub.GetById(id)?.Family ?? 0;
         return !(family != 0 && _buffFailCooldownUntil.TryGetValue(family, out DateTime until)
-                 && (until - DateTime.Now).TotalSeconds > LowManaHealRestSec);
+                 && (until - RynthClock.Now).TotalSeconds > LowManaHealRestSec);
     }
 
     /// <summary>Stamina lets Stamina to Mana go: over 15%, or a stamina kit or listed stamina potion
     /// can bring it there. Not Revitalize: it costs mana itself, and trading mana for stamina and
     /// back while attacks wait could keep a caster from attacking for minutes.</summary>
     private bool StaminaAllowsStaminaToMana() => _vitals.StaminaPct > StaminaToManaFloorPct()
-        || BestPackStaminaKit() != null
+        || (BestPackStaminaKit() != null && KitSkillBlock() == null)   // no stamina kit with Healing untrained
         || (_settings.UsePotions && HasListedPotion("StaminaPotion", "Stamina"));
 
     /// <summary>
@@ -461,7 +661,7 @@ public partial class BuffManager : IDisposable
         spellName = id != 0 ? SpellTableStub.GetById(id)?.Name ?? "Stamina to Mana" : "Stamina to Mana";
         if (id == 0 || _vitals.MaxMana == 0) return false;
         if (cost > 0) return _vitals.CurrentMana < cost && AffordableVitalId("Stamina to Mana Self") == 0;
-        return (DateTime.Now - _lastManaRefusalAt).TotalMilliseconds < ManaRefusalMemoryMs;
+        return (RynthClock.Now - _lastManaRefusalAt).TotalMilliseconds < ManaRefusalMemoryMs;
     }
 
     /// <summary>The highest level of a vital spell whose known cost current mana can pay (a level
@@ -483,7 +683,7 @@ public partial class BuffManager : IDisposable
     internal bool WantsManaNow()
     {
         if (!_settings.IsMacroRunning || _vitals.MaxMana == 0) return false;
-        if (DateTime.Now < _manaUnavailableUntil) return false;
+        if (RynthClock.Now < _manaUnavailableUntil) return false;
         if (!InCombatNow() || !FightsWithMagic()) return false;
         return ManaUnderLine(true, out _) && ManaRefillPossible();
     }
@@ -549,7 +749,7 @@ public partial class BuffManager : IDisposable
             _sameManaCasts++;
             if (_sameManaCasts == StuckManaCasts)
             {
-                _stuckManaSince = DateTime.Now;
+                _stuckManaSince = RynthClock.Now;
                 _host.Log($"[RynthAi] Vitals: the mana reading has not moved over {StuckManaCasts + 1} buff casts ({cur}/{_vitals.MaxMana}); buffs wait for a fresh reading (up to {StuckManaHoldSec:0} s).");
             }
         }
@@ -563,7 +763,7 @@ public partial class BuffManager : IDisposable
     {
         if (_sameManaCasts < StuckManaCasts) return false;
         if (_vitals.CurrentMana != _lastBuffCastMana
-            || (DateTime.Now - _stuckManaSince).TotalSeconds >= StuckManaHoldSec)
+            || (RynthClock.Now - _stuckManaSince).TotalSeconds >= StuckManaHoldSec)
         {
             _host.Log($"[RynthAi] Vitals: mana reading {(_vitals.CurrentMana != _lastBuffCastMana ? "moved" : "still the same after " + StuckManaHoldSec.ToString("0") + " s")}: {_lastBuffCastMana} -> {_vitals.CurrentMana}/{_vitals.MaxMana}; buffs go on.");
             _sameManaCasts = 0;
@@ -598,28 +798,28 @@ public partial class BuffManager : IDisposable
             // rebuff ran mana under Stamina to Mana's own cost (2026-10-15): wait for it instead, up to
             // ReserveWaitMaxSec. With no Stamina to Mana at all nothing refills: the buff goes.
             if (TopStaminaToManaId() == 0) return false;
-            if (_reserveWaitSince == DateTime.MinValue) _reserveWaitSince = DateTime.Now;
-            if ((DateTime.Now - _reserveWaitSince).TotalSeconds >= ReserveWaitMaxSec)
+            if (_reserveWaitSince == DateTime.MinValue) _reserveWaitSince = RynthClock.Now;
+            if ((RynthClock.Now - _reserveWaitSince).TotalSeconds >= ReserveWaitMaxSec)
             {
-                if ((DateTime.Now - _reserveOverLoggedAt).TotalSeconds >= 30)
+                if ((RynthClock.Now - _reserveOverLoggedAt).TotalSeconds >= 30)
                 {
-                    _reserveOverLoggedAt = DateTime.Now;
+                    _reserveOverLoggedAt = RynthClock.Now;
                     _host.Log($"[RynthAi] Vitals: {buffName} goes under the mana reserve ({cur}/{_vitals.MaxMana}, reserve {ManaReserve()}): Stamina to Mana could not go for {ReserveWaitMaxSec:0} s ({Why(_vitalWhy)}).");
                 }
                 return false;
             }
             LastBuffSkipReason = $"mana {cur}/{_vitals.MaxMana}: {buffName} would leave it under the reserve ({ManaReserve()}); waiting for Stamina to Mana";
-            if ((DateTime.Now - _buffManaWaitLoggedAt).TotalSeconds >= 30)
+            if ((RynthClock.Now - _buffManaWaitLoggedAt).TotalSeconds >= 30)
             {
-                _buffManaWaitLoggedAt = DateTime.Now;
+                _buffManaWaitLoggedAt = RynthClock.Now;
                 _host.Log($"[RynthAi] Vitals: buffing waits: {LastBuffSkipReason} (Stamina to Mana: {Why(_vitalWhy)})");
             }
             return true;
         }
         LastBuffSkipReason = $"mana {cur}/{_vitals.MaxMana} is under {buffName}'s cost ({cost}); waiting for regen";
-        if ((DateTime.Now - _buffManaWaitLoggedAt).TotalSeconds >= 30)
+        if ((RynthClock.Now - _buffManaWaitLoggedAt).TotalSeconds >= 30)
         {
-            _buffManaWaitLoggedAt = DateTime.Now;
+            _buffManaWaitLoggedAt = RynthClock.Now;
             _host.Log($"[RynthAi] Vitals: buffing waits: {LastBuffSkipReason} (Stamina to Mana: {Why(_vitalWhy)})");
         }
         return true;
@@ -692,30 +892,34 @@ public partial class BuffManager : IDisposable
     // stow the bow into a capacity-verified open pack FIRST (AutoCram pattern), then wield
     // the wand. All paths are bounded so a stale/no-op dequip or unwieldable wand can never
     // loop forever; on exhaustion the buff family is parked and the bot fights unbuffed.
-    // Switch like a player (2026-10-06): a use of the wand goes through ClientUISystem::UseObject,
-    // the client's double-click, which puts the weapon in hand away by itself (ACE's
-    // DoHandleActionGetAndWieldItem: "the client handles dequipping a lot of conflicting items
-    // automatically"). Drakkon's axe -> wand took 4.2 s with the pack move first (1.2 s for it,
-    // then the swap gate's flat 3 s). The pack move stays as the fallback: once a use hasn't
-    // got the wand into the hand in WieldResolveTimeoutMs, the weapon goes into a pack first.
-    // Not for the rest of the session on one miss (2026-10-14): a swap the server never finished
-    // because Drakkon died (13:40) set it, and every later heal from melee took the pack route, the
-    // move plus the swap gate's flat 3 s, 4+ s with nothing healing; he died twice more. Now one miss
-    // sends the next swap through the pack and the one after tries the use again; two misses in a
-    // row keep the pack route. A swap a death or a portal cut short counts for nothing
-    // (ForgetPendingWield).
-    private int _directSwapMisses;      // direct swaps in a row that didn't get the wand into the hand
-    private bool _packFirstNext;        // the next swap goes through the pack (one miss)
-    private bool _pendingWieldDirect;   // the wand's use in flight was a direct swap (a weapon in hand)
-    internal const int DirectSwapMissesToStick = 2;
-    private bool PackFirst => _packFirstNext || _directSwapMisses >= DirectSwapMissesToStick;
-    // The swap gate's claim count when the wand's use went out: a later claim means another swap
-    // (combat putting the axe back, 12:39 on 10-06) changed the hands, so the result says nothing.
-    private long _pendingWieldClaim;
-    private int _bowDequipPendingId;
-    private DateTime _bowDequipAt = DateTime.MinValue;
-    private int _bowDequipAttempts;
-    private const int BowDequipMaxAttempts = 3;
+    // The wand swap, as fast as the server allows (2026-10-22, HandSwapSequence): the off hand into
+    // a pack, then the main hand, then the wand wielded into the Held slot, each the moment the
+    // server's wielded list says the last step landed. One claim of the swap gate is held for all
+    // of it. Before, Drakkon's two Hand Wraps -> Sceptre took 7.2 s to the first cast: each pack
+    // move held the next step the gate's flat 3 s, and the client's own use of the wand (the route
+    // tried first) takes the main hand first, which costs the off hand a second stance change.
+    // The why, step by step, is at the top of HandSwapSequence.
+    private readonly HandSwapSequence _wandSwap = new();
+    private bool _wandSwapOpen;            // started and not yet finished (its log line and the gate's release are owed)
+    private int _wandSwapWandId;
+    private bool _wandSwapForBuff;
+    private int _wandSwapMainAtStart;      // the main hand's weapon when it began (put back if the swap fails)
+    private int _wandSwapLastMoved;        // its last pack move or wield: the gate holds the next swap after it
+    private DateTime _wandSwapTouchedAt = DateTime.MinValue;   // EnsureMagicMode last asked for it
+    // Not asked for this long (the heal or buff no longer needs it): the swap stops, not a failure.
+    // Longer than the pacer holds the vitals step for our own peace request (ModeMaxMs 2 s).
+    private const double WandSwapAbandonMs = 3000;
+    // The wand went on in a combat mode: the server switches to Magic itself (ACE TryShuffleStance),
+    // after the stance change of the last unwield. Our own ChangeCombatMode(Magic) waits this long for
+    // it: a second stance change queued behind the server's is how a cast gets held open.
+    private DateTime _serverMagicDueUntil = DateTime.MinValue;
+    private const double ServerMagicWaitMs = 2500;
+    // A swap that went through peace just put the wand in hand: Magic is asked for at once (see the request).
+    private DateTime _magicAfterPeaceUntil = DateTime.MinValue;
+    private const double MagicAfterPeaceMs = 2500;
+    /// <summary>The last wand swap: how long it took and its steps with the server's answer times.</summary>
+    internal double LastWandSwapMs { get; private set; }
+    internal string LastWandSwapTrail { get; private set; } = "";
     private int _wieldGateFailCount;
     private const int WieldGateFailMax = 3;
     private bool _wandSwapExhausted;   // per-EnsureMagicMode(forBuff) signal: swap can't succeed now
@@ -752,11 +956,14 @@ public partial class BuffManager : IDisposable
         get => _busyCount;
         set
         {
+            if (value > 0 && _busyCount <= 0) _busyRoseAt = Now;   // the heal grace counts from the rise (BusyHoldsHeal)
             _busyCount = value;
             _busyGate.NoteCount(value, UseDoneSeqNow());
         }
     }
     private int _busyCount;
+    // When the busy count last rose from 0 (the heal grace in BusyHoldsHeal).
+    private DateTime _busyRoseAt = DateTime.MinValue;
 
     // A heal and a leftover busy count (2026-10-05, a mage's heals "sometimes several seconds
     // late"): a war or void cast raises the plugin's busy count, and AC lowers its own count
@@ -776,15 +983,28 @@ public partial class BuffManager : IDisposable
     /// True while the busy count should hold a heal: it is positive and not a leftover. A leftover
     /// (a UseDone arrived after the count last rose and no cast gesture is animating: the server
     /// finished every action behind it) is cleared here, as combat does, and lets the heal go.
+    /// So is a count up ActionPacer.HealGraceMs since it rose (the heal grace, below).
     /// </summary>
     internal bool BusyHoldsHeal()
     {
         if (BusyCount <= 0) return false;
         bool gesture = _host.HasGetCastBusyState && !_host.CanCastNow;
-        if (!_busyGate.IsStale(BusyCount, _host.HasUseDoneSeq, UseDoneSeqNow(), gesture)) return true;
+        string why;
+        if (_busyGate.IsStale(BusyCount, _host.HasUseDoneSeq, UseDoneSeqNow(), gesture))
+            why = "the server finished the action (UseDone)";
+        else
+        {
+            // The heal grace: the count can't say what it waits for (a lost UseDone leaves it up until
+            // the 5 s force-clear), so it holds a heal ActionPacer.HealGraceMs at most, timed from its
+            // rise so it does not add to the pacer's own hold. The pacer and the cast gate still hold
+            // a heal for an action the server hasn't answered and for a gesture that is animating.
+            double upMs = (Now - _busyRoseAt).TotalMilliseconds;
+            if (upMs < ActionPacer.HealGraceMs) return true;
+            why = $"the count has been up {upMs:0} ms (heal grace)";
+        }
         int was = BusyCount;
         StaleBusyClears++;
-        _onStaleBusy?.Invoke($"vitals: health is under a heal line and the server finished the action (UseDone) — was {was}");
+        _onStaleBusy?.Invoke($"vitals: health is under a heal line and {why} - was {was}");
         if (BusyCount > 0) BusyCount = 0;   // no callback, or the shared mirror was already 0
         _busyGate.Reset();
         return false;
@@ -897,6 +1117,9 @@ public partial class BuffManager : IDisposable
         {
             System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(_buffTimerPath)!);
             var lines = new List<string>();
+            // Keyed to the character's age when it can be read (see BuffTimerAge), else wall-clock as before.
+            bool haveAge = TryReadAge(out double ageNow);
+            DateTime saveNow = RynthClock.Now;
             foreach (var kvp in _ramBuffTimers)
             {
                 var info = kvp.Value;
@@ -905,13 +1128,26 @@ public partial class BuffManager : IDisposable
                 // server-side, so it must be re-proven by a fresh live read,
                 // not restored from disk as still-active.
                 if (info.IsPermanent) continue;
-                lines.Add($"ram|{kvp.Key}|{info.Expiration.Ticks}|{info.SpellLevel}|{info.SpellName}");
+                if (haveAge)
+                    lines.Add(BuffTimerAge.Format(BuffTimerAge.RamTag, 0, kvp.Key, info.Expiration, info.Expiration, info.SpellLevel, info.SpellName, ageNow, saveNow));
+                else
+                    lines.Add($"ram|{kvp.Key}|{info.Expiration.Ticks}|{info.SpellLevel}|{info.SpellName}");
             }
             foreach (var kvp in _itemSpellTimers)
             {
                 var info = kvp.Value;
-                lines.Add($"item|{kvp.Key}|{info.CastAt.Ticks}|{info.ExpiresAt.Ticks}|{info.SpellLevel}|{info.SpellName}");
+                if (haveAge)
+                    lines.Add(BuffTimerAge.Format(BuffTimerAge.ItemTag, 0, kvp.Key, info.CastAt, info.ExpiresAt, info.SpellLevel, info.SpellName, ageNow, saveNow));
+                else
+                    lines.Add($"item|{kvp.Key}|{info.CastAt.Ticks}|{info.ExpiresAt.Ticks}|{info.SpellLevel}|{info.SpellName}");
             }
+            // Age-keyed lines still waiting for the age to be readable: written back as they were read,
+            // so a save before the restore doesn't drop them.
+            foreach (string[] pending in _pendingAgeLines) lines.Add(string.Join("|", pending));
+            foreach (int fam in _auraOnPlayer) lines.Add($"auraplayer|{fam}");
+            // Last: a build from before the shield's lines reads them as old-style lines that
+            // expired long ago (no exception, so the lines above are loaded either way).
+            SaveShieldTimers(lines, haveAge, ageNow, saveNow);
             // The "char doesn't know this spell" blacklist is NO LONGER persisted.
             // Persisting it meant one lag-induced no-chat timeout permanently
             // poisoned a KNOWN spell across all future sessions, collapsing the
@@ -922,6 +1158,27 @@ public partial class BuffManager : IDisposable
         catch { }
     }
 
+    // ── Age-keyed timers (a 2026-12-17 #rynthsuite Discord ask) ─────────────────────────────────────
+    private readonly CharacterAgeClock _ageClock = new();
+    private readonly List<string[]> _pendingAgeLines = new();
+    private long _nextAgeRestoreTryMs;
+
+    /// <summary>The character's age (seconds played) now; false while the property can't be read.</summary>
+    private bool TryReadAge(out double ageNow)
+    {
+        DateTime now = RynthClock.Now;
+        if (_host.HasGetObjectIntProperty)
+        {
+            uint pid = _host.GetPlayerId();
+            if (pid != 0 && _host.TryGetObjectIntProperty(pid, (uint)CharacterAgeClock.PropAge, out int age))
+                _ageClock.Observe(age, now);
+        }
+        return _ageClock.TryNow(now, out ageNow);
+    }
+
+    /// <summary>Age-keyed lines held until the age can be read (a login before the properties arrive).</summary>
+    internal int PendingAgeTimerLines => _pendingAgeLines.Count;
+
     public void LoadBuffTimers()
     {
         if (string.IsNullOrEmpty(_buffTimerPath)) return;
@@ -930,9 +1187,29 @@ public partial class BuffManager : IDisposable
         {
             _ramBuffTimers.Clear();
             _itemSpellTimers.Clear();
+            ForgetItemTargets();
+            _shieldSpellTimers.Clear();
+            _pendingAgeLines.Clear();
             foreach (string line in System.IO.File.ReadAllLines(_buffTimerPath))
             {
                 string[] p = line.Split('|');
+                if (p[0] == "auraplayer")
+                {
+                    if (p.Length >= 2 && int.TryParse(p[1], out int auraFam)) _auraOnPlayer.Add(auraFam);
+                    continue;
+                }
+                if (BuffTimerAge.IsAgeTag(p[0]))
+                {
+                    // A hot reload: the character never logged out, so the wall-clock ticks in the line
+                    // are right and the age clock may be anchored late. Otherwise the age decides, and
+                    // when it can't be read yet the line waits (never a guess).
+                    if (!BuffTimerAge.TryParse(p, out AgedTimerLine aged)) continue;
+                    if (CarriedOverSession) RestoreAgedTimer(aged, byAge: false, 0, RynthClock.Now);
+                    else if (TryReadAge(out double ageNow)) RestoreAgedTimer(aged, byAge: true, ageNow, RynthClock.Now);
+                    else _pendingAgeLines.Add(p);
+                    continue;
+                }
+                if (LoadShieldTimer(p)) continue;
 
                 if (p[0] == "item" && p.Length >= 6)
                 {
@@ -940,7 +1217,7 @@ public partial class BuffManager : IDisposable
                     DateTime expiresAt = new DateTime(long.Parse(p[3]));
                     int level = int.Parse(p[4]);
                     string name = p[5];
-                    if (expiresAt > DateTime.Now)
+                    if (expiresAt > RynthClock.Now)
                     {
                         int family = new SpellInfo(0, name).Family;
                         _itemSpellTimers[family] = new ItemSpellRecord
@@ -965,15 +1242,80 @@ public partial class BuffManager : IDisposable
                     int level = int.Parse(p[offset + 2]);
                     string name = p[offset + 3];
                     int family = new SpellInfo(0, name).Family;
-                    if (expiration > DateTime.Now)
+                    if (expiration > RynthClock.Now)
                         _ramBuffTimers[family] = new RamTimerInfo { Expiration = expiration, SpellLevel = level, SpellName = name };
                 }
             }
-            int total = _ramBuffTimers.Count + _itemSpellTimers.Count;
-            if (total > 0)
-                _host.WriteToChat($"[RynthAi] Restored {_ramBuffTimers.Count} player + {_itemSpellTimers.Count} item spell timer(s).", 1);
+            ReportRestored();
         }
         catch { }
+    }
+
+    private void ReportRestored()
+    {
+        int total = _ramBuffTimers.Count + _itemSpellTimers.Count + _shieldSpellTimers.Count;
+        if (total > 0)
+            RoutineChat.Diagnostic(_host, $"[RynthAi] Restored {_ramBuffTimers.Count} player + {_itemSpellTimers.Count} item spell timer(s)" +
+                              (_shieldSpellTimers.Count > 0 ? $" + {_shieldSpellTimers.Count} on the shield." : "."));
+    }
+
+    /// <summary>
+    /// Puts one age-keyed line back. What is already held wins: a cast made this session, and for a
+    /// player buff the live enchantment read (once it has run, a restored player timer is not added,
+    /// so a buff the server no longer has can't come back).
+    /// </summary>
+    private void RestoreAgedTimer(AgedTimerLine t, bool byAge, double ageNow, DateTime now)
+    {
+        DateTime expiresAt, castAt;
+        if (byAge)
+        {
+            if (BuffTimerAge.RemainingSeconds(ageNow, t.ExpiresAge) <= 0) return;
+            expiresAt = BuffTimerAge.FromAge(ageNow, now, t.ExpiresAge);
+            castAt = t.Tag == BuffTimerAge.RamTag ? expiresAt : expiresAt - TimeSpan.FromSeconds(Math.Max(0, t.ExpiresAge - t.CastAge));
+        }
+        else
+        {
+            expiresAt = new DateTime(t.ExpiresTicks);
+            castAt = new DateTime(t.CastTicks);
+        }
+        if (expiresAt <= now) return;
+        int family = new SpellInfo(0, t.Name).Family;
+        switch (t.Tag)
+        {
+            case BuffTimerAge.RamTag:
+                if (_liveBuffsRefreshed || _ramBuffTimers.ContainsKey(family)) return;
+                _ramBuffTimers[family] = new RamTimerInfo { Expiration = expiresAt, SpellLevel = t.Level, SpellName = t.Name };
+                break;
+            case BuffTimerAge.ItemTag:
+                if (_itemSpellTimers.ContainsKey(family)) return;
+                _itemSpellTimers[family] = new ItemSpellRecord { CastAt = castAt, ExpiresAt = expiresAt, SpellLevel = t.Level, SpellName = t.Name };
+                break;
+            case BuffTimerAge.ShieldTag:
+                long key = ShieldKey(unchecked((int)t.Id), t.Family);
+                if (_shieldSpellTimers.ContainsKey(key)) return;
+                _shieldSpellTimers[key] = new ItemSpellRecord { CastAt = castAt, ExpiresAt = expiresAt, SpellLevel = t.Level, SpellName = t.Name };
+                break;
+        }
+    }
+
+    /// <summary>
+    /// The age-keyed lines that were waiting for the character's age: restored once it reads. Called
+    /// every heartbeat; while any wait it tries once a second.
+    /// </summary>
+    internal void ResolvePendingAgeTimers()
+    {
+        if (_pendingAgeLines.Count == 0) return;
+        long ms = Environment.TickCount64;
+        if (ms < _nextAgeRestoreTryMs) return;
+        _nextAgeRestoreTryMs = ms + 1000;
+        if (!TryReadAge(out double ageNow)) return;
+        DateTime now = RynthClock.Now;
+        var waiting = _pendingAgeLines.ToArray();
+        _pendingAgeLines.Clear();
+        foreach (string[] p in waiting)
+            if (BuffTimerAge.TryParse(p, out AgedTimerLine aged)) RestoreAgedTimer(aged, byAge: true, ageNow, now);
+        ReportRestored();
+        SaveBuffTimers();
     }
 
     public void Dispose() { }
@@ -1006,6 +1348,7 @@ public partial class BuffManager : IDisposable
     {
         _isForceRebuffing = true;
         _isAutoBatchRebuff = false;
+        _isIdleTopOffRun = false;
         ClearRunFamilies();
         _buffFailCooldownUntil.Clear(); // explicit recast-all must not be blocked by stale cooldowns
         _silentNoShowCounts.Clear();    // give parked families a fresh shot on FR too
@@ -1016,6 +1359,8 @@ public partial class BuffManager : IDisposable
         _upgradeParkedUntil.Clear();
         _ramBuffTimers.Clear();
         _itemSpellTimers.Clear();
+        ForgetItemTargets();
+        ResetShieldBuffs();             // the shield's timers, rests and park too
         EndPendingUpgrade(_pendingSpellId, "a new Force Rebuff");
         _pendingSpellId = 0;
         _lastCastAttempt = DateTime.MinValue;
@@ -1033,6 +1378,7 @@ public partial class BuffManager : IDisposable
     {
         _isForceRebuffing = false;
         _isAutoBatchRebuff = false;
+        _isIdleTopOffRun = false;
         _isRechargingMana = false;
         _isRechargingStamina = false;
         _isHealingSelf = false;
@@ -1055,7 +1401,9 @@ public partial class BuffManager : IDisposable
     /// and they need the same mid-cast protection a buff gets. Side-effect free:
     /// CheckVitals repopulates these flags every cycle it reaches.
     /// </summary>
-    public bool WantsVitalRecharge => _isHealingSelf || _isRechargingMana || _isRechargingStamina || WantsHealNow() || WantsManaNow();
+    public bool WantsVitalRecharge => (!HealHoldReleased && (_isHealingSelf || WantsHealNow()))   // the heal hold (BuffManager.HealHold.cs)
+                                      || _isRechargingMana || _isRechargingStamina || WantsManaNow()
+                                      || WantsHealOthersNow();   // a fellowship member under a Heal Others line (BuffManager.HealOthers.cs)
 
     // Health below a heal line wins the arbiter's tick by itself. The flags above are only set on
     // a tick where CheckVitals actually ran and acted, and it doesn't run while the client is busy
@@ -1070,7 +1418,7 @@ public partial class BuffManager : IDisposable
     internal bool WantsHealNow()
     {
         if (!_settings.IsMacroRunning || _vitals.MaxHealth == 0) return false;
-        if (DateTime.Now < _healUnavailableUntil) return false;
+        if (RynthClock.Now < _healUnavailableUntil) return false;
         return HealthUnderAnyLine(_vitals.HealthPct, _vitals.StaminaPct);
     }
 
@@ -1104,13 +1452,51 @@ public partial class BuffManager : IDisposable
     /// </summary>
     private string ActiveHealLine(int hp, int stamPct, out int value, out bool inCombat)
     {
-        inCombat = _combatManager?.HasCloseThreat(System.Math.Max(1, _settings.MonsterRange)) == true;
+        inCombat = InCombatNow();
         value = 0;
-        if (_settings.EmergencyHealAt > 0 && hp <= _settings.EmergencyHealAt) { value = _settings.EmergencyHealAt; return "Emergency Heal At"; }
-        if (StaminaToHealthAllowed(_settings, hp, stamPct)) { value = _settings.StaminaToHealthAt; return "Stamina To Health At"; }
-        value = inCombat ? _settings.HealAt : _settings.TopOffHP;
-        if (hp < value) return inCombat ? "Heal At" : "Top Off HP";
+        if (_settings.EmergencyHealLine > 0 && hp <= _settings.EmergencyHealLine) { value = _settings.EmergencyHealLine; return "Emergency Heal At"; }
+        if (StaminaToHealthAllowed(_settings, hp, stamPct)) { value = _settings.StaminaToHealthLine; return "Stamina To Health At"; }
+        bool fightLines = FightHealthLine(inCombat);
+        value = fightLines ? _settings.HealAt : _settings.TopOffHP;
+        if (hp < value) return fightLines ? "Heal At" : "Top Off HP";
         return "";
+    }
+
+    /// <summary>
+    /// The vital lines a fight uses (Heal At, Re-stam At, Get Mana At) apply during a buff run too, not
+    /// only with a monster in range: the Top Off lines are for between fights and buff runs, and the
+    /// top-off follows the run (R-20261120-181322-b31b, 2026.11.19.1). With Top Mana 95 and Get Mana
+    /// At 20 a run cast Stamina to Mana ten times at 77-100% mana, then kits to win the stamina back.
+    /// </summary>
+    private bool UseFightVitalLines(bool inCombat) => inCombat || _isForceRebuffing;
+
+    /// <summary>
+    /// Heal At (the fight line) or Top Off HP for health. The fight line is for a fight RynthAi is
+    /// fighting (and a buff run, UseFightVitalLines): with Combat off nothing of ours fights back, so a
+    /// monster near or hitting must not lower the line. Top Off HP applies then (2026-11-22: Combat off,
+    /// Heal At 0, a monster hitting; every hit made it "a fight", Heal At 0 healed nothing, and the
+    /// character stood until it died).
+    /// Nor while Boost Loot Priority's looting has the tick over the fight (BoostLootHealsToTopOff): the
+    /// looter isn't fighting either, so Top Off HP applies and the heal goes before the next pickup.
+    /// </summary>
+    private bool FightHealthLine(bool inCombat)
+        => UseFightVitalLines(inCombat && _settings.EnableCombat && !BoostLootTopsOffNow());
+
+    /// <summary>
+    /// Boost Loot Priority (2026-11-23, the owner: "for loot boost below health max it keeps looting. I
+    /// think it should interrupt looting and heal"). The looter puts corpses ahead of a close monster at
+    /// or over Heal At (RynthAiPlugin.BoostLootFirst.cs), and with a monster within Monster Range the
+    /// health line was Heal At: a looter hit to 70% with Heal At 60 (or 0) looted on and healed nothing.
+    /// While that looting would have the tick, health uses Top Off HP (the between-fights line): under
+    /// it the heal wins the arbiter (Buffing halts the loot and keeps the claim), then looting resumes.
+    /// Set by RynthAiPlugin; null (tests, no plugin) = never.
+    /// </summary>
+    internal Func<bool>? BoostLootHealsToTopOff { get; set; }
+
+    private bool BoostLootTopsOffNow()
+    {
+        if (BoostLootHealsToTopOff == null) return false;
+        try { return BoostLootHealsToTopOff(); } catch { return false; }
     }
 
     // ── What the activity display says while the arbiter's slot is "Buffing" ──
@@ -1133,12 +1519,13 @@ public partial class BuffManager : IDisposable
         {
             if (_pendingSpellId != 0 && _pendingSpellId == _pendingVitalSpellId && _pendingVitalLabel.Length > 0)
                 return _pendingVitalLabel;
-            if (_kitUsedAt != DateTime.MinValue && (DateTime.Now - _kitUsedAt).TotalMilliseconds < KitResultTimeoutMs)
+            if (_kitUsedAt != DateTime.MinValue && (RynthClock.Now - _kitUsedAt).TotalMilliseconds < KitResultTimeoutMs)
                 return _kitIsStamina ? LabelStamina : LabelHealing;
             if (_isHealingSelf || WantsHealNow()) return LabelHealing;
             if (_pendingSpellId != 0) return LabelBuffing;
             if (_isRechargingMana || WantsManaNow()) return LabelMana;
             if (_isRechargingStamina) return LabelStamina;
+            if (WantsHealOthersNow()) return LabelHealOthers;
             return LabelBuffing;
         }
     }
@@ -1235,11 +1622,13 @@ public partial class BuffManager : IDisposable
     /// <summary>A heal (kit or spell) sent earlier hasn't resolved yet.</summary>
     private bool HealInFlight() =>
         (_pendingSpellId != 0 && _pendingSpellId == _pendingVitalSpellId && _pendingVitalLabel == LabelHealing)
-        || (_kitUsedAt != DateTime.MinValue && !_kitIsStamina && (DateTime.Now - _kitUsedAt).TotalMilliseconds < KitResultTimeoutMs);
+        || (_kitUsedAt != DateTime.MinValue && !_kitIsStamina && (RynthClock.Now - _kitUsedAt).TotalMilliseconds < KitResultTimeoutMs);
 
     public void OnHeartbeat()
     {
+        ResolvePendingAgeTimers();
         bool track = _settings.IsMacroRunning && _vitals.MaxHealth > 0;
+        NoteKitProgress();   // every heartbeat: the vitals step is not reached while the kit's heal motion plays
         _healHold = "";
         _healHoldDetail = "";
         _healWaitKind = "";
@@ -1248,6 +1637,7 @@ public partial class BuffManager : IDisposable
             string line = ActiveHealLine(_vitals.HealthPct, _vitals.StaminaPct, out int lineValue, out bool inCombat);
             _healLatency.Observe(Now, _vitals.HealthPct, line, lineValue, inCombat, HealInFlight());
         }
+        else if (!_settings.IsMacroRunning) _healLatency.MacroOff(Now, _vitals.HealthPct);   // no episode spans a stop
         try { HeartbeatCore(); }
         finally
         {
@@ -1255,7 +1645,7 @@ public partial class BuffManager : IDisposable
             if (track)
             {
                 string hold = _healHold;
-                if (hold.Length == 0 && DateTime.Now < _healUnavailableUntil) hold = "heal backoff (nothing could heal)";
+                if (hold.Length == 0 && RynthClock.Now < _healUnavailableUntil) hold = "heal backoff (nothing could heal)";
                 _healLatency.EndTick(Now, hold, _healHoldDetail, ArbiterActivity);
             }
         }
@@ -1276,7 +1666,7 @@ public partial class BuffManager : IDisposable
         // user toggled the macro off mid-experiment, we still want to capture and log them.
         // Drain any pending diagnostics whose 2s post-cast window has elapsed.
         while (_pendingDiagnostics.Count > 0 &&
-               (DateTime.Now - _pendingDiagnostics.Peek().CastedAt).TotalSeconds >= 2.0)
+               (RynthClock.Now - _pendingDiagnostics.Peek().CastedAt).TotalSeconds >= 2.0)
         {
             var diag = _pendingDiagnostics.Dequeue();
             LogPostCastDiff(diag);
@@ -1287,19 +1677,40 @@ public partial class BuffManager : IDisposable
         TickRechargeRequest();   // /ra recharge: one vitals pass, macro on or off (BuffManager.Recharge.cs)
         TickOneTouchRequest();   // /ra heal, /ra stam, /ra mana: one-touch recharge, macro on or off (BuffManager.OneTouch.cs)
 
-        if (!_settings.IsMacroRunning) return;
+        if (!_settings.IsMacroRunning)
+        {
+            DropWandSwap("the macro stopped");
+            ResetHealHold("the macro stopped");
+            ClearKitRefusedStreaks();            // the vital wand gate's refusal streaks end
+            EndWandGateEpisodes("the macro stopped");
+            return;
+        }
+        TickWandGateLog();   // the vital wand gate: says when a refusal episode is over (BuffManager.VitalWandGate.cs)
+
+        // A wand swap's next step goes as soon as the server has answered the last (before the cast gates).
+        NoteModeChange();
+        TickWandSwap();
 
         // Close casts the server reports finished, and say once when one is being held open.
         PollCastTracker();
         ObserveBuffChain();
         _fastChainTick = false;
+        _fastVitalTick = false;
 
         // Heals failing at Emergency Heal At: break the cast, then recall (BuffManager.HpFailsafe.cs).
         TickHpFailsafe();
-        if (!_settings.IsMacroRunning) return;
+        if (!_settings.IsMacroRunning) { ResetHealHold("the HP failsafe stopped the macro for a recall"); return; }
+        // No heal landing under a heal line: combat gets the tick for a while (BuffManager.HealHold.cs).
+        TickHealHold();
 
         // A Magic stance we asked for: watch the client's mode every tick (see ObserveStance).
         ObserveStance();
+
+        // Rebuff When Idle: an early top-off run stops once the bot isn't idle (a fight, a corpse,
+        // salvage), at the first heartbeat with no cast of ours in flight (a sent cast resolves first),
+        // and before the arbiter reads NeedsAnyBuff this tick. The regular rules take over.
+        if (_isIdleTopOffRun && _isForceRebuffing && _pendingSpellId == 0 && !IdleTopOffNow())
+            EndIdleTopOffRun();
 
         // RefreshFromLiveMemory at OnLoginComplete fails when the server-time
         // packet hasn't landed yet (GetServerTime returns 0). On those
@@ -1315,13 +1726,13 @@ public partial class BuffManager : IDisposable
         bool buffsHeldForRefresh = false;
         if (!_liveBuffsRefreshed)
         {
-            if ((DateTime.Now - _lastLiveRefreshAttempt).TotalMilliseconds > 1000)
+            if ((RynthClock.Now - _lastLiveRefreshAttempt).TotalMilliseconds > 1000)
             {
-                _lastLiveRefreshAttempt = DateTime.Now;
+                _lastLiveRefreshAttempt = RynthClock.Now;
                 int n = RefreshFromLiveMemory();
                 if (n >= 0)
                 {
-                    if (_loginRefreshStartAt == DateTime.MinValue) _loginRefreshStartAt = DateTime.Now;
+                    if (_loginRefreshStartAt == DateTime.MinValue) _loginRefreshStartAt = RynthClock.Now;
                     // Only trust the snapshot once the registry stops growing
                     // (two equal 1s reads), so we don't open the gate on a
                     // half-streamed set and rebuff buffs that are still landing.
@@ -1329,7 +1740,7 @@ public partial class BuffManager : IDisposable
                     // its registry is complete: the first read is trusted (CarriedOverSession), unless
                     // it is empty (a read that found nothing yet must not wipe every timer).
                     bool stable    = (n == _lastLoginRefreshCount);
-                    bool timedOut  = (DateTime.Now - _loginRefreshStartAt).TotalMilliseconds > LoginRefreshMaxWaitMs;
+                    bool timedOut  = (RynthClock.Now - _loginRefreshStartAt).TotalMilliseconds > LoginRefreshMaxWaitMs;
                     bool carried   = CarriedOverSession && n > 0;
                     _lastLoginRefreshCount = n;
                     if (stable || timedOut || carried)
@@ -1339,7 +1750,7 @@ public partial class BuffManager : IDisposable
                             ? "hot reload: still in game, the first read is complete"
                             : $"stable={stable} timedOut={timedOut}";
                         _host.Log($"[BuffDiag] login refresh ready: {n} enchantment(s) ({why})");
-                        _host.WriteToChat($"[RynthAi] Live buff timers ready ({n} loaded).", 1);
+                        RoutineChat.Diagnostic(_host, $"[RynthAi] Live buff timers ready ({n} loaded).");
                     }
                 }
             }
@@ -1358,9 +1769,9 @@ public partial class BuffManager : IDisposable
         // expire normally — causing NeedsAnyBuff() to return false while the char
         // is completely unbuffed. Re-read from live AC memory every 30s to detect
         // this gap and clear stale timers so rebuffing resumes promptly.
-        if ((DateTime.Now - _lastPeriodicRefreshAt).TotalMilliseconds > PeriodicRefreshIntervalMs)
+        if ((RynthClock.Now - _lastPeriodicRefreshAt).TotalMilliseconds > PeriodicRefreshIntervalMs)
         {
-            _lastPeriodicRefreshAt = DateTime.Now;
+            _lastPeriodicRefreshAt = RynthClock.Now;
             int n = RefreshFromLiveMemory();
             if (n >= 0)
                 _host.Log($"[BuffDiag] periodic sync: {n} active enchantment(s) in RAM timers.");
@@ -1377,7 +1788,7 @@ public partial class BuffManager : IDisposable
         // CheckVitals heal now. A late confirmation still lands through the enchantment events;
         // at worst a buff is recast later (2026-10-04).
         if (_pendingSpellId != 0 && _pendingSpellId != _pendingVitalSpellId && WantsHealNow()
-            && (DateTime.Now - _lastCastAttempt).TotalMilliseconds >= HealInterruptMinMs
+            && (RynthClock.Now - _lastCastAttempt).TotalMilliseconds >= HealInterruptMinMs
             && CastGateWatchdog.CanCastNow(_host.CanCastNow, s => _host.Log(s)) && !BusyHoldsHeal())
         {
             _host.Log($"[BuffDiag] health {_vitals.HealthPct}% under a heal line: released pending buff id={_pendingSpellId} to heal first.");
@@ -1421,14 +1832,14 @@ public partial class BuffManager : IDisposable
                 // SELF-BUFF: confirm against the live registry once the cast has
                 // settled. (OnEnchantmentAdded usually clears pending faster; this
                 // poll is the authoritative fallback when the hook doesn't fire.)
-                double sinceCastMs = (DateTime.Now - _lastCastAttempt).TotalMilliseconds;
+                double sinceCastMs = (RynthClock.Now - _lastCastAttempt).TotalMilliseconds;
                 if (sinceCastMs > SelfBuffConfirmMs
-                    && (DateTime.Now - _lastSelfBuffPollAt).TotalMilliseconds > 250)
+                    && (RynthClock.Now - _lastSelfBuffPollAt).TotalMilliseconds > 250)
                 {
-                    _lastSelfBuffPollAt = DateTime.Now;
+                    _lastSelfBuffPollAt = RynthClock.Now;
                     RefreshFromLiveMemory();
                     bool active = _ramBuffTimers.TryGetValue(pendingSpell.Family, out RamTimerInfo? st)
-                                  && st.Expiration > DateTime.Now;
+                                  && st.Expiration > RynthClock.Now;
                     // A top-off (auto batch), Force Rebuff or tier upgrade casts over a
                     // buff that is still on, so "active" is true at the first poll
                     // whatever happened: a fizzle counted as landed, the buff wasn't
@@ -1495,7 +1906,7 @@ public partial class BuffManager : IDisposable
                             bool parked = false;
                             if (noShowCount >= SilentNoShowThreshold)
                             {
-                                _buffFailCooldownUntil[fam] = DateTime.Now + SilentNoShowCooldown;
+                                _buffFailCooldownUntil[fam] = RynthClock.Now + SilentNoShowCooldown;
                                 parked = true;
                             }
 
@@ -1513,6 +1924,20 @@ public partial class BuffManager : IDisposable
                 // the arbiter on Buffing, so CombatManager can't sneak a peace-mode
                 // switch in mid-cast.
                 if (_pendingSpellId != 0) { TryEmergencyHealWhilePending(); Hold("buff cast in flight", pendingSpell.Name); return; }
+            }
+            else if (pendingIsArmor && PendingIsShield)
+            {
+                // An armor spell aimed at the shield (BuffManager.Shield.cs): chat is authoritative,
+                // as for the armor, but a give-up counts against the shield only. No blacklist (the
+                // same spell just went on the armor) and no family park for the armor.
+                if (PendingGiveUpReached(NoChatResolveTimeoutMs))
+                {
+                    ShieldCastNoShow(pendingSpell);
+                    _pendingSpellId = 0;
+                    _pendingShieldId = 0;
+                    _onCastResolved?.Invoke("no-chat timeout (shield)");
+                }
+                if (_pendingSpellId != 0) { TryEmergencyHealWhilePending(); Hold("item spell in flight", pendingSpell?.Name ?? ""); return; }
             }
             else if (pendingIsArmor)
             {
@@ -1561,7 +1986,7 @@ public partial class BuffManager : IDisposable
                         _silentNoShowCounts[fam] = noShowCount;
                         if (noShowCount >= SilentNoShowThreshold)
                         {
-                            _buffFailCooldownUntil[fam] = DateTime.Now + SilentNoShowCooldown;
+                            _buffFailCooldownUntil[fam] = RynthClock.Now + SilentNoShowCooldown;
                             parked = true;
                         }
                     }
@@ -1583,7 +2008,7 @@ public partial class BuffManager : IDisposable
         // A due recovery retry (BuffManager.RecoveryRetry.cs) gets past Spell Interval, for the vitals
         // step only: the buffs after it still wait (intervalHeld below). A stale episode ends first.
         ExpireRecoveryEpisode();
-        bool intervalHeld = (DateTime.Now - _lastCastAttempt).TotalMilliseconds < _settings.SpellCastIntervalMs;
+        bool intervalHeld = (RynthClock.Now - _lastCastAttempt).TotalMilliseconds < _settings.SpellCastIntervalMs;
         if (intervalHeld && !RecoveryRetryDue())
         {
             Hold("cast interval");
@@ -1599,8 +2024,14 @@ public partial class BuffManager : IDisposable
         // buff, the next buff skips the animation gate only (the pacer's gesture hold and the
         // engine's cast gate below). Every other gate stays.
         _fastChainTick = FastChainNow();
-        if (!PacerAllows(out string paceWhy, gestureGate: !_fastChainTick))
+        // The same for a vital cast after our own vital cast in the between-fights top-off (FastVitalChainNow).
+        _fastVitalTick = !_fastChainTick && FastVitalChainNow();
+        // A heal held by the character's animation past HealAnimationCapMs (all told, across the short
+        // clear moments between hit recoils) skips the animation gates (BuffManager.HealAnimationCap.cs).
+        bool healAnimCap = HealAnimationCapReached();
+        if (!PacerAllows(out string paceWhy, gestureGate: !_fastChainTick && !_fastVitalTick && !healAnimCap))
         {
+            NoteHealAnimationHold(IsAnimationHold(paceWhy));
             LastBuffSkipReason = "server answering the last action: " + paceWhy;
             Hold("server answering the last action", paceWhy);
             return;
@@ -1622,21 +2053,38 @@ public partial class BuffManager : IDisposable
         // NeedsAnyBuff and is the sole writer of the "Buffing" string.
         // A heal goes ahead of a busy count the server has already finished (BusyHoldsHeal);
         // everything else still waits for the count to drop.
-        bool gateOpen = _fastChainTick || CastGateWatchdog.CanCastNow(_host.CanCastNow, s => _host.Log(s));
+        bool gateOpen = _fastChainTick || _fastVitalTick || healAnimCap || CastGateWatchdog.CanCastNow(_host.CanCastNow, s => _host.Log(s));
         bool busyHolds = BusyCount > 0
             && !_pacerLetHealAhead   // the pacing let this heal go ahead of an unanswered corpse use (its rules)
             && (ActiveHealLine(_vitals.HealthPct, _vitals.StaminaPct, out _, out _).Length == 0 || BusyHoldsHeal());
         if (!gateOpen || busyHolds)
         {
+            NoteHealAnimationHold(!gateOpen);
             LastBuffSkipReason = busyHolds ? "busy (BusyCount>0)" : "cast gate closed (CanCastNow=false / gesture animating)";
             if (!gateOpen) Hold("cast gate (a gesture is animating)");
             else Hold("busy count", $"busy {BusyCount}");
             return;
         }
 
+        EndHealAnimationHold();   // the vitals step is reached: the heal is not held by the animation
         if (CheckVitals())
         {
             if (_healHold.Length == 0) Hold(_healWaitKind.Length > 0 ? _healWaitKind : "vitals step busy", _vitalWhy);
+            return;
+        }
+        // The animation gate was skipped for a vital cast only: nothing else goes this tick, and the
+        // next tick waits for the animation as usual (what goes then is no vital cast of this chain).
+        if (_fastVitalTick)
+        {
+            _chain.HoldForAnimation();
+            Hold("cast gate (a gesture is animating)");
+            return;
+        }
+
+        // /ra swaptest: the wand swap and one cast, timed (BuffManager.SwapTest.cs). After the vitals.
+        if (TickSwapTest())
+        {
+            Hold("swap test");
             return;
         }
 
@@ -1644,6 +2092,14 @@ public partial class BuffManager : IDisposable
         if (intervalHeld)
         {
             Hold("cast interval");
+            return;
+        }
+
+        // Heal Others (BuffManager.HealOthers.cs): our own vitals had nothing to do; a fellowship
+        // member under a Heal Others line goes before the buffs.
+        if (CheckOthersVitals())
+        {
+            Hold("healing a fellowship member", HealOthersLast);
             return;
         }
 
@@ -1677,34 +2133,75 @@ public partial class BuffManager : IDisposable
         if (manaFloor > 0 && _vitals.MaxMana > 0 && _vitals.ManaPct < manaFloor)
         {
             // The floor refills on its own: Stamina to Mana (or a potion) right here, then buffing
-            // carries on. CheckVitals only refills below Top Off Mana out of combat, so a Top Off
-            // Mana under Get Mana At left buffing waiting on natural regen - one buff every 1-2
+            // carries on. CheckVitals refilled only below Top Off Mana out of combat (a buff run uses
+            // Get Mana At there too since 2026-11-20), so a Top Off Mana under Get Mana At left
+            // buffing waiting on natural regen - one buff every 1-2
             // minutes (tester, 10-01: 85 minutes of "buffing waits", Stamina to Mana never cast).
             // A low stamina is topped up first (kit, Revitalize, potion) so Stamina to Mana can run.
-            if (_vitals.StaminaPct > StaminaToManaFloorPct() && AttemptVitalCast("Stamina to Mana Self"))
+            // Each source's reason, for the log line below: it used to show only the last one tried
+            // (the potion's), so a missing Stamina to Mana read as "none in the Items list or the pack".
+            string s2mWhy, stamWhy = "-", potWhy;
+            _vitalWhy = "";
+            if (_vitals.StaminaPct > StaminaToManaFloorPct())
             {
-                _isRechargingMana = true;
-                return;
+                if (AttemptVitalCast("Stamina to Mana Self"))
+                {
+                    _isRechargingMana = true;
+                    return;
+                }
+                s2mWhy = Why(_vitalWhy);
             }
-            if (_vitals.StaminaPct <= 15 && (AttemptStaminaKitUse() || AttemptVitalCast("Revitalize Self")
-                                              || AttemptPotion("StaminaPotion", "Stamina")))
+            else s2mWhy = $"stamina {_vitals.StaminaPct}% is under its line ({StaminaToManaFloorPct()}%)";
+            if (_vitals.StaminaPct <= 15)
             {
-                _isRechargingStamina = true;
-                return;
+                _vitalWhy = "";
+                if (AttemptStaminaRestore())
+                {
+                    _isRechargingStamina = true;
+                    return;
+                }
+                stamWhy = Why(_vitalWhy);
             }
+            _vitalWhy = "";
             if (AttemptPotion("ManaPotion"))
             {
                 _isRechargingMana = true;
                 return;
             }
-            LastBuffSkipReason = $"mana {_vitals.ManaPct}% under Get Mana At {manaFloor}%";
-            if ((DateTime.Now - _lastManaFloorLogAt).TotalSeconds >= 30)
+            potWhy = Why(_vitalWhy);
+
+            // Nothing can ever refill it (no Stamina to Mana known, no mana potion to drink): waiting
+            // only means natural regeneration, so buffing crawled one buff per regen climb. Worse, a
+            // rebuff raises max mana: the character logged in with full mana (209/207), the first
+            // buffs took max mana to 536, the same 209 read 39% under Get Mana At 40%, and every buff
+            // after waited (report R-20261029-103248-ce48, DreamWeave, 2026-10-29: "Buffing seems to
+            // be getting stuck"). The floor is there to keep mana for healing, so with no refill the
+            // buffs go on while mana keeps ManaFloorHealReserve after one (BuffWaitsForMana still
+            // holds any buff mana can't pay for). The same rule as the reserve: "With no Stamina to
+            // Mana at all nothing refills: the buff goes."
+            bool canRefill = TopStaminaToManaId() != 0 || !NoManaPotionToDrink();
+            int keep = ManaFloorHealReserve();
+            if (!canRefill && _vitals.CurrentMana >= keep + EstimatedManaCost(8))
             {
-                _lastManaFloorLogAt = DateTime.Now;
-                _host.Log($"[RynthAi] Vitals: buffing waits: mana {_vitals.ManaPct}% is under Get Mana At {manaFloor}%, stamina {_vitals.StaminaPct}%, and nothing refilled it (Stamina to Mana / stamina / potion: {Why(_vitalWhy)})");
+                if (!_manaFloorNoRefillLogged)
+                {
+                    _manaFloorNoRefillLogged = true;
+                    _host.Log($"[RynthAi] Vitals: mana {_vitals.CurrentMana}/{_vitals.MaxMana} ({_vitals.ManaPct}%) is under Get Mana At {manaFloor}%, but nothing can refill it (Stamina to Mana: {s2mWhy}; mana potion: {potWhy}): buffing goes on, keeping {keep} mana for healing.");
+                }
             }
-            return;
+            else
+            {
+                LastBuffSkipReason = $"mana {_vitals.ManaPct}% under Get Mana At {manaFloor}%";
+                if ((RynthClock.Now - _lastManaFloorLogAt).TotalSeconds >= 30)
+                {
+                    _lastManaFloorLogAt = RynthClock.Now;
+                    _host.Log($"[RynthAi] Vitals: buffing waits: mana {_vitals.CurrentMana}/{_vitals.MaxMana} ({_vitals.ManaPct}%) is under Get Mana At {manaFloor}%, stamina {_vitals.StaminaPct}%, and nothing refilled it (Stamina to Mana: {s2mWhy}; stamina: {stamWhy}; mana potion: {potWhy})" +
+                              (canRefill ? "" : $"; keeping {keep} mana for healing"));
+                }
+                return;
+            }
         }
+        else _manaFloorNoRefillLogged = false;
 
         // Too-busy backoff gates BUFFING only, and sits after CheckVitals on
         // purpose: a refused heal is worth retrying hard, a refused buff is not.
@@ -1720,15 +2217,15 @@ public partial class BuffManager : IDisposable
             return;
         }
 
-        if (DateTime.Now < _busyBackoffUntil)
+        if (RynthClock.Now < _busyBackoffUntil)
         {
-            LastBuffSkipReason = $"too-busy backoff ({(_busyBackoffUntil - DateTime.Now).TotalMilliseconds:0}ms left, streak={_busyRefusalStreak})";
+            LastBuffSkipReason = $"too-busy backoff ({(_busyBackoffUntil - RynthClock.Now).TotalMilliseconds:0}ms left, streak={_busyRefusalStreak})";
             return;
         }
 
-        if (DateTime.Now < _lowManaPauseUntil)
+        if (RynthClock.Now < _lowManaPauseUntil)
         {
-            LastBuffSkipReason = $"not enough mana ({(_lowManaPauseUntil - DateTime.Now).TotalMilliseconds:0}ms left)";
+            LastBuffSkipReason = $"not enough mana ({(_lowManaPauseUntil - RynthClock.Now).TotalMilliseconds:0}ms left)";
             return;
         }
 
@@ -1746,6 +2243,8 @@ public partial class BuffManager : IDisposable
 
         if (_settings.EnableBuffing)
         {
+            if (BuffsWaitForFight())
+                return;   // in a fight: no new buff cast (a run in progress resumes after)
             if (CheckAndCastSelfBuffs())
                 return;
 
@@ -1754,6 +2253,7 @@ public partial class BuffManager : IDisposable
                 bool wasAutoBatch = _isAutoBatchRebuff;
                 _isForceRebuffing = false;
                 _isAutoBatchRebuff = false;
+                _isIdleTopOffRun = false;
                 _host.Log($"[FR] complete — cast {_forceRebuffCastFamilies.Count} spell families{(wasAutoBatch ? " (auto batch)" : "")}");
                 // Order matters: the flag must already be false (IsBuffActive
                 // short-circuits on _forceRebuffCastFamilies while it is set, so
@@ -1762,7 +2262,9 @@ public partial class BuffManager : IDisposable
                 AuditBatchSatisfied();
                 ClearRunFamilies();
                 _chain.PassEnd("complete", s => _host.Log(s));
-                _host.WriteToChat(wasAutoBatch ? "[RynthAi] Rebuff complete." : "[RynthAi] Force Rebuff Complete.", 1);
+                // Force Rebuff Complete always shows (it answers the player's button; RynthSelfTest waits for it).
+                if (wasAutoBatch) RoutineChat.Write(_host, _settings.ChatStatus, "[RynthAi] Rebuff complete.");
+                else _host.WriteToChat("[RynthAi] Force Rebuff Complete.", 1);
             }
         }
     }
@@ -1816,7 +2318,7 @@ public partial class BuffManager : IDisposable
             // Give the refresh time to reach the registry before judging. A cast
             // issued seconds ago legitimately still reads its old timer.
             if (!_castIssuedAtByFamily.TryGetValue(family, out DateTime castAt)
-                || (DateTime.Now - castAt).TotalMilliseconds < AuditSettleMs)
+                || (RynthClock.Now - castAt).TotalMilliseconds < AuditSettleMs)
                 continue;
 
             // The expiry moved forward, so the cast DID land — this family is
@@ -1842,7 +2344,7 @@ public partial class BuffManager : IDisposable
             }
 
             _unsatisfiedStrikes.Remove(family);
-            _buffFailCooldownUntil[family] = DateTime.Now + SilentNoShowCooldown;
+            _buffFailCooldownUntil[family] = RynthClock.Now + SilentNoShowCooldown;
 
             // Spell out the stored timer: the two causes that produce this look
             // identical from the outside. Either a lower-tier enchantment is
@@ -1851,7 +2353,7 @@ public partial class BuffManager : IDisposable
             // it is "due for recast" the instant it lands. The numbers below
             // separate them at a glance.
             string stored = _ramBuffTimers.TryGetValue(family, out RamTimerInfo? t)
-                ? $"stored='{t.SpellName}' lvl={t.SpellLevel} remainSec={(t.IsPermanent ? "permanent" : (t.Expiration - DateTime.Now).TotalSeconds.ToString("F0"))}"
+                ? $"stored='{t.SpellName}' lvl={t.SpellLevel} remainSec={(t.IsPermanent ? "permanent" : (t.Expiration - RynthClock.Now).TotalSeconds.ToString("F0"))}"
                 : "no timer entry";
             _host.Log($"[BuffDiag] batch audit: '{name}' (id={spellId}, fam={family}) lands but never reads active after {UnsatisfiedStrikeThreshold} batches — " +
                       $"parking {SilentNoShowCooldown.TotalMinutes:0}min so it can't drive continuous rebuff cycles. " +
@@ -1860,6 +2362,15 @@ public partial class BuffManager : IDisposable
     }
 
     internal bool CheckVitals()   // internal for the host tests (VitalsTests)
+    {
+        // Combat has the tick (BuffManager.HealHold.cs): no stance change or wield for a vital this pass.
+        _vitalsNoStanceChange = HealHoldReleased && CurrentCombatMode != CombatMode.Magic;
+        _vitalsNoPeaceSwitch = HealHoldReleased;   // no peace switch for a kit either, Magic stance included
+        try { return CheckVitalsCore(); }
+        finally { _vitalsNoStanceChange = false; _vitalsNoPeaceSwitch = false; }
+    }
+
+    private bool CheckVitalsCore()
     {
         int curHealthPct = _vitals.HealthPct;
         int curManaPct   = _vitals.ManaPct;
@@ -1871,6 +2382,9 @@ public partial class BuffManager : IDisposable
         _isHealingSelf       = false;
         _isRechargingMana    = false;
         _isRechargingStamina = false;
+
+        // Every check, kits in flight too: how fast health is falling (BuffManager.HealBeforeStamina.cs).
+        RecordHealthSample(curHealthPct, Clock());
 
         // A kit's heal hasn't landed yet: nothing else for vitals until it has (see KitPending).
         if (KitPending())
@@ -1900,16 +2414,23 @@ public partial class BuffManager : IDisposable
             return true;
         }
 
+        // A listed dispel item (Rune of Dispel) when a debuff is on you (BuffManager.Dispel.cs).
+        if (TryDispelItem()) return true;
+
         // Pick the threshold set based on hunting state. A target within
         // MonsterRange = active combat → react at the LOW (HealAt / RestamAt /
         // GetManaAt) thresholds so we don't bloat cast traffic mid-fight.
         // Otherwise idle → top up to the HIGH (TopOffHP / TopOffStam /
         // TopOffMana) thresholds so we re-engage at full. Thresholds are
         // strict "<": set a value to 0 to disable that vital in that mode.
+        // A buff run uses the fight's lines too (UseFightVitalLines); the top-off comes after it.
         bool inCombat = InCombatNow();
-        int hpThreshold   = inCombat ? _settings.HealAt    : _settings.TopOffHP;
-        int manaThreshold = inCombat ? _settings.GetManaAt : _settings.TopOffMana;
-        int stamThreshold = StaminaLine(inCombat, curStamPct, _settings, ref _restamRun, ref _restamRunCasts);
+        bool fightLines = UseFightVitalLines(inCombat);
+        bool fightHpLine  = FightHealthLine(inCombat);   // Combat off: Top Off HP even while hit
+        int hpThreshold   = fightHpLine ? _settings.HealAt : _settings.TopOffHP;
+        if (fightHpLine) WarnNoFightHealLine(curHealthPct);
+        int manaThreshold = fightLines ? _settings.GetManaAt : _settings.TopOffMana;
+        int stamThreshold = StaminaLine(fightLines, curStamPct, _settings, ref _restamRun, ref _restamRunCasts);
 
         // A flag is set only when something was actually done about the vital.
         // WantsVitalRecharge holds the arbiter on Buffing, above combat and nav, so
@@ -1935,12 +2456,12 @@ public partial class BuffManager : IDisposable
                 _isHealingSelf = true;
                 return true;
             }
-            _healUnavailableUntil = DateTime.Now.AddMilliseconds(HealUnavailableMs);
+            _healUnavailableUntil = RynthClock.Now.AddMilliseconds(HealUnavailableMs);
             Hold("nothing could heal", $"kit: {Why(kitWhy)}; Heal Self: {Why(spellWhy)}; potion: {Why(potionWhy)}");
-            LogNoHeal($"health {curHealthPct}% < {(inCombat ? "Heal At" : "Top Off HP")} {hpThreshold}% but nothing healed: " +
+            LogNoHeal($"health {curHealthPct}% < {(fightHpLine ? "Heal At" : "Top Off HP")} {hpThreshold}% but nothing healed: " +
                       $"kit: {Why(kitWhy)}; Heal Self: {Why(spellWhy)}; potion: {Why(potionWhy)}");
         }
-        else if (!inCombat && curHealthPct < _settings.HealAt)
+        else if (!fightLines && curHealthPct < _settings.HealAt)
         {
             LogNoHeal($"health {curHealthPct}% < Heal At {_settings.HealAt}% but no monster within MonsterRange " +
                       $"{_settings.MonsterRange} yd, so the idle Top Off HP {hpThreshold}% applies");
@@ -1949,13 +2470,20 @@ public partial class BuffManager : IDisposable
         // (e.g. an emergency line above Heal At whose kit failed), back off so WantsHealNow
         // doesn't hold the tick for a heal that can't happen.
         if (HealthUnderAnyLine(curHealthPct, curStamPct))
-            _healUnavailableUntil = DateTime.Now.AddMilliseconds(HealUnavailableMs);
+            _healUnavailableUntil = RynthClock.Now.AddMilliseconds(HealUnavailableMs);
 
         // Mana: under Get Mana At / Top Off Mana, or (a caster) under the reserve kept for Stamina
         // to Mana (ManaUnderLine; see "Mana reserve" at the top).
-        bool manaLow = curManaPct < manaThreshold || ManaUnderLine(inCombat, out _);
+        bool manaLow = curManaPct < manaThreshold || ManaUnderLine(fightLines, out _);
         if (manaLow)
         {
+            // Stamina too low for Stamina to Mana: the refill starts with a stamina use, so a falling
+            // health heals first (BuffManager.HealBeforeStamina.cs).
+            if (curStamPct <= StaminaToManaFloorPct() && TopStaminaToManaId() != 0 && HealBeforeStaminaUse(curHealthPct, inCombat))
+            {
+                _isHealingSelf = true;
+                return true;
+            }
             _vitalWhy = "";
             if (AttemptManaRefill(curStamPct, out bool refilledStamina))
             {
@@ -1978,7 +2506,7 @@ public partial class BuffManager : IDisposable
                 return true;
             }
             // Nothing can refill it (no Stamina to Mana, parked, no potion): don't hold the bot for it.
-            if (inCombat) _manaUnavailableUntil = DateTime.Now.AddMilliseconds(ManaUnavailableMs);
+            if (inCombat) _manaUnavailableUntil = RynthClock.Now.AddMilliseconds(ManaUnavailableMs);
         }
         else _manaStarvedLogged = false;
         // Stamina kits first, like healing kits for health: Lucy carried Greater Stamina Kits
@@ -1987,8 +2515,22 @@ public partial class BuffManager : IDisposable
         // for the wand and back (slow, and the 10-06 stalls began at those switches), so a stamina
         // potion listed in Consumables goes before it. A potion drunk under 2.5 s ago: no Revitalize
         // on top of it. In Magic stance (a caster) Revitalize stays first.
+        // No wand swap for the between-fights top-off (the owner, 2026-11-07): with melee or missile
+        // weapons in hand, Revitalize means weapons -> peace -> wand -> Magic -> cast -> back, about
+        // 5.5 s, and a melee character (Top Off Stam 60, no kit or potion) did it every 2 minutes, often between
+        // two corpses or with the next monster walking up. Kits and potions still top off; stamina
+        // regenerates otherwise. Under Re-stam At, or in a Re-stam To run, the cast goes as before.
+        bool castNeedsSwap = !inCombat && !_restamRun && curStamPct >= _settings.RestamAt
+                             && CurrentCombatMode != CombatMode.Magic && !FightsWithMagic();
+        // Health falling to a heal line within the stamina use (a kit's 2.4 s, Revitalize's swap and
+        // cast): the heal first. A Re-stam To run took kit after kit while a monster hit (BuffManager.HealBeforeStamina.cs).
+        if (curStamPct < stamThreshold && HealBeforeStaminaUse(curHealthPct, inCombat))
+        {
+            _isHealingSelf = true;
+            return true;
+        }
         int sentBefore = _vitalActionsSent;
-        if (curStamPct < stamThreshold && AttemptStaminaChain())
+        if (curStamPct < stamThreshold && AttemptStaminaChain(allowCast: !castNeedsSwap))
         {
             _isRechargingStamina = true;
             // Only a cast, kit or potion actually sent counts toward the run's cap. The chain also
@@ -1998,8 +2540,41 @@ public partial class BuffManager : IDisposable
             if (_restamRun && _vitalActionsSent != sentBefore) _restamRunCasts++;
             return true;
         }
+        if (curStamPct < stamThreshold && castNeedsSwap && (RynthClock.Now - _staminaNoSwapLoggedAt).TotalSeconds >= 60)
+        {
+            _staminaNoSwapLoggedAt = RynthClock.Now;
+            _host.Log($"[RynthAi] Vitals: stamina {curStamPct}% < Top Off Stamina {stamThreshold}%, no stamina kit or potion: " +
+                      $"no wand swap for it out of a fight (it regenerates); under Re-stam At {_settings.RestamAt}% Revitalize is cast.");
+        }
 
         return false;
+    }
+
+    private DateTime _staminaNoSwapLoggedAt = DateTime.MinValue;
+    private DateTime _noFightLineLoggedAt = DateTime.MinValue;
+    private DateTime _noFightLineChatAt = DateTime.MinValue;
+
+    /// <summary>
+    /// Heal At 0 switches healing off in a fight; with Emergency Heal At and Stamina To Health At 0 as
+    /// well, nothing heals in a fight at any health (2026-11-22: eight deaths in a row with no heal sent
+    /// in the minutes before each, Heal At and Emergency Heal At both 0). Said in the log (each minute)
+    /// and in chat (each 5 minutes) while health is under Top Off HP in a fight; nothing else changes.
+    /// </summary>
+    private void WarnNoFightHealLine(int hp)
+    {
+        if (_settings.HealAt > 0 || _settings.EmergencyHealLine > 0 || _settings.StaminaToHealthLine > 0) return;
+        if (hp <= 0 || hp >= Math.Max(1, _settings.TopOffHP)) return;
+        var now = RynthClock.Now;
+        if ((now - _noFightLineLoggedAt).TotalSeconds < 60) return;
+        _noFightLineLoggedAt = now;
+        string text = $"health {hp}% in a fight and no heal line covers fights (Heal At 0, Emergency Heal At 0, " +
+                      $"Stamina To Health At 0): nothing heals until the fight ends. Set Heal At or Emergency Heal At (Advanced settings, Recharge).";
+        _host.Log("[RynthAi] Vitals: " + text);
+        if ((now - _noFightLineChatAt).TotalMinutes >= 5)
+        {
+            _noFightLineChatAt = now;
+            _host.WriteToChat("[RynthAi] " + char.ToUpperInvariant(text[0]) + text[1..], 2);
+        }
     }
 
     /// <summary>
@@ -2051,7 +2626,7 @@ public partial class BuffManager : IDisposable
         // Stamina too low for Stamina to Mana (StaminaToManaFloorPct: Re-stam At, at least 15): a
         // stamina kit, Revitalize or a potion first.
         if (curStamPct <= StaminaToManaFloorPct() && TopStaminaToManaId() != 0
-            && (AttemptStaminaKitUse() || AttemptVitalCast("Revitalize Self") || AttemptPotion("StaminaPotion", "Stamina")))
+            && AttemptStaminaRestore())
         {
             refilledStamina = true;
             return true;
@@ -2061,19 +2636,16 @@ public partial class BuffManager : IDisposable
 
     /// <summary>
     /// The stamina step: a kit, a listed potion first out of Magic stance, Revitalize, then any potion
-    /// (the reasons are in the comment above CheckVitals' stamina line).
+    /// (the reasons are in the comment above CheckVitals' stamina line). <paramref name="allowCast"/>
+    /// false: kits and potions only (no wand swap for the idle top-off).
     /// </summary>
-    private bool AttemptStaminaChain()
+    private bool AttemptStaminaChain(bool allowCast = true)
     {
         bool potionFirst = CurrentCombatMode != CombatMode.Magic;
         bool potionJustDrunk = potionFirst && _settings.UsePotions
-            && (DateTime.Now - _lastPotionAt).TotalMilliseconds < 2500
+            && (RynthClock.Now - _lastPotionAt).TotalMilliseconds < 2500
             && HasListedPotion("StaminaPotion", "Stamina");
-        return !potionJustDrunk
-            && (AttemptStaminaKitUse()
-                || (potionFirst && AttemptPotion(true, "StaminaPotion", "Stamina"))
-                || AttemptVitalCast("Revitalize Self")
-                || AttemptPotion("StaminaPotion", "Stamina"));
+        return !potionJustDrunk && AttemptStaminaRestore(listedPotionFirst: potionFirst, allowCast: allowCast);
     }
 
     // Re-stam To (2026-10-06): a recharge started under Re-stam At carries on until stamina
@@ -2094,6 +2666,15 @@ public partial class BuffManager : IDisposable
             // dropping to the top-off line (Top Stam can be lower than Re-stam To).
             if (run && s.RestamTo > s.RestamAt && stamPct < s.RestamTo && casts < RestamRunMaxCasts)
                 return Math.Max(s.RestamTo, s.TopOffStam);
+            // Under Re-stam At with no monster in range starts one too (Drakkon, 10-23): the last swing, or a
+            // Stamina to Health just before the kill (174 stamina at once), took it there, so the fight never
+            // started the recharge, and the top-off stopped at Top Stam 60 instead of Re-stam To 90.
+            if (s.RestamTo > s.RestamAt && stamPct < s.RestamAt)
+            {
+                run = true;
+                casts = 0;
+                return Math.Max(s.RestamTo, s.TopOffStam);
+            }
             run = false;
             return s.TopOffStam;
         }
@@ -2111,15 +2692,24 @@ public partial class BuffManager : IDisposable
 
     /// <summary>True when Stamina To Health At / Min Stamina allow Stamina to Health Self now.</summary>
     internal static bool StaminaToHealthAllowed(LegacyUiSettings s, int healthPct, int staminaPct)
-        => s.StaminaToHealthAt > 0 && healthPct <= s.StaminaToHealthAt && staminaPct > s.StaminaToHealthMinStamina;
+        => s.StaminaToHealthLine > 0 && healthPct <= s.StaminaToHealthLine && staminaPct > s.StaminaToHealthMinStamina;
 
     /// <summary>The emergency step of CheckVitals (order in the comment there). True = handled.</summary>
     private bool TryEmergencyVitals(int curHealthPct, int curStamPct)
     {
-        int emergencyAt = _settings.EmergencyHealAt;
+        int emergencyAt = _settings.EmergencyHealLine;
         bool emergencyKit = emergencyAt > 0 && curHealthPct <= emergencyAt;
         bool stamToHealth = StaminaToHealthAllowed(_settings, curHealthPct, curStamPct);
         if (!emergencyKit && !stamToHealth) return false;
+
+        // 0. Under Stamina To Health At but still over Emergency Heal At (2026-11-13): Stamina to
+        //    Health Self is the heal, with no kit ahead of it. A melee character with Stamina To
+        //    Health At set above Emergency Heal At wants the spell there; the kit-first step below
+        //    used to take every such heal while a kit was carried, so the spell's own line never
+        //    did anything out of Magic mode. Not castable (no stamina, Life Magic, parked): the
+        //    normal chain runs. Under Emergency Heal At the order below is unchanged.
+        if (stamToHealth && !emergencyKit)
+            return AttemptVitalCast("Stamina to Health Self");
 
         // 1. Out of Magic mode a kit first (no wand swap at critical health), then a health
         //    potion: Heal Self from melee is a wand swap, the Magic stance and the cast, 4-5 s
@@ -2145,15 +2735,15 @@ public partial class BuffManager : IDisposable
     /// </summary>
     private void TryEmergencyHealWhilePending()
     {
-        int emergencyAt = _settings.EmergencyHealAt;
+        int emergencyAt = _settings.EmergencyHealLine;
         if (emergencyAt <= 0 || _vitals.HealthPct > emergencyAt) return;
-        if ((DateTime.Now - _lastPendingEmergencyHealAt).TotalMilliseconds < 2500) return;
+        if ((RynthClock.Now - _lastPendingEmergencyHealAt).TotalMilliseconds < 2500) return;
         if (IsAwaitingCastResolution() || BusyHoldsHeal() || KitPending()) return;
         if (!CastGateWatchdog.CanCastNow(_host.CanCastNow, s => _host.Log(s))) return;
         if (!ActionPacer.MayStart(_host, "Buff", HealNeed.Emergency, out _)) return;
         if (AttemptHealthKitUse() || AttemptPotion("HealthPotion"))
         {
-            _lastPendingEmergencyHealAt = DateTime.Now;
+            _lastPendingEmergencyHealAt = RynthClock.Now;
             _isHealingSelf = true;
         }
     }
@@ -2176,8 +2766,8 @@ public partial class BuffManager : IDisposable
     /// </summary>
     private void LogNoHeal(string line)
     {
-        if ((DateTime.Now - _lastNoHealLogAt).TotalSeconds < 10) return;
-        _lastNoHealLogAt = DateTime.Now;
+        if ((RynthClock.Now - _lastNoHealLogAt).TotalSeconds < 10) return;
+        _lastNoHealLogAt = RynthClock.Now;
         _host.Log("[RynthAi] Vitals: " + line);
     }
 
@@ -2188,12 +2778,12 @@ public partial class BuffManager : IDisposable
         // gesture from finishing (Drakkon, 2026-10-05: Stamina to Mana every 0.4 s until he was
         // moved). Mana and stamina wait out the backoff; a heal still retries, but no faster
         // than BusyHealRetryMs. Waiting counts as handled, so no potion is drunk meanwhile.
-        if (DateTime.Now < _busyBackoffUntil)
+        if (RynthClock.Now < _busyBackoffUntil)
         {
             bool healthSpell = baseName is "Heal Self" or "Stamina to Health Self";
-            if (!healthSpell || (DateTime.Now - _lastCastAttempt).TotalMilliseconds < BusyHealRetryMs)
+            if (!healthSpell || (RynthClock.Now - _lastCastAttempt).TotalMilliseconds < BusyHealRetryMs)
             {
-                _vitalWhy = $"AC too busy, waiting {(_busyBackoffUntil - DateTime.Now).TotalMilliseconds:0} ms";
+                _vitalWhy = $"AC too busy, waiting {(_busyBackoffUntil - RynthClock.Now).TotalMilliseconds:0} ms";
                 _healWaitKind = "too-busy backoff";
                 return true;
             }
@@ -2212,9 +2802,9 @@ public partial class BuffManager : IDisposable
         if (spellId == 0 && baseName is "Heal Self" or "Stamina to Health Self")
         {
             spellId = _spellManager.GetSelfSpellIdAboveAllowedTier(baseName, AcSkillType.LifeMagic);
-            if (spellId != 0 && (DateTime.Now - _lastAboveTierLog).TotalSeconds >= 30)
+            if (spellId != 0 && (RynthClock.Now - _lastAboveTierLog).TotalSeconds >= 30)
             {
-                _lastAboveTierLog = DateTime.Now;
+                _lastAboveTierLog = RynthClock.Now;
                 _host.Log($"[RynthAi] Vitals: no '{baseName}' at the tiers Life Magic allows now; " +
                           $"trying {SpellTableStub.GetById(spellId)?.Name ?? spellId.ToString()} (may fizzle).");
             }
@@ -2255,40 +2845,58 @@ public partial class BuffManager : IDisposable
         int family = SpellTableStub.GetById(spellId)?.Family ?? 0;
         if (family != 0
             && _buffFailCooldownUntil.TryGetValue(family, out DateTime coolUntil)
-            && DateTime.Now < coolUntil)
-            return VitalNo($"parked for {(coolUntil - DateTime.Now).TotalSeconds:0} s more after a refusal or no-show");
+            && RynthClock.Now < coolUntil)
+            return VitalNo($"parked for {(coolUntil - RynthClock.Now).TotalSeconds:0} s more after a refusal or no-show");
         // A recovery vital retried after a mana refusal: its retry gap and the per-second ceiling.
         if (IsRecoveryVital(what) && RecoveryRetryHolds(family) is { Length: > 0 } recoveryWhy)
             return VitalNo(recoveryWhy);
-        if (CurrentCombatMode != CombatMode.Magic && DateTime.Now < _vitalSwapBlockedUntil)
+        // No wand swap for a vital spell while a kit or potion heals (BuffManager.VitalWandGate.cs).
+        if (VitalSpellWouldSwap(label, what, out string swapWhy))
+            return VitalNo(swapWhy);
+        if (CurrentCombatMode != CombatMode.Magic && RynthClock.Now < _vitalSwapBlockedUntil)
             return VitalNo("wand swap blocked, retrying shortly");
+        if (_vitalsNoStanceChange)
+        {
+            NoteHealHoldRefusal(peace: false, what);
+            return VitalNo("combat has the tick (no heal landed): no wand swap for a spell");
+        }
         bool urgentHeal = label == LabelHealing && (_oneTouchHealthScope || HealIsUrgent(_vitals.HealthPct, _vitals.StaminaPct));
         if (!EnsureMagicMode(urgentHeal: urgentHeal))
         {
             if (!_magicModeBlocked) { _healWaitKind = "wand swap / Magic stance"; return true; }   // a swap step is in flight: yield the tick
             // The switch can't complete now (no room to put the bow away, the wand won't
             // wield): not handled, so the kit/potion after this gets its turn.
-            _vitalSwapBlockedUntil = DateTime.Now.AddSeconds(VitalSwapBlockedRetrySec);
+            _vitalSwapBlockedUntil = RynthClock.Now.AddSeconds(VitalSwapBlockedRetrySec);
             return VitalNo("couldn't switch to Magic mode");
         }
         // A locally rejected cast sends nothing, so no chat or registry change will
         // ever come; setting pending anyway waited 2.5 s and counted a no-show
         // strike. Mirror the buff path: not handled, so the potion gets its turn.
         _pendingSpellId = spellId;
+        _pendingShieldId = 0;   // on the player, not the shield
         _pendingVitalSpellId = spellId;   // instant: confirmed by chat, never by the registry
         _pendingVitalLabel = label;
         _pendingVitalBase = what;
-        bool castOk = _host.CastSpellFor(targetId, spellId, "Buff",
-            SpellTableStub.GetById(spellId)?.Name ?? what);
-        _lastCastAttempt = DateTime.Now;
+        string castName = SpellTableStub.GetById(spellId)?.Name ?? what;
+        bool fast = _fastVitalTick;
+        if (fast)
+            _host.Log($"[BuffChain] vital '{castName}' goes without waiting for the animation: {_fastChainWhy}");
+        // Recorded for the vital fast path only out of a fight: in one, the chain's state stays as it was.
+        bool chainIt = !InCombatNow();
+        int seqAtSend = UseDoneSeqNow();
+        bool castOk = _host.CastSpellFor(targetId, spellId, "Buff", castName);
+        _lastCastAttempt = RynthClock.Now;
         if (!castOk)
         {
             _pendingSpellId = 0;
+            if (chainIt) _chain.VitalClientRefused(spellId, castName, fast, Now, s => _host.Log(s));
             return VitalNo($"the client refused the cast (spell {spellId})");
         }
+        if (chainIt)
+            _chain.SentVital(spellId, castName, seqAtSend, ActionPacer.Started, ActionPacer.AttacksSent, MoveAudit.MovementSends, fast);
         sent = true;
         _vitalActionsSent++;
-        _lastVitalCastAt = DateTime.Now;
+        _lastVitalCastAt = RynthClock.Now;
         if (IsRecoveryVital(what)) NoteRecoveryAttempt();
         NoteCastIssued(spellId);
         if (_pendingVitalLabel == LabelMana) _manaStarvedLogged = false;   // the next starved spell logs again
@@ -2314,9 +2922,9 @@ public partial class BuffManager : IDisposable
     {
         if (_worldObjectCache == null) return false;
         foreach (var rule in _settings.ConsumableRules)
-            if (Array.FindIndex(types, t => t.Equals(rule.Type, StringComparison.OrdinalIgnoreCase)) >= 0
-                && !IsKitName(rule.Name)
-                && ConsumableLookup.Resolve(_worldObjectCache, rule) != null)
+            if (!IsKitName(rule.Name)
+                && ConsumableLookup.Resolve(_worldObjectCache, rule) is WorldObject wo
+                && Array.FindIndex(types, t => t.Equals(DrinkType(rule, wo), StringComparison.OrdinalIgnoreCase)) >= 0)
                 return true;
         return false;
     }
@@ -2330,23 +2938,38 @@ public partial class BuffManager : IDisposable
     internal static bool IsKitName(string? name) =>
         !string.IsNullOrEmpty(name) && name.TrimEnd().EndsWith(" Kit", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// A healing kit, used on yourself: the kit class, or a name ending in "Kit". Any other item
+    /// listed as a healing item is used with no target, like a potion. Conquest's Health Tincture
+    /// (no kit, not Food) was typed HealthKit for the "Health" in its name, used on the player
+    /// and refused by the server ("can't use Health Tincture on ...") every 8 s, the bot never
+    /// healing until the player did it by hand (report R-20261103-022318-418c, 2026-11-02).
+    /// </summary>
+    internal static bool IsUseOnSelfKit(WorldObject wo) =>
+        wo.ObjectClass == AcObjectClass.HealingKit || IsKitName(wo.Name);
+
+    /// <summary>The potion type <paramref name="rule"/> is drunk as: a HealthKit rule on an item that is no kit is a health potion.</summary>
+    internal static string DrinkType(ConsumableRule rule, WorldObject wo) =>
+        rule.Type.Equals("HealthKit", StringComparison.OrdinalIgnoreCase) && !IsUseOnSelfKit(wo) ? "HealthPotion" : rule.Type;
+
     /// <summary><paramref name="listedOnly"/>: only the Consumables list, not any potion in the pack.</summary>
     private bool AttemptPotion(bool listedOnly, params string[] types)
     {
         if (!_settings.UsePotions || _worldObjectCache == null) return VitalNo("Use Potions is off");
-        if ((DateTime.Now - _lastPotionAt).TotalMilliseconds < 2500) return VitalNo("one drunk under 2.5 s ago");
+        if ((RynthClock.Now - _lastPotionAt).TotalMilliseconds < 2500) return VitalNo("one drunk under 2.5 s ago");
         foreach (var rule in _settings.ConsumableRules)
         {
-            if (Array.FindIndex(types, t => t.Equals(rule.Type, StringComparison.OrdinalIgnoreCase)) < 0) continue;
             if (IsKitName(rule.Name)) continue;   // the kit path uses it, on yourself
             if (ConsumableLookup.Resolve(_worldObjectCache, rule) is not WorldObject potion) continue;
             if (IsKitName(potion.Name)) continue;
+            if (Array.FindIndex(types, t => t.Equals(DrinkType(rule, potion), StringComparison.OrdinalIgnoreCase)) < 0) continue;
+            if (_fastVitalTick) return FastTickItemWait("the potion");
             if (HeldCastBlocksItemUse(out string heldWhy)) return VitalNo(heldWhy);
             _host.Log($"[RynthAi] Vitals: drinking {rule.Name} ({rule.Type})" + (potion.Id != rule.Id ? " from a new stack." : "."));
             _host.UseFor(unchecked((uint)potion.Id), "Buff", $"vitals: drink {rule.Name} ({rule.Type}) from the Items list");
-            _lastPotionAt = DateTime.Now;
+            _lastPotionAt = RynthClock.Now;
             _vitalActionsSent++;
-            _lastCastAttempt = DateTime.Now;
+            _lastCastAttempt = RynthClock.Now;
             if (IsHealthPotionType(types)) NoteHealSent(rule.Name);
             return true;
         }
@@ -2358,67 +2981,20 @@ public partial class BuffManager : IDisposable
             string? kind = RynthCore.Plugin.RynthAi.LegacyUi.LegacyWeaponsUi.PotionType(wo);
             if (kind == null || Array.FindIndex(types, t => t.Equals(kind, StringComparison.OrdinalIgnoreCase)) < 0) continue;
             if (IsKitName(wo.Name)) continue;
+            if (_fastVitalTick) return FastTickItemWait("the potion");
             if (HeldCastBlocksItemUse(out string heldWhy)) return VitalNo(heldWhy);
             _host.Log($"[RynthAi] Vitals: using {wo.Name} from the pack ({kind}).");
             _host.UseFor(unchecked((uint)wo.Id), "Buff", $"vitals: {kind} potion from the pack");
-            _lastPotionAt = DateTime.Now;
+            _lastPotionAt = RynthClock.Now;
             _vitalActionsSent++;
-            _lastCastAttempt = DateTime.Now;
+            _lastCastAttempt = RynthClock.Now;
             if (IsHealthPotionType(types)) NoteHealSent(wo.Name ?? "health potion");
             return true;
         }
         return VitalNo("none in the Items list or the pack");
     }
 
-    // ── Buff items: unlimited gems that cast a buff when used ─────────────
-    // name -> the spell ids that mean its buff is already on (Benediction and the
-    // Lesser one give the same +10% max health, so either counts for both).
-    private static readonly (string Name, uint[] Spells)[] BuffItems =
-    {
-        ("Asheron's Benediction",        new uint[] { 3810, 4024 }),
-        ("Asheron's Lesser Benediction", new uint[] { 3810, 4024 }),
-        ("Blackmoor's Favor",            new uint[] { 3811 }),
-    };
-    private readonly Dictionary<string, DateTime> _buffItemUsedAt = new(StringComparer.OrdinalIgnoreCase);
-    private DateTime _lastBuffItemCheck = DateTime.MinValue;
-
-    /// <summary>
-    /// Uses a buff item whose buff isn't on the player (Asheron's Benediction, Blackmoor's
-    /// Favor). They were never used. One item per check, 3 s apart; 15 s before the same
-    /// item again so its buff can land. Off with UseBuffItems.
-    /// </summary>
-    private void TryUseBuffItems()
-    {
-        if (!_settings.UseBuffItems || _worldObjectCache == null || !_host.HasReadPlayerEnchantments) return;
-        if ((DateTime.Now - _lastBuffItemCheck).TotalMilliseconds < 3000) return;
-        _lastBuffItemCheck = DateTime.Now;
-        if (!_host.CanCastNow) return;
-
-        var active = new HashSet<uint>();
-        var sids = new uint[256];
-        var exp = new double[256];
-        int n = _host.ReadPlayerEnchantments(sids, exp, sids.Length);
-        for (int i = 0; i < n && i < sids.Length; i++) active.Add(sids[i]);
-
-        foreach (var wo in _worldObjectCache.GetDirectInventory(forceRefresh: false))
-        {
-            foreach (var (name, spells) in BuffItems)
-            {
-                if (!wo.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) continue;
-                bool on = false;
-                foreach (uint s in spells) if (active.Contains(s)) { on = true; break; }
-                if (on) break;
-                if (_buffItemUsedAt.TryGetValue(name, out DateTime at) && (DateTime.Now - at).TotalSeconds < 15) break;
-                _buffItemUsedAt[name] = DateTime.Now;
-                // The same buff from the other Benediction counts as done too.
-                foreach (var (other, os) in BuffItems) if (os == spells || os[0] == spells[0]) _buffItemUsedAt[other] = DateTime.Now;
-                _host.Log($"[RynthAi] Buff item: using {wo.Name} (its buff isn't on).");
-                _host.UseFor(unchecked((uint)wo.Id), "Buff", $"buff item: the buff of {wo.Name} is not on");
-                _lastCastAttempt = DateTime.Now;
-                return;
-            }
-        }
-    }
+    // Buff items (Asheron's Benediction, Blackmoor's Favor and the player's own): BuffManager.BuffItems.cs.
 
     // ── Field rations: Cooking Pot on (Infinite) Dried Rations, 25 at a time ──
     private DateTime _lastRationAttempt = DateTime.MinValue, _rationRestUntil = DateTime.MinValue;
@@ -2433,8 +3009,8 @@ public partial class BuffManager : IDisposable
     {
         int want = _settings.MakeRationsBelow;
         if (want <= 0 || _worldObjectCache == null || !_host.HasUseObjectOn) return;
-        if (DateTime.Now < _rationRestUntil) return;
-        if ((DateTime.Now - _lastRationAttempt).TotalSeconds < 6) return;
+        if (RynthClock.Now < _rationRestUntil) return;
+        if ((RynthClock.Now - _lastRationAttempt).TotalSeconds < 6) return;
         if (_combatManager?.HasCloseThreat(Math.Max(1, _settings.MonsterRange)) == true) return;
         if (!_host.CanCastNow) return;
 
@@ -2462,13 +3038,13 @@ public partial class BuffManager : IDisposable
         {
             _rationTries = 0;
             _rationCountBefore = -1;
-            _rationRestUntil = DateTime.Now.AddMinutes(10);
+            _rationRestUntil = RynthClock.Now.AddMinutes(10);
             _host.WriteToChat("[RynthAi] Couldn't cook field rations (3 tries). Is your Cooking high enough? Trying again in 10 minutes.", 2);
             return;
         }
         _rationCountBefore = have;
-        _lastRationAttempt = DateTime.Now;
-        _lastCastAttempt = DateTime.Now;
+        _lastRationAttempt = RynthClock.Now;
+        _lastCastAttempt = RynthClock.Now;
         _host.Log($"[RynthAi] Rations: {have} left (< {want}), cooking with the Cooking Pot.");
         _host.UseOnFor(unchecked((uint)pot), unchecked((uint)dried), "Buff", $"rations: {have} left, cooking more");
     }
@@ -2491,20 +3067,28 @@ public partial class BuffManager : IDisposable
         foreach (var r in _settings.ConsumableRules)
             if (r.Type.Equals("HealthKit", StringComparison.OrdinalIgnoreCase)
                 && !(r.Name ?? "").Contains("Stamina Kit", StringComparison.OrdinalIgnoreCase)   // a stamina kit heals no health
-                && ConsumableLookup.Resolve(_worldObjectCache, r) is WorldObject wo) { kit = wo; break; }
+                && ConsumableLookup.Resolve(_worldObjectCache, r, KitUsedUp) is WorldObject wo
+                && IsUseOnSelfKit(wo)) { kit = wo; break; }   // no kit: the potion step drinks it
         if (kit == null) { kit = BestPackHealingKit(); fromPack = true; }
         if (kit == null) return VitalNo("no healing kit");
+        // Healing untrained: the server refuses every kit (R-20261208-195041-e555). Not "under Kit Min
+        // Success %", so AttemptHealChain's last resort skips it too.
+        if (KitSkillBlock() is string skillWhy) return VitalNo(skillWhy);
         if (KitRetryWait(out string kitWait)) return VitalNo(kitWait);
         // Too likely to fail on what's missing (KitMinSuccessPct): let the spell have it.
-        uint missing = _vitals.MaxHealth > _vitals.CurrentHealth ? _vitals.MaxHealth - _vitals.CurrentHealth : 0;
-        if (!ignoreMinSuccess && !KitChanceOk(kit.Id, kit.Name ?? "", missing, _settings.PeaceModeForKits)) return VitalNo($"{kit.Name} under Kit Min Success %");
-        if (_settings.PeaceModeForKits && mode != CombatMode.NonCombat && _host.HasChangeCombatMode)
+        uint missing = _vitals.EffectiveMaxHealth > _vitals.CurrentHealth ? _vitals.EffectiveMaxHealth - _vitals.CurrentHealth : 0;
+        // Combat has the tick (BuffManager.HealHold.cs): no peace switch goes out, so the chance is the stance it is in.
+        if (!ignoreMinSuccess && !KitChanceOk(kit.Id, kit.Name ?? "", missing, _settings.PeaceModeForKits && !_vitalsNoPeaceSwitch, _settings.KitMinSuccessPct)) return VitalNo($"{kit.Name} under Kit Min Success %");
+        if (_fastVitalTick) return FastTickItemWait("the healing kit");
+        if (_settings.PeaceModeForKits && mode != CombatMode.NonCombat && _host.HasChangeCombatMode && _vitalsNoPeaceSwitch)
+            NoteHealHoldRefusal(peace: true, "the healing kit");
+        if (_settings.PeaceModeForKits && mode != CombatMode.NonCombat && _host.HasChangeCombatMode && !_vitalsNoPeaceSwitch)
         {
             // Only a request that went out starts the wait: a refusal (the engine turns stance changes away
             // around a teleport) leaves no pacing state, so the next tick asks again.
             if (_host.ChangeCombatModeFor(CombatMode.NonCombat, "Buff", "peace mode for the healing kit"))
             {
-                _lastCastAttempt = DateTime.Now;
+                _lastCastAttempt = RynthClock.Now;
                 _healWaitKind = "peace mode for the kit";
             }
             return true;   // use the kit next tick, once in peace mode
@@ -2514,41 +3098,73 @@ public partial class BuffManager : IDisposable
         if (playerId == 0) return false;
         if (HeldCastBlocksItemUse(out string heldWhy)) return VitalNo(heldWhy);
         if (fromPack) _host.Log($"[RynthAi] Vitals: using {kit.Name} from the pack.");
-        _host.UseOnFor(unchecked((uint)kit.Id), playerId, "Buff", "vitals: healing kit on yourself");
-        _lastCastAttempt = DateTime.Now;
+        UseKitOnSelf(kit, playerId, "vitals: healing kit on yourself");
+        _lastCastAttempt = RynthClock.Now;
         MarkKitUsed();
+        NoteKitInFlight(kit);
         NoteHealSent(kit.Name ?? "healing kit");
         return true;
+    }
+
+    /// <summary>
+    /// A kit on the player. One whose Usable (int 16) names no target (its high word is 0: a server's one-click
+    /// kits, such as Project ACX's) takes a plain use: the retail client and others refuse to use it on anything.
+    /// </summary>
+    private void UseKitOnSelf(WorldObject kit, uint playerId, string why)
+    {
+        int usable = kit.Values(16, 0);
+        if (usable > 0 && (usable & unchecked((int)0xFFFF0000)) == 0)
+            _host.UseFor(unchecked((uint)kit.Id), "Buff", why);
+        else
+            _host.UseOnFor(unchecked((uint)kit.Id), playerId, "Buff", why);
     }
 
     /// <summary>
     /// Uses the best stamina kit in the pack on the player, with the same rules as healing
     /// kits: not in Magic mode unless UseKitsInMagicMode, peace mode first if PeaceModeForKits.
     /// </summary>
-    private bool AttemptStaminaKitUse()
+    private bool AttemptStaminaKitUse() => AttemptStaminaKit(false, out _);
+
+    /// <summary><paramref name="underMinSuccess"/>: a kit was there and skipped only for Stamina Kit Min Success %
+    /// or because Healing isn't trained (Revitalize may then swap to the wand, as for a kit under its %);
+    /// <paramref name="ignoreMinSuccess"/> uses it anyway (AttemptStaminaRestore's last resort).</summary>
+    private bool AttemptStaminaKit(bool ignoreMinSuccess, out bool underMinSuccess)
     {
+        underMinSuccess = false;
         if (_worldObjectCache == null || !_host.HasUseObjectOn) return false;
         int mode = CurrentCombatMode;
         if (mode == CombatMode.Magic && !_settings.UseKitsInMagicMode) return false;
         WorldObject? kit = BestPackStaminaKit();
         if (kit == null) return false;
+        // Healing untrained: the server refuses stamina kits too (R-20261208-195041-e555).
+        if (KitSkillBlock() != null) { underMinSuccess = true; return false; }
         if (KitRetryWait(out _)) return false;
         uint missing = _vitals.MaxStamina > _vitals.CurrentStamina ? _vitals.MaxStamina - _vitals.CurrentStamina : 0;
-        if (!KitChanceOk(kit.Id, kit.Name ?? "", missing, _settings.PeaceModeForKits)) return false;
-        if (_settings.PeaceModeForKits && mode != CombatMode.NonCombat && _host.HasChangeCombatMode)
+        // Its own line (Stamina Kit Min Success %): below it Revitalize Self or a potion goes.
+        // Combat has the tick (BuffManager.HealHold.cs): no peace switch goes out, so the chance is the stance it is in.
+        if (!ignoreMinSuccess && !KitChanceOk(kit.Id, kit.Name ?? "", missing, _settings.PeaceModeForKits && !_vitalsNoPeaceSwitch, _settings.StaminaKitMinSuccessPct))
+        {
+            underMinSuccess = true;
+            return false;
+        }
+        if (_fastVitalTick) return FastTickItemWait("the stamina kit");
+        if (_settings.PeaceModeForKits && mode != CombatMode.NonCombat && _host.HasChangeCombatMode && _vitalsNoPeaceSwitch)
+            NoteHealHoldRefusal(peace: true, "the stamina kit");
+        if (_settings.PeaceModeForKits && mode != CombatMode.NonCombat && _host.HasChangeCombatMode && !_vitalsNoPeaceSwitch)
         {
             if (_host.ChangeCombatModeFor(CombatMode.NonCombat, "Buff", "peace mode for the stamina kit"))
-                _lastCastAttempt = DateTime.Now;
+                _lastCastAttempt = RynthClock.Now;
             return true;   // use the kit next tick, once in peace mode
         }
         uint playerId = _host.GetPlayerId();
         if (playerId == 0) return false;
         if (HeldCastBlocksItemUse(out _)) return false;
         _host.Log($"[RynthAi] Vitals: using {kit.Name} from the pack.");
-        _host.UseOnFor(unchecked((uint)kit.Id), playerId, "Buff", "vitals: stamina kit on yourself");
+        UseKitOnSelf(kit, playerId, "vitals: stamina kit on yourself");
         _vitalActionsSent++;
-        _lastCastAttempt = DateTime.Now;
+        _lastCastAttempt = RynthClock.Now;
         MarkKitUsed(stamina: true);
+        NoteKitInFlight(kit);
         return true;
     }
 
@@ -2558,10 +3174,56 @@ public partial class BuffManager : IDisposable
     // and used a second kit, every time (2026-10-03). After a kit, vitals wait for the
     // kit's own result line (heal, fail, movement disrupted, already at full), plus
     // KitLandGraceMs for the vitals to catch up, or KitResultTimeoutMs with no line at all.
+    //
+    // The heal grace (2026-11-07): a kit with no result line held every vital for 8 s, the old
+    // KitResultTimeoutMs, with the label reading Healing and nothing healing. ACE answers a kit it
+    // won't play (an item the player no longer has, a target it can't heal) with a bare UseDone and
+    // no chat, and sends a kit's result line before its UseDone. So (KitWaitVerdict):
+    //   - a UseDone(0) for the kit with no line ends the wait KitLandGraceMs later (none is coming),
+    //     unless the heal motion is still playing (that UseDone was another action's);
+    //   - a kit the server shows no sign of having taken (no heal motion since the send, no UseDone,
+    //     no line) is let go after ActionPacer.HealGraceMs, and the next tick may send it again;
+    //   - a started kit is waited for KitResultTimeoutMs at most (a healthy kit answers in 2.5 s).
     private DateTime _kitUsedAt = DateTime.MinValue;
     private DateTime _kitLandedAt = DateTime.MinValue;
-    private const double KitResultTimeoutMs = 8000;
-    private const double KitLandGraceMs = 700;
+    private DateTime _kitAnsweredAt = DateTime.MinValue;   // the kit's own UseDone(0), no line yet
+    private bool _kitSawAnimating;                          // the motion queue read busy since the send
+    // 3.5 s: the longest healthy kit answer is 2.5 s (ActionPacer's time limits). Stamina kits share it.
+    internal const double KitResultTimeoutMs = 3500;
+    // A UseDone(0) for the kit with no line: how long to wait for a line after all.
+    internal const double KitLandGraceMs = 700;
+    // After the kit's result line (2026-11-20): the next kit waited KitLandGraceMs (700 ms) after every
+    // line for the vitals to catch up, sized on 10-03 when the vitals were read every 30th tick (1-3 s).
+    // Since 10-05 they are read every 100 ms (RynthAiPlugin.VitalsPollMs) from the engine's snapshot,
+    // which ACE's vital update (sent before the line, Healer.DoHealing) has already reached when the
+    // line arrives. The wait now ends as soon as the vitals show the healed amount the line names
+    // (KitVitalsCaughtUp), or KitVitalsCatchUpMs after the line (a failed kit names none): 3 vitals reads.
+    // Stamina kits chained 3.1 s apart in the logs (16:46:45.572 line, next kit 46.302); now ~2.5 s.
+    internal const double KitVitalsCatchUpMs = 300;
+    /// <summary>Kits let go with no result line (heal grace or the time limit) (tests, status).</summary>
+    internal int KitRetries { get; private set; }
+    // The kit's vital (health, or stamina for a stamina kit) when it went out, and what its line said it healed (0 = none named).
+    private uint _kitVitalAtUse;
+    private int _kitLineAmount;
+
+    internal enum KitWaitEnd { Waiting, Landed, Answered, NotTaken, TimedOut }
+
+    /// <summary>
+    /// The kit wait, from what has been seen since the send (pure; a ms value below 0 = not seen): the
+    /// result line, then the vitals showing its heal (<paramref name="vitalsCaughtUp"/>) or KitVitalsCatchUpMs;
+    /// the kit's UseDone(0) with no line plus KitLandGraceMs, with no motion playing; nothing at all from
+    /// the server (<paramref name="serverTookIt"/> false) and no motion playing after ActionPacer.HealGraceMs;
+    /// or KitResultTimeoutMs whatever happened.
+    /// </summary>
+    internal static KitWaitEnd KitWaitVerdict(double msSinceUse, double msSinceLanded, double msSinceAnswered,
+        bool serverTookIt, bool animatingNow, bool vitalsCaughtUp = false)
+    {
+        if (msSinceLanded >= 0) return vitalsCaughtUp || msSinceLanded >= KitVitalsCatchUpMs ? KitWaitEnd.Landed : KitWaitEnd.Waiting;
+        if (msSinceAnswered >= KitLandGraceMs && !animatingNow) return KitWaitEnd.Answered;
+        if (!serverTookIt && !animatingNow && msSinceUse >= ActionPacer.HealGraceMs) return KitWaitEnd.NotTaken;
+        if (msSinceUse >= KitResultTimeoutMs) return KitWaitEnd.TimedOut;
+        return KitWaitEnd.Waiting;
+    }
 
     // A refused kit (2026-10-05): ACE answers a kit used while the character is busy (a swing, a
     // cast still resolving), in the air, or on something it can't heal with a UseDone error and
@@ -2580,10 +3242,60 @@ public partial class BuffManager : IDisposable
 
     internal void MarkKitUsed(bool stamina = false)   // internal for the host tests (VitalsTests)
     {
-        _kitUsedAt = DateTime.Now;
+        _kitUsedAt = RynthClock.Now;
         _kitLandedAt = DateTime.MinValue;
+        _kitAnsweredAt = DateTime.MinValue;
+        _kitSawAnimating = false;
         _kitIsStamina = stamina;
         _kitSeqAtUse = UseDoneSeqNow();
+        _kitVitalAtUse = stamina ? _vitals.CurrentStamina : _vitals.CurrentHealth;
+        _kitLineAmount = 0;
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex KitAmountRx =
+        new(@"heal yourself for (\d[\d,.]*[kmbt]?) (health|stamina) point", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>The amount a kit's result line says it healed ("You heal yourself for 52 Health points."), 0 if none.</summary>
+    internal static int KitLineAmount(string lower)
+    {
+        var m = KitAmountRx.Match(lower);
+        return m.Success && RynthCore.Plugin.Shared.CombatText.TryParseAmount(m.Groups[1].ValueSpan, out int n) ? n : 0;
+    }
+
+    /// <summary>The vitals already show the heal the kit's line named: its vital at or over what it was
+    /// at the use plus that amount (capped at the maximum). Nothing named (a failed kit): false.</summary>
+    private bool KitVitalsCaughtUp()
+    {
+        if (_kitLandedAt == DateTime.MinValue || _kitLineAmount <= 0) return false;
+        uint cur = _kitIsStamina ? _vitals.CurrentStamina : _vitals.CurrentHealth;
+        uint max = _kitIsStamina ? _vitals.MaxStamina : _vitals.MaxHealth;
+        if (max == 0) return false;
+        uint want = Math.Min(max, _kitVitalAtUse + (uint)_kitLineAmount);
+        return cur >= want;
+    }
+
+    private bool MotionQueueBusy => _host.HasGetCastBusyState && !_host.CanCastNow;
+
+    /// <summary>
+    /// The server has shown it took the kit in flight (its heal motion, or its UseDone(0)). An engine
+    /// with neither GetCastBusyState nor the UseDone sequence can show neither, so there the kit counts
+    /// as taken and only KitResultTimeoutMs ends the wait (no resend at the heal grace).
+    /// </summary>
+    private bool KitServerTookIt() =>
+        (!_host.HasGetCastBusyState && !_host.HasUseDoneSeq) || _kitSawAnimating || _kitAnsweredAt != DateTime.MinValue;
+
+    /// <summary>
+    /// Records what the server has done with the kit in flight: the heal motion playing (the client's
+    /// motion queue busy) or the kit's UseDone(0), the first UseDone after the send (as the pacer pairs
+    /// a cast). Every heartbeat, and from KitPending.
+    /// </summary>
+    private void NoteKitProgress()
+    {
+        if (_kitUsedAt == DateTime.MinValue || _kitLandedAt != DateTime.MinValue) return;
+        if (!_kitSawAnimating && MotionQueueBusy) _kitSawAnimating = true;
+        if (_kitAnsweredAt == DateTime.MinValue && _host.HasUseDoneSeq && _host.TryGetLastUseDone(out int seq, out uint err)
+            && seq == _kitSeqAtUse + 1 && err == 0)
+            _kitAnsweredAt = RynthClock.Now;
     }
 
     internal bool KitPending()
@@ -2593,25 +3305,45 @@ public partial class BuffManager : IDisposable
         if (_kitLandedAt == DateTime.MinValue && _host.TryGetLastUseDone(out int seq, out uint err)
             && seq != _kitSeqAtUse && err != 0)
         {
-            KitRefused($"UseDone error 0x{err:X}");
+            KitRefused($"UseDone error 0x{err:X}", err);
             return false;
         }
-        DateTime now = DateTime.Now;
-        bool done = _kitLandedAt != DateTime.MinValue
-            ? (now - _kitLandedAt).TotalMilliseconds >= KitLandGraceMs
-            : (now - _kitUsedAt).TotalMilliseconds >= KitResultTimeoutMs;
-        if (done) { _kitUsedAt = DateTime.MinValue; _kitLandedAt = DateTime.MinValue; }
-        return !done;
+        NoteKitProgress();
+        DateTime now = RynthClock.Now;
+        double sinceUse = (now - _kitUsedAt).TotalMilliseconds;
+        var end = KitWaitVerdict(sinceUse,
+            _kitLandedAt != DateTime.MinValue ? (now - _kitLandedAt).TotalMilliseconds : -1,
+            _kitAnsweredAt != DateTime.MinValue ? (now - _kitAnsweredAt).TotalMilliseconds : -1,
+            KitServerTookIt(), MotionQueueBusy, KitVitalsCaughtUp());
+        if (end == KitWaitEnd.Waiting) return true;
+        if (end != KitWaitEnd.Landed)
+        {
+            KitRetries++;
+            string what = end switch
+            {
+                KitWaitEnd.Answered => "was answered (UseDone) with no result line",
+                KitWaitEnd.NotTaken => "shows no sign the server took it (no motion, no UseDone, no result line)",
+                _ => "has no result line yet",
+            };
+            _host.Log($"[RynthAi] Vitals: the {(_kitIsStamina ? "stamina" : "healing")} kit {what} {sinceUse:0} ms after use: " +
+                      "vitals carry on (heal grace), the next tick may send it again.");
+        }
+        _kitUsedAt = DateTime.MinValue;
+        _kitLandedAt = DateTime.MinValue;
+        _kitAnsweredAt = DateTime.MinValue;
+        return false;
     }
 
     /// <summary>The kit in flight was refused: no result line will come, so stop waiting for one.</summary>
-    private void KitRefused(string why)
+    private void KitRefused(string why, uint err = 0)
     {
         if (_kitUsedAt == DateTime.MinValue || _kitLandedAt != DateTime.MinValue) return;
-        double ms = (DateTime.Now - _kitUsedAt).TotalMilliseconds;
+        double ms = (RynthClock.Now - _kitUsedAt).TotalMilliseconds;
         _kitUsedAt = DateTime.MinValue;
-        _kitRefusedAt = DateTime.Now;
+        _kitRefusedAt = RynthClock.Now;
         KitRefusals++;
+        NoteKitRefusedStreak(_kitInFlightId);   // the vital wand gate stops counting a kit refused again and again
+        NoteKitRefusedSkill(err);               // 0x4FC, Healing untrained: no kit until its training changes
         _host.Log($"[RynthAi] Vitals: the {(_kitIsStamina ? "stamina" : "healing")} kit was refused {ms:0} ms after use ({why}): " +
                   $"no result will come, vitals carry on (next kit in {KitRetryAfterRefusalMs:0} ms).");
     }
@@ -2619,7 +3351,7 @@ public partial class BuffManager : IDisposable
     /// <summary>True (with why) while a kit must wait after its last refusal.</summary>
     private bool KitRetryWait(out string why)
     {
-        double since = (DateTime.Now - _kitRefusedAt).TotalMilliseconds;
+        double since = (RynthClock.Now - _kitRefusedAt).TotalMilliseconds;
         if (since < KitRetryAfterRefusalMs)
         {
             why = $"kit refused {since:0} ms ago, retrying shortly";
@@ -2655,18 +3387,34 @@ public partial class BuffManager : IDisposable
     /// <summary>Kit Min Success % with a melee or missile weapon out, when Kit Min Success is higher.</summary>
     internal const int WeaponOutKitMinPct = 30;
 
+    /// <summary>A vital spell now would need a wand swap first: a melee or missile stance, or out of Magic
+    /// stance with a wand to swap to that is not in hand (peace with the weapon still wielded).</summary>
+    private bool SpellNeedsWandSwap()
+    {
+        int mode = CurrentCombatMode;
+        if (mode == CombatMode.Melee || mode == CombatMode.Missile) return true;
+        if (mode == CombatMode.Magic) return false;
+        int wand = FindWandInItems();
+        return wand != 0 && !IsBuffWandWielded(wand);
+    }
+
     /// <summary>
-    /// True when a kit may be used: KitMinSuccessPct is 0, or the kit's chance of working on
+    /// True when a kit may be used: <paramref name="minPct"/> (Kit Min Success % for healing kits,
+    /// Stamina Kit Min Success % for stamina kits) is 0, or the kit's chance of working on
     /// <paramref name="missing"/> points is at least that. Below it the caller falls through
     /// to the spell, as VTank does.
     /// </summary>
-    private bool KitChanceOk(int kitId, string kitName, uint missing, bool willBePeace)
+    private bool KitChanceOk(int kitId, string kitName, uint missing, bool willBePeace, int minPct, bool log = true)
     {
-        int minPct = _settings.KitMinSuccessPct;
         // A weapon out: the spell is a wand swap, the Magic stance and the cast first (4 s and more
-        // from melee), so a kit gets a lower bar. Drakkon, 2026-10-14 13:50: a 51% kit was skipped
-        // for Heal Self from melee and he died before the cast went out.
-        if (CurrentCombatMode == CombatMode.Melee || CurrentCombatMode == CombatMode.Missile)
+        // from melee), so a healing kit gets a lower bar. Drakkon, 2026-10-14 13:50: a 51% kit was
+        // skipped for Heal Self from melee and he died before the cast went out. Not stamina kits
+        // (2026-11-13): low stamina doesn't kill, and the bar hid Stamina Kit Min Success % (50 read
+        // as 30, a 16% Greater Stamina Kit every 3 s).
+        bool staminaKit = kitName.EndsWith("Stamina Kit", StringComparison.OrdinalIgnoreCase);
+        // Peace with the weapon still in hand is the same swap (2026-11-22: a 53% kit skipped in peace
+        // with hand wraps wielded; the wand swap, the stance and a fizzle took 9 s for one +115 heal).
+        if (!staminaKit && SpellNeedsWandSwap())
             minPct = Math.Min(minPct, WeaponOutKitMinPct);
         if (minPct <= 0 || _charSkills == null) return true;
 
@@ -2685,10 +3433,10 @@ public partial class BuffManager : IDisposable
         double chance = 1.0 - 1.0 / (1.0 + Math.Exp(0.03 * (skill - difficulty)));
         int pct = (int)Math.Floor(Math.Clamp(chance, 0, 1) * 100);
         bool ok = pct >= minPct;
-        if (!ok && (DateTime.Now - _lastKitChanceLog).TotalSeconds >= 10)
+        if (!ok && log && (RynthClock.Now - _lastKitChanceLog).TotalSeconds >= 10)
         {
-            _lastKitChanceLog = DateTime.Now;
-            _host.Log($"[RynthAi] Vitals: {kitName} would work {pct}% of the time on {missing} missing (skill {skill} vs {difficulty}), under {minPct}%: using the spell.");
+            _lastKitChanceLog = RynthClock.Now;
+            _host.Log($"[RynthAi] Vitals: {kitName} would work {pct}% of the time on {missing} missing (skill {skill} vs {difficulty}), under {minPct}%: not used{(staminaKit ? " (Revitalize or a potion instead, if any)" : "; the spell instead")}.");
         }
         return ok;
     }
@@ -2703,6 +3451,7 @@ public partial class BuffManager : IDisposable
         {
             string name = wo.Name ?? "";
             if (!name.EndsWith("Stamina Kit", StringComparison.OrdinalIgnoreCase)) continue;
+            if (KitUsedUp(wo.Id)) continue;   // its line said used up; the walk may not show it yet
             int rank = name.Contains("Greater", StringComparison.OrdinalIgnoreCase) ? 0
                      : name.Contains("Lesser", StringComparison.OrdinalIgnoreCase) ? 2 : 1;
             if (rank < bestRank) { best = wo; bestRank = rank; }
@@ -2722,6 +3471,7 @@ public partial class BuffManager : IDisposable
         {
             string name = wo.Name ?? "";
             if (!name.EndsWith("Healing Kit", StringComparison.OrdinalIgnoreCase)) continue;
+            if (KitUsedUp(wo.Id)) continue;   // its line said used up; the walk may not show it yet
             int rank = Array.FindIndex(KitRanks, k => name.Contains(k, StringComparison.OrdinalIgnoreCase));
             if (rank < 0) rank = name.Contains("Crude", StringComparison.OrdinalIgnoreCase) ? KitRanks.Length + 1 : KitRanks.Length;
             if (rank < bestRank) { best = wo; bestRank = rank; }
@@ -2736,7 +3486,9 @@ public partial class BuffManager : IDisposable
     public bool NeedsAnyBuff()
     {
         if (!_settings.EnableBuffing) return false;
-        return _isForceRebuffing || AnyBuffBelowThreshold(BuildDynamicBuffList(), _settings.RebuffSecondsRemaining);
+        // RebuffLineSec: Rebuff With, plus Rebuff When Idle's margin while the bot is idle. An early
+        // top-off run ends at the heartbeat (before the arbiter) once the bot isn't idle.
+        return _isForceRebuffing || AnyBuffBelowThreshold(BuildDynamicBuffList(), RebuffLineSec());
     }
 
     // Returns true if any castable buff in the list has < thresholdSec remaining.
@@ -2745,9 +3497,30 @@ public partial class BuffManager : IDisposable
     // Families currently parked in _buffFailCooldownUntil are skipped so a parked
     // family can't keep retriggering the batch (which would otherwise loop:
     // batch starts → clears cooldown → cast again → silent no-show → re-park).
+    /// <summary>A buff that is on but at or under <paramref name="thresholdSec"/> (a gone one doesn't count): due
+    /// by its timer, not by a dispel. The shield's count when all of them are on and one is under the line.</summary>
+    private bool AnyBuffOnTimer(List<string> desiredBuffs, int thresholdSec)
+    {
+        DateTime now = RynthClock.Now;
+        foreach (string buffBaseName in desiredBuffs)
+        {
+            AcSkillType castSkill = SkillFor(buffBaseName);
+            if (!IsSkillUsable(castSkill)) continue;
+            int spellId = FindBestSpellId(buffBaseName, castSkill);
+            if (spellId == 0) continue;
+            int family = SpellTableStub.GetById(spellId)?.Family ?? 0;
+            if (family != 0
+                && _buffFailCooldownUntil.TryGetValue(family, out DateTime coolUntil)
+                && now < coolUntil)
+                continue;
+            if (IsBuffActive(spellId, 0) && !IsBuffActive(spellId, thresholdSec)) return true;
+        }
+        return ShieldBuffBelowThreshold(desiredBuffs, thresholdSec) && !ShieldBuffBelowThreshold(desiredBuffs, 0);
+    }
+
     private bool AnyBuffBelowThreshold(List<string> desiredBuffs, int thresholdSec)
     {
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         foreach (string buffBaseName in desiredBuffs)
         {
             AcSkillType castSkill = SkillFor(buffBaseName);
@@ -2761,7 +3534,37 @@ public partial class BuffManager : IDisposable
                 continue;
             if (!IsBuffActive(spellId, thresholdSec)) return true;
         }
-        return false;
+        // The shield's armor spells start a batch the same way (BuffManager.Shield.cs).
+        return ShieldBuffBelowThreshold(desiredBuffs, thresholdSec);
+    }
+
+    /// <summary>
+    /// How many buffs a rebuff with <paramref name="thresholdSec"/> as its line would cast: the character's own,
+    /// the item spells (weapon auras, armor banes) and the shield's; a missing or dispelled one counts, a parked
+    /// one doesn't (as AnyBuffBelowThreshold). -1 with buffing off. For scripts, through rabuffsdue[seconds]
+    /// (2026-11-20): a script that reads only the character's enchantments, so before a Thread it never saw
+    /// thirteen item spells with 14 minutes left, and RynthAi recast them in the Thread.
+    /// </summary>
+    public int CountBuffsDue(int thresholdSec)
+    {
+        if (!_settings.EnableBuffing) return -1;
+        var desiredBuffs = BuildDynamicBuffList();
+        int sec = Math.Max(0, thresholdSec);
+        int due = 0;
+        DateTime now = RynthClock.Now;
+        foreach (string buffBaseName in desiredBuffs)
+        {
+            AcSkillType castSkill = SkillFor(buffBaseName);
+            if (!IsSkillUsable(castSkill)) continue;
+            int spellId = FindBestSpellId(buffBaseName, castSkill);
+            if (spellId == 0) continue;
+            int family = SpellTableStub.GetById(spellId)?.Family ?? 0;
+            if (family != 0 && _buffFailCooldownUntil.TryGetValue(family, out DateTime coolUntil) && now < coolUntil)
+                continue;
+            if (!IsBuffActive(spellId, sec)) due++;
+        }
+        if (ShieldBuffBelowThreshold(desiredBuffs, sec)) due++;
+        return due;
     }
 
     // "[FR] skip ..." lines while a rebuff runs: the selector runs every tick (~30 ms), and a
@@ -2773,7 +3576,7 @@ public partial class BuffManager : IDisposable
         int cut = line.IndexOf(" — ", StringComparison.Ordinal);
         string reason = cut >= 0 ? line.Substring(cut, Math.Min(18, line.Length - cut)) : line;
         string key = buff + "|" + reason;
-        DateTime now = DateTime.Now;
+        DateTime now = RynthClock.Now;
         if (_diagSkipLoggedAt.TryGetValue(key, out DateTime at) && (now - at).TotalSeconds < 60) return;
         _diagSkipLoggedAt[key] = now;
         _host.Log(line);
@@ -2784,8 +3587,18 @@ public partial class BuffManager : IDisposable
         // Auto batch-rebuff: when any buff drops below the configured threshold,
         // trigger a full rebuff so ALL timers re-align in one session rather than
         // each buff trickling in one at a time as it individually expires.
-        if (!_isForceRebuffing && AnyBuffBelowThreshold(BuildDynamicBuffList(), _settings.RebuffSecondsRemaining))
+        int rebuffLine = _isForceRebuffing ? 0 : RebuffLineSec();
+        if (!_isForceRebuffing && AnyBuffBelowThreshold(BuildDynamicBuffList(), rebuffLine))
         {
+            // Rebuff When Idle: a run the margin alone started (nothing at or under Rebuff With) is an
+            // early top-off, which stops if the bot stops being idle.
+            _isIdleTopOffRun = rebuffLine > _settings.RebuffSecondsRemaining
+                               && !AnyBuffBelowThreshold(BuildDynamicBuffList(), _settings.RebuffSecondsRemaining);
+            if (_isIdleTopOffRun)
+            {
+                IdleTopOffRuns++;
+                _host.Log($"[Buff] Rebuff When Idle: idle, and a buff has under {rebuffLine} s left (Rebuff With {_settings.RebuffSecondsRemaining} s + {_settings.RebuffIdleMarginMinutes} min): topping off early.");
+            }
             // Batch trigger — reuse FR family-tracking but do NOT clear timers.
             // ForceFullRebuff clears _ramBuffTimers, which causes an immediate
             // re-trigger: any spell that can't be resolved (spellId=0) never
@@ -2838,10 +3651,10 @@ public partial class BuffManager : IDisposable
             int buffFamily = SpellTableStub.GetById(spellId)?.Family ?? 0;
             if (buffFamily != 0
                 && _buffFailCooldownUntil.TryGetValue(buffFamily, out DateTime coolUntil)
-                && DateTime.Now < coolUntil)
+                && RynthClock.Now < coolUntil)
             {
-                LastBuffSkipReason = $"fail-cooldown: {buffBaseName} (fam={buffFamily}, {(coolUntil - DateTime.Now).TotalSeconds:0}s)";
-                if (diagnose) DiagSkip(buffBaseName, $"[FR] skip '{buffBaseName}' (id={spellId}) — hard-fail cooldown {(coolUntil - DateTime.Now).TotalSeconds:0}s");
+                LastBuffSkipReason = $"fail-cooldown: {buffBaseName} (fam={buffFamily}, {(coolUntil - RynthClock.Now).TotalSeconds:0}s)";
+                if (diagnose) DiagSkip(buffBaseName, $"[FR] skip '{buffBaseName}' (id={spellId}) — hard-fail cooldown {(coolUntil - RynthClock.Now).TotalSeconds:0}s");
                 continue;
             }
 
@@ -2856,7 +3669,7 @@ public partial class BuffManager : IDisposable
                     // -> combat runs. Buffing stays top priority; only the impossible
                     // family is shelved, time-boxed, and auto-retried.
                     if (buffFamily != 0)
-                        _buffFailCooldownUntil[buffFamily] = DateTime.Now.AddSeconds(BuffFailCooldownSec);
+                        _buffFailCooldownUntil[buffFamily] = RynthClock.Now.AddSeconds(BuffFailCooldownSec);
                     LastBuffSkipReason = $"wand-swap exhausted: {buffBaseName} (fam={buffFamily})";
                     _host.Log($"[WieldGate] wand-swap exhausted for '{buffBaseName}' (fam={buffFamily}) — parking {BuffFailCooldownSec:0}s, fighting unbuffed");
                     continue;
@@ -2888,15 +3701,16 @@ public partial class BuffManager : IDisposable
             int upgradeFrom = spellInfo != null && buffFamily != 0 ? ActiveLevelBelow(buffFamily, upgradeTo) : 0;
 
             _pendingSpellId = spellId;
+            _pendingShieldId = 0;   // on the player, not the shield
             if (buffFamily != 0)
             {
                 _lastCastSpellIdByFamily[buffFamily] = spellId;
-                _castIssuedAtByFamily[buffFamily]    = DateTime.Now;
+                _castIssuedAtByFamily[buffFamily]    = RynthClock.Now;
                 _expiryAtCastByFamily[buffFamily]    = CurrentExpiryFor(buffFamily);
             }
 
             if (spellInfo != null)
-                _host.WriteToChat($"[RynthAi] Casting: {spellInfo.Name}", 5);
+                RoutineChat.Write(_host, _settings.ChatCasting, $"[RynthAi] Casting: {spellInfo.Name}", 5);
             if (upgradeFrom > 0 && spellInfo != null)
             {
                 BuffUpgrades++;
@@ -2917,7 +3731,7 @@ public partial class BuffManager : IDisposable
                 _host.Log($"[BuffChain] '{spellInfo?.Name ?? buffBaseName}' goes without waiting for the animation: {_fastChainWhy}");
             int seqAtSend = UseDoneSeqNow();
             bool castOk = _host.CastSpellFor((uint)_host.GetPlayerId(), spellId, "Buff", spellInfo?.Name ?? buffBaseName);
-            _lastCastAttempt = DateTime.Now;
+            _lastCastAttempt = RynthClock.Now;
             if (castOk)
             {
                 NoteCastIssued(spellId);
@@ -2943,17 +3757,101 @@ public partial class BuffManager : IDisposable
             }
             return true;
         }
-        return false;
+        // Everything on the character is on: the shield's armor spells (BuffManager.Shield.cs).
+        return CastShieldBuffs(desiredBuffs, diagnose);
     }
 
     /// <summary>Casts that replaced an active buff of the same family at a lower level (tests, status).</summary>
     internal int BuffUpgrades { get; private set; }
 
+    /// <summary>
+    /// The spell a buff casts now: the highest level the skill allows (the Buffing tier lines) that
+    /// the character knows, passing over a level the server refused for components (the next lower
+    /// one goes instead); 0 when no level is castable, so the buff is left out until one is.
+    /// </summary>
     internal int FindBestSpellId(string baseName, AcSkillType skill)
     {
-        int id = _spellManager.GetDynamicSelfBuffId(baseName, skill);
-        return id != 0 ? id : ResolveProfileFallback(baseName, skill);
+        int id = _spellManager.GetDynamicSelfBuffId(baseName, skill, LevelLacksComponents);
+        if (id == 0) id = ResolveProfileFallback(baseName, skill);
+        if (id == 0 || !IsLastingBuff(id)) return 0;
+        id = FellowshipVersion(id, skill);
+        return IsFamilyBlacklisted(FamilyOfSpell(id)) ? 0 : id;
     }
+
+    /// <summary>True while the character is in a fellowship (the plugin sets it; null = never).</summary>
+    internal Func<bool>? InFellowship { get; set; }
+
+    // The fellowship answer, kept a second: the picker asks per buff per tick.
+    private bool _inFellowshipCached;
+    private long _inFellowshipAt = long.MinValue / 2;
+
+    private bool InFellowshipNow()
+    {
+        long now = Environment.TickCount64;
+        if (now - _inFellowshipAt >= 1000)
+        {
+            _inFellowshipAt = now;
+            try { _inFellowshipCached = InFellowship?.Invoke() == true; }
+            catch { _inFellowshipCached = false; }
+        }
+        return _inFellowshipCached;
+    }
+
+    /// <summary>
+    /// With Use fellowship buffs in a fellowship on and in a fellowship: <paramref name="selfId"/>'s
+    /// fellowship version (the same family, so it replaces the self buff rather than stacking, and
+    /// every member gets it), at the highest level the skill allows that the character knows and that
+    /// wasn't refused for components, and never a lower level than <paramref name="selfId"/> (that
+    /// would weaken your own buff). Otherwise, or with none, <paramref name="selfId"/>.
+    /// Spotted by SilentKelpie (rynth PR #12); re-implemented here.
+    /// </summary>
+    private int FellowshipVersion(int selfId, AcSkillType skill)
+    {
+        if (!_settings.UseFellowshipBuffs || !_spellManager.IsKnownSnapshotWarm || !InFellowshipNow()) return selfId;
+        SpellCatalog.EnsureLoaded(m => _host.Log(m));   // the built-in list never loads it otherwise
+        SpellCatalogEntry? self = SpellCatalog.Get(selfId);
+        if (self == null || self.IsItemTarget || IsFellowshipSpell(self)) return selfId;
+        int maxTier = _spellManager.GetHighestBuffSpellTier(skill);
+        SpellCatalogEntry? best = null;
+        foreach (SpellCatalogEntry c in SpellCatalog.Family(self.FamilyId))
+        {
+            if (!IsFellowshipSpell(c) || c.DurationSec <= 0 || c.Level > maxTier || c.Level < self.Level) continue;
+            if (!_spellManager.IsKnownSpellId(c.Id) || LevelLacksComponents(c.Id)) continue;
+            if (best == null || c.Level > best.Level || (c.Level == best.Level && c.Power > best.Power)) best = c;
+        }
+        return best?.Id ?? selfId;
+    }
+
+    /// <summary>A spell cast on the whole fellowship (ACE's catalog: target Fellowship, or "... all Fellowship members ...").</summary>
+    internal static bool IsFellowshipSpell(SpellCatalogEntry c) =>
+        c.Target.Equals("Fellowship", StringComparison.OrdinalIgnoreCase)
+        || c.Description.Contains("fellowship member", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Buffing casts only spells that stay on (2026-11-27): never a heal for health, stamina or mana
+    /// (Heal Self, Revitalize, Mana Boost, Stamina to Mana and the other transfers; the vitals do
+    /// those, at Heal At and the like), never a dispel and never a debuff (a Void damage-over-time
+    /// spell or a curse lasts too), even when a list or a buff profile names one. Lasting boosts
+    /// (Regeneration, Rejuvenation, Mana Renewal) stay. The spell catalog decides (a duration above
+    /// 0, not a debuff, and a family that isn't a dispel); a spell it doesn't know goes by name.
+    /// Spotted by SilentKelpie (rynth PR #12); re-implemented here.
+    /// </summary>
+    internal static bool IsLastingBuff(int spellId)
+    {
+        SpellCatalog.EnsureLoaded();
+        SpellCatalogEntry? c = SpellCatalog.Get(spellId);
+        if (c != null)
+            return c.DurationSec > 0 && !c.IsDebuff && !c.FamilyName.Contains("Dispel", StringComparison.OrdinalIgnoreCase);
+        return !IsVitalOrDispelName(SpellTableStub.GetById(spellId)?.Name ?? "");
+    }
+
+    // By name, for a spell the catalog doesn't know: the dispels (Evaporate / Extinguish / ... All
+    // Magic), the vital heals and the transfers (Stamina to Mana, Mana to Health, ...).
+    private static readonly System.Text.RegularExpressions.Regex VitalOrDispelName = new(
+        @"All Magic|Dispel|Heal Self|Revitalize|Mana Boost|\b(Health|Stamina|Mana) to (Health|Stamina|Mana)\b",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    internal static bool IsVitalOrDispelName(string name) => name.Length > 0 && VitalOrDispelName.IsMatch(name);
 
     // True for enchantments that live on an ITEM (armor or weapon), NOT on the
     // player. These do NOT appear in ReadPlayerEnchantments, so they must be
@@ -2986,20 +3884,23 @@ public partial class BuffManager : IDisposable
 
     /// <summary>
     /// Called immediately when CheckAndCastSelfBuffs decides to cast an item spell.
-    /// Records the timer optimistically — removed on fizzle.
+    /// Records the timer for a confirmed "You cast X on Y" line (BuffManager.ItemTimers.cs). A later
+    /// cast that fails leaves it: what an earlier cast put on is still on.
     /// </summary>
-    private void RecordItemSpellCast(SpellInfo spellInfo)
+    private void RecordItemSpellCast(SpellInfo spellInfo, string target, bool own)
     {
         int level = GetSpellLevel(spellInfo);
         double duration = GetCustomSpellDuration(level);
-        var now = DateTime.Now;
-        _itemSpellTimers[spellInfo.Family] = new ItemSpellRecord
+        var now = RynthClock.Now;
+        var record = new ItemSpellRecord
         {
             CastAt    = now,
             ExpiresAt = now.AddSeconds(duration),
             SpellName = spellInfo.Name,
             SpellLevel = level,
         };
+        if (!RecordItemTarget(spellInfo, target, record, own, out ItemSpellRecord familyRecord)) return;
+        _itemSpellTimers[spellInfo.Family] = familyRecord;
         // Pair with [BuffDiag] armor-recast logs so we can match record vs lookup.
         _lastArmorRecastReason.Remove(spellInfo.Family); // allow next recast to re-log
         _host.Log($"[BuffDiag] RECORD '{spellInfo.Name}' (id={spellInfo.Id}, fam={spellInfo.Family}, lvl={level}, durSec={duration:F0}, expiresAt={now.AddSeconds(duration):HH:mm:ss})");
@@ -3015,7 +3916,7 @@ public partial class BuffManager : IDisposable
         {
             var diag = new CastDiagnostic
             {
-                CastedAt    = DateTime.Now,
+                CastedAt    = RynthClock.Now,
                 SpellName   = spellInfo.Name,
                 SpellId     = spellInfo.Id,
                 SpellFamily = spellInfo.Family,
@@ -3156,6 +4057,21 @@ public partial class BuffManager : IDisposable
         }
     }
 
+    // Weapon aura families a live read has shown on the player (later-era servers). Kept in bufftimers.txt
+    // ('auraplayer|family') so a relog knows before the first read.
+    private readonly HashSet<int> _auraOnPlayer = new();
+    internal bool AuraSeenOnPlayer(int family) => _auraOnPlayer.Contains(family);
+
+    private bool AuraJudgedFromPlayer(SpellInfo spell)
+    {
+        if (!WeaponAuraRules.IsWeaponAura(spell.Name)) return false;
+        bool onNow = _ramBuffTimers.TryGetValue(spell.Family, out RamTimerInfo? t)
+                     && !(t.IsPermanent && _settings.CastBuffsOverItemBuffs);
+        double? since = _itemSpellTimers.TryGetValue(spell.Family, out ItemSpellRecord? it)
+            ? (RynthClock.Now - it.CastAt).TotalSeconds : null;
+        return WeaponAuraRules.UsePlayerEnchantments(true, onNow, _auraOnPlayer.Contains(spell.Family), since);
+    }
+
     private bool IsBuffActive(int spellId, int? rebufferSecOverride = null)
     {
         var targetSpell = SpellTableStub.GetById(spellId);
@@ -3179,7 +4095,7 @@ public partial class BuffManager : IDisposable
                 return UpgradeParked(targetSpell.Family)
                        || !(CastLevelThisRun(targetSpell.Family) is int ran && ran > 0 && GetSpellLevel(targetSpell) > ran);
             if (!_isAutoBatchRebuff) return false;
-            rebufferSecOverride = Math.Max(_settings.RebuffTopOffSecondsRemaining, _settings.RebuffSecondsRemaining);
+            rebufferSecOverride = Math.Max(_settings.RebuffTopOffSecondsRemaining, BatchRebuffLineSec);
         }
 
         int targetLevel = GetSpellLevel(targetSpell);
@@ -3195,8 +4111,10 @@ public partial class BuffManager : IDisposable
         // every tick, so logging here would spam. The actual cast announces
         // itself via the existing "Casting: X" line in CheckAndCastSelfBuffs.
 
-        // Item spells (armor banes, Impenetrability) tracked in their own dictionary.
-        if (IsItemEnchantment(targetSpell.Name))
+        // Item spells (armor banes, Impenetrability) tracked in their own dictionary. A weapon aura that
+        // the server puts on the player (later-era servers) is a player buff: judged below from the
+        // live enchantments, like every other (WeaponAuraRules).
+        if (IsItemEnchantment(targetSpell.Name) && !AuraJudgedFromPlayer(targetSpell))
         {
             if (_itemSpellTimers.TryGetValue(targetSpell.Family, out ItemSpellRecord? itemTimer))
             {
@@ -3205,12 +4123,12 @@ public partial class BuffManager : IDisposable
                     LogArmorRecast(targetSpell, $"tier-upgrade recordedLvl={itemTimer.SpellLevel} < targetLvl={targetLevel} (recorded='{itemTimer.SpellName}')");
                     return false;
                 }
-                if (DateTime.Now < itemTimer.ExpiresAt.AddSeconds(-rebufferSec))
+                if (RynthClock.Now < itemTimer.ExpiresAt.AddSeconds(-rebufferSec))
                 {
                     _lastArmorRecastReason.Remove(targetSpell.Family); // clear so next recast re-logs
                     return true;
                 }
-                double remainSec = (itemTimer.ExpiresAt - DateTime.Now).TotalSeconds;
+                double remainSec = (itemTimer.ExpiresAt - RynthClock.Now).TotalSeconds;
                 LogArmorRecast(targetSpell, $"expiry-window remainSec={remainSec:F0} threshold={rebufferSec} (recorded='{itemTimer.SpellName}' lvl={itemTimer.SpellLevel} expiresAt={itemTimer.ExpiresAt:HH:mm:ss})");
             }
             else
@@ -3247,7 +4165,7 @@ public partial class BuffManager : IDisposable
                 LogPlayerRecast(targetSpell, $"tier-upgrade storedLvl={timer.SpellLevel} < effTarget={effectiveTarget} (nominal={targetLevel}, achievedCap={(_familyAchievedTier.TryGetValue(targetSpell.Family, out int a2) ? a2 : -1)}, stored='{timer.SpellName}')");
                 return false;
             }
-            if (DateTime.Now < timer.Expiration.AddSeconds(-rebufferSec))
+            if (RynthClock.Now < timer.Expiration.AddSeconds(-rebufferSec))
             {
                 _lastArmorRecastReason.Remove(targetSpell.Family);
                 return true;
@@ -3261,7 +4179,7 @@ public partial class BuffManager : IDisposable
                 _lastArmorRecastReason.Remove(targetSpell.Family);
                 return true;
             }
-            double remainSec = (timer.Expiration - DateTime.Now).TotalSeconds;
+            double remainSec = (timer.Expiration - RynthClock.Now).TotalSeconds;
             LogPlayerRecast(targetSpell, $"expiry-window remainSec={remainSec:F0} threshold={rebufferSec} storedLvl={timer.SpellLevel} exp={timer.Expiration:HH:mm:ss} (stored='{timer.SpellName}')");
         }
         else if (timer != null)
@@ -3286,6 +4204,7 @@ public partial class BuffManager : IDisposable
     {
         _forceRebuffCastFamilies.Clear();
         _runConfirmedLevelByFamily.Clear();
+        _shieldRunLevels.Clear();
     }
 
     /// <summary>
@@ -3326,7 +4245,7 @@ public partial class BuffManager : IDisposable
 
     /// <summary>True while upgrades of <paramref name="family"/> are parked after repeated silent no-shows.</summary>
     private bool UpgradeParked(int family)
-        => family != 0 && _upgradeParkedUntil.TryGetValue(family, out DateTime until) && DateTime.Now < until;
+        => family != 0 && _upgradeParkedUntil.TryGetValue(family, out DateTime until) && RynthClock.Now < until;
 
     /// <summary>
     /// The pending upgrade <paramref name="spellId"/> was a silent no-show (nothing showed in the
@@ -3342,7 +4261,7 @@ public partial class BuffManager : IDisposable
         if (count >= UpgradeNoShowThreshold)
         {
             _upgradeNoShowCounts.Remove(family);
-            _upgradeParkedUntil[family] = DateTime.Now + UpgradeParkCooldown;
+            _upgradeParkedUntil[family] = RynthClock.Now + UpgradeParkCooldown;
             _host.Log($"[Buff] upgrade of family {family} ({SpellTableStub.GetById(spellId)?.Name}) never showed {count} times in a row: upgrades of it parked {UpgradeParkCooldown.TotalMinutes:0}min " +
                       "(the level it was cast over still refreshes as a normal cast; the family is not blacklisted).");
         }
@@ -3386,9 +4305,9 @@ public partial class BuffManager : IDisposable
         if (_isForceRebuffing && _forceRebuffCastFamilies.Contains(family)) on = CastLevelThisRun(family);
         else if (_ramBuffTimers.TryGetValue(family, out RamTimerInfo? t)
                  && !(t.IsPermanent && _settings.CastBuffsOverItemBuffs)
-                 && (t.IsPermanent || t.Expiration > DateTime.Now))
+                 && (t.IsPermanent || t.Expiration > RynthClock.Now))
             on = t.SpellLevel;
-        else if (_itemSpellTimers.TryGetValue(family, out ItemSpellRecord? it) && it.ExpiresAt > DateTime.Now)
+        else if (_itemSpellTimers.TryGetValue(family, out ItemSpellRecord? it) && it.ExpiresAt > RynthClock.Now)
             on = it.SpellLevel;
         return on > 0 && on < newLevel ? on : 0;
     }
@@ -3401,7 +4320,7 @@ public partial class BuffManager : IDisposable
     {
         if (!_familyLiveEntries.TryGetValue(family, out var entries)) return false;
         bool ignorePermanent = _settings.CastBuffsOverItemBuffs;
-        DateTime due = DateTime.Now.AddSeconds(rebufferSec);
+        DateTime due = RynthClock.Now.AddSeconds(rebufferSec);
         foreach (var (level, expiration, permanent) in entries)
             if (level >= minLevel && expiration > due && !(permanent && ignorePermanent))
                 return true;
@@ -3445,6 +4364,10 @@ public partial class BuffManager : IDisposable
     internal static int GetSpellLevel(SpellInfo spell)
     {
         string n = spell.Name;
+        // A fellowship version (Use fellowship buffs in a fellowship): its name has no numeral (the
+        // name rules below read "Superior Volition of the Conclave" as V), so the catalog's level.
+        if (SpellCatalog.IsLoaded && SpellCatalog.Get(spell.Id) is { } fellow && IsFellowshipSpell(fellow) && fellow.Level > 0)
+            return fellow.Level;
         // "Aura of Incantation of Blood Drinker Self" etc. are tier 8 too (5400 s); they
         // fell to the "Aura of" rule below, got a 3600 s timer and recast 30 min early.
         if (n.StartsWith("Incantation") || n.Contains("Incantation of")) return 8;
@@ -3548,10 +4471,20 @@ public partial class BuffManager : IDisposable
         // left them "active" for up to an hour and the bot fought unbuffed (reported as
         // "buffing skips missile weapons"). The player's registry dropping to zero (a death,
         // or logging in after one) is the signal: forget them so they get recast.
-        if (count == 0 && _lastLivePlayerEnchantCount != 0 && _itemSpellTimers.Count > 0)
+        // The first read of a session can come before the registry is filled: an empty one there only
+        // counts when it is still empty LoginEmptyConfirmSec later.
+        if (count == 0 && _lastLivePlayerEnchantCount < 0)
         {
-            _host.Log($"[BuffDiag] player enchantments dropped to 0 (was {_lastLivePlayerEnchantCount}) - clearing {_itemSpellTimers.Count} item-spell timer(s) so weapon/armor buffs recast");
+            if (_firstEmptyReadAt == DateTime.MinValue) _firstEmptyReadAt = RynthClock.Now;
+            if ((RynthClock.Now - _firstEmptyReadAt).TotalSeconds < LoginEmptyConfirmSec) return 0;
+        }
+        if (count == 0 && _lastLivePlayerEnchantCount != 0 && (_itemSpellTimers.Count > 0 || _shieldSpellTimers.Count > 0))
+        {
+            _host.Log($"[BuffDiag] player enchantments dropped to 0 (was {_lastLivePlayerEnchantCount}) - clearing {_itemSpellTimers.Count} item-spell timer(s)" +
+                      $"{(_shieldSpellTimers.Count > 0 ? $" and {_shieldSpellTimers.Count} on the shield" : "")} so weapon/armor buffs recast");
             _itemSpellTimers.Clear();
+            _shieldSpellTimers.Clear();
+            ForgetItemTargets();
         }
         _lastLivePlayerEnchantCount = count;
 
@@ -3561,7 +4494,10 @@ public partial class BuffManager : IDisposable
         var preservedItemTimers = new Dictionary<int, RamTimerInfo>();
         foreach (var kvp in _ramBuffTimers)
         {
-            if (kvp.Value.Expiration > DateTime.Now && IsItemEnchantment(kvp.Value.SpellName))
+            // A weapon aura the server puts on the player is not kept past the live read: when the read no
+            // longer holds it (expired, dispelled, death) it is gone, not carried on its old timer.
+            if (kvp.Value.Expiration > RynthClock.Now && IsItemEnchantment(kvp.Value.SpellName)
+                && !_auraOnPlayer.Contains(kvp.Key))
                 preservedItemTimers[kvp.Key] = kvp.Value;
         }
 
@@ -3574,6 +4510,12 @@ public partial class BuffManager : IDisposable
             {
                 _host.Log($"[BuffDiag] refresh DROP: id={spellIds[i]} unresolved by SpellTableStub (no name) — would never re-add to RAM timers");
                 continue;
+            }
+
+            // A weapon aura in the player's own registry: this server puts them on the player.
+            if (WeaponAuraRules.IsWeaponAura(spellInfo.Name) && _auraOnPlayer.Add(spellInfo.Family))
+            {
+                _host.Log($"[BuffDiag] weapon aura '{spellInfo.Name}' (fam={spellInfo.Family}) is on the player: its timer is read from the live enchantments");
             }
 
             double remainingSeconds = expiryTimes[i] - serverNow;
@@ -3597,7 +4539,7 @@ public partial class BuffManager : IDisposable
             int level = GetSpellLevel(spellInfo);
             var candidate = new RamTimerInfo
             {
-                Expiration  = isPermanent ? PermanentSentinel : DateTime.Now.AddSeconds(remainingSeconds),
+                Expiration  = isPermanent ? PermanentSentinel : RynthClock.Now.AddSeconds(remainingSeconds),
                 SpellLevel  = level,
                 SpellName   = spellInfo.Name,
                 IsPermanent = isPermanent,
@@ -3733,7 +4675,7 @@ public partial class BuffManager : IDisposable
                     {
                         ObjectId = objectId,
                         ObjectName = item.Name,
-                        Expiration = DateTime.Now.AddSeconds(remainingSeconds),
+                        Expiration = RynthClock.Now.AddSeconds(remainingSeconds),
                         SpellLevel = GetSpellLevel(spellInfo),
                         SpellName  = spellInfo.Name,
                     };
@@ -3760,7 +4702,7 @@ public partial class BuffManager : IDisposable
     {
         int family = new SpellInfo(0, spellBaseName).Family;
         long key = ((long)objectId << 32) | (uint)family;
-        return _itemBuffTimers.TryGetValue(key, out var info) && info.Expiration > DateTime.Now;
+        return _itemBuffTimers.TryGetValue(key, out var info) && info.Expiration > RynthClock.Now;
     }
 
     public void PrintBuffDebug()
@@ -3784,7 +4726,7 @@ public partial class BuffManager : IDisposable
             _host.WriteToChat($"[RynthAi] ServerTime={Math.Round(serverNow)} (no live read: serverTime=0 or API missing)", 1);
         }
 
-        if (_ramBuffTimers.Count == 0 && _itemSpellTimers.Count == 0)
+        if (_ramBuffTimers.Count == 0 && _itemSpellTimers.Count == 0 && _shieldSpellTimers.Count == 0)
         {
             _host.WriteToChat("[RynthAi] No buff timers active.", 1);
             return;
@@ -3795,6 +4737,7 @@ public partial class BuffManager : IDisposable
             _host.WriteToChat($"[RynthAi] -- Item spells ({_itemSpellTimers.Count}) --", 1);
             PrintItemSpellTimers();
         }
+        PrintShieldSpellTimers();
 
         if (_ramBuffTimers.Count > 0)
         {
@@ -3803,7 +4746,7 @@ public partial class BuffManager : IDisposable
             {
                 var info = kvp.Value;
                 double total = GetCustomSpellDuration(info.SpellLevel);
-                TimeSpan left = info.Expiration - DateTime.Now;
+                TimeSpan left = info.Expiration - RynthClock.Now;
                 double passed = total - left.TotalSeconds;
                 _host.WriteToChat(
                     $"[RynthAi]   {info.SpellName} (Lvl {info.SpellLevel}): {Math.Round(passed / 60, 1)}m passed, " +
@@ -3848,9 +4791,9 @@ public partial class BuffManager : IDisposable
             int level = info != null ? GetSpellLevel(info) : 0;
             string activeTimer = "no timer";
             if (info != null && _ramBuffTimers.TryGetValue(info.Family, out RamTimerInfo? timer))
-                activeTimer = $"timer T{timer.SpellLevel}, {Math.Round((timer.Expiration - DateTime.Now).TotalMinutes, 1)}m left";
+                activeTimer = $"timer T{timer.SpellLevel}, {Math.Round((timer.Expiration - RynthClock.Now).TotalMinutes, 1)}m left";
             else if (info != null && _itemSpellTimers.TryGetValue(info.Family, out ItemSpellRecord? itemTimer))
-                activeTimer = $"item T{itemTimer.SpellLevel}, {Math.Round((itemTimer.ExpiresAt - DateTime.Now).TotalMinutes, 1)}m left";
+                activeTimer = $"item T{itemTimer.SpellLevel}, {Math.Round((itemTimer.ExpiresAt - RynthClock.Now).TotalMinutes, 1)}m left";
 
             _host.WriteToChat($"[RynthAi]   {baseName} → {info?.Name ?? "?"} (T{level}, {activeTimer})", 1);
         }
@@ -3858,13 +4801,17 @@ public partial class BuffManager : IDisposable
 
     public void PrintItemBuffDebug()
     {
-        if (_itemSpellTimers.Count == 0)
+        if (_itemSpellTimers.Count == 0 && _shieldSpellTimers.Count == 0)
         {
             _host.WriteToChat("[RynthAi] No item spell timers recorded yet.", 1);
             return;
         }
-        _host.WriteToChat($"[RynthAi] -- Item spells ({_itemSpellTimers.Count}) --", 1);
-        PrintItemSpellTimers();
+        if (_itemSpellTimers.Count > 0)
+        {
+            _host.WriteToChat($"[RynthAi] -- Item spells ({_itemSpellTimers.Count}) --", 1);
+            PrintItemSpellTimers();
+        }
+        PrintShieldSpellTimers();
     }
 
     private void PrintItemSpellTimers()
@@ -3872,8 +4819,8 @@ public partial class BuffManager : IDisposable
         foreach (var kvp in _itemSpellTimers)
         {
             var info = kvp.Value;
-            TimeSpan left  = info.ExpiresAt - DateTime.Now;
-            TimeSpan spent = DateTime.Now - info.CastAt;
+            TimeSpan left  = info.ExpiresAt - RynthClock.Now;
+            TimeSpan spent = RynthClock.Now - info.CastAt;
             double totalMin = (info.ExpiresAt - info.CastAt).TotalMinutes;
             if (left.TotalSeconds <= 0)
                 _host.WriteToChat($"[RynthAi]   {info.SpellName} (Lvl {info.SpellLevel}): EXPIRED", 1);
@@ -4062,7 +5009,7 @@ public partial class BuffManager : IDisposable
     // pass the caller just made.
     private void LogFilterSkips()
     {
-        var now = DateTime.Now;
+        var now = RynthClock.Now;
         string summary = _filterSummary;
         if (summary.Length == 0) return;
         if (summary != _filterSkipLoggedSummary || (now - _filterSkipLoggedAt).TotalSeconds >= FilterSkipLogMinSec)
@@ -4087,16 +5034,16 @@ public partial class BuffManager : IDisposable
         if (profile != null)
         {
             SetFilterSkips(new List<(string Buff, string Reason)>());
-            return profile;
+            return WithExtrasAndBlacklist(profile);
         }
         var builtIn = BuildBuiltInBuffList(out var skips);
         SetFilterSkips(skips);
-        return builtIn;
+        return WithExtrasAndBlacklist(builtIn);
     }
 
     /// <summary>
     /// Buffing's built-in list (no buff profile chosen): creature mastery, Focus, Willpower and
-    /// Life Magic Mastery first, the other creature buffs for usable skills, life protections,
+    /// Life Magic Mastery first, then Mana Conversion Mastery, the other creature buffs for usable skills, life protections,
     /// weapon auras, armor banes. Pump thread: it reads the character's skills.
     /// </summary>
     internal List<string> BuildBuiltInBuffList() => BuildBuiltInBuffList(out _);
@@ -4110,6 +5057,7 @@ public partial class BuffManager : IDisposable
         var step2_Focus           = new List<string>();
         var step3_Willpower       = new List<string>();
         var step3b_LifeMastery    = new List<string>();
+        var step3c_ManaConversion = new List<string>();
         var step4_OtherCreature   = new List<string>();
         var step5_LifeAndItem     = new List<string>();
         var step6_WeaponAuras     = new List<string>();
@@ -4132,6 +5080,12 @@ public partial class BuffManager : IDisposable
             }
             if (kvp.Value.Contains("Creature Enchantment Mastery"))
                 step1_CreatureMastery.Add(kvp.Value);
+            // Right after the four that raise casting skill (R-20261119-195743-1993): Mana Conversion
+            // lowers what every buff after it costs, and it came near the end of the creature buffs.
+            // Not before Focus and Willpower: it is a creature spell, and cast before they raise the
+            // skill it would land a level low and be recast in the same run (the upgrade pass).
+            else if (kvp.Value == "Mana Conversion Mastery")
+                step3c_ManaConversion.Add(kvp.Value);
             else if (kvp.Value == "Life Magic Mastery")
                 step3b_LifeMastery.Add(kvp.Value);
             else if (!BaseCreatureBuffs.Contains(kvp.Value))
@@ -4173,6 +5127,7 @@ public partial class BuffManager : IDisposable
         final.AddRange(step2_Focus);
         final.AddRange(step3_Willpower);
         final.AddRange(step3b_LifeMastery);   // the four that raise casting skill and mana come first
+        final.AddRange(step3c_ManaConversion);   // then what cheapens every cast after it
         final.AddRange(step4_OtherCreature);
         final.AddRange(step5_LifeAndItem);
         final.AddRange(step6_WeaponAuras);
@@ -4204,8 +5159,9 @@ public partial class BuffManager : IDisposable
         // Only clear pending if this enchantment matches what we were casting.
         // Armor/item enchantments fire on the item, not the player — clearing
         // _pendingSpellId unconditionally would lose track of pending item casts
-        // and prevent the chat handler from recording their timers.
-        if (_pendingSpellId != 0)
+        // and prevent the chat handler from recording their timers. A cast at the shield never
+        // lands on the player: only its chat line resolves it.
+        if (_pendingSpellId != 0 && !PendingIsShield)
         {
             var pendingSpell = SpellTableStub.GetById(_pendingSpellId);
             if (pendingSpell != null && pendingSpell.Family == spellInfo.Family)
@@ -4238,7 +5194,7 @@ public partial class BuffManager : IDisposable
         // But only trust it if the just-added buff actually shows up there yet.
         if (RefreshFromLiveMemory() >= 0 &&
             _ramBuffTimers.TryGetValue(spellInfo.Family, out RamTimerInfo? liveTimer) &&
-            liveTimer.Expiration > DateTime.Now)
+            liveTimer.Expiration > RynthClock.Now)
         {
             return;
         }
@@ -4265,6 +5221,15 @@ public partial class BuffManager : IDisposable
             SaveBuffTimers();
     }
 
+    /// <summary>The timer a "You cast X [on Y][, ...]" line records.</summary>
+    private void RecordCastLine(SpellInfo spell, string afterCast, bool own)
+    {
+        if (!IsItemEnchantment(spell.Name)) { RecordSpellTimer(spell); return; }
+        string target = CastTarget(afterCast);
+        if (afterCast.Contains("surpassed by", StringComparison.OrdinalIgnoreCase)) NoteItemSurpassed(spell, target, own);
+        else RecordItemSpellCast(spell, target, own);
+    }
+
     /// <summary>
     /// Call from RynthAiPlugin.OnChatWindowText when chat arrives.
     /// Handles fizzle/fail → resets pending cast state.
@@ -4272,7 +5237,6 @@ public partial class BuffManager : IDisposable
     public void OnChatWindowText(string text, int chatType)
     {
         string lower = text.ToLowerInvariant();
-        ObserveRecallLine(lower);
 
         // A scroll read that taught a spell (ACE: "The scroll is destroyed."): read the spellbook on
         // the next buff check, so a newly learned higher level is cast (an upgrade) at once.
@@ -4302,9 +5266,20 @@ public partial class BuffManager : IDisposable
             || lower.StartsWith("rynthai]", StringComparison.Ordinal))
             return;
 
+        // A heal spell that restored nothing: health is full whatever the max reading says
+        // (R-20261210-201829-8231). Read against what it found until the max reading changes.
+        if (lower.Contains(" and restore 0 points of your health", StringComparison.Ordinal) && _vitals.NoteHealthFull())
+            _host.Log($"[RynthAi] Vitals: a heal restored 0 points at health {_vitals.CurrentHealth}/{_vitals.MaxHealth}: " +
+                      $"{_vitals.CurrentHealth} is full on the server, so health is read against it until the max reading changes.");
+
         // A kit on yourself finished (see KitPending). After the speech filter: "heal yourself" in a tell is not one.
         if (_kitUsedAt != DateTime.MinValue && _kitLandedAt == DateTime.MinValue && IsKitResultLine(lower))
-            _kitLandedAt = DateTime.Now;
+        {
+            _kitLandedAt = RynthClock.Now;
+            _kitLineAmount = KitLineAmount(lower);
+            NoteKitResultLine(text, lower);   // "... is used up." naming it: kit picks skip it (BuffManager.KitUsedUp.cs)
+            ClearKitRefusedStreaks();         // a kit landed: the refusal streaks end (BuffManager.VitalWandGate.cs)
+        }
 
         // Real failure phrases. Note: bare "component" was removed — it false-matches
         // the "consumed the following components" line, which fires for both success
@@ -4324,10 +5299,27 @@ public partial class BuffManager : IDisposable
         // construction → 0x00460D1D killed regardless of gate precision.
         if (lower.Contains("you're too busy") || lower.Contains("you are too busy"))
         {
+            // The player casting by hand (2026-11-18, R-20261118-214609-a9a8 / R-20261118-205826-9c70):
+            // this is the refusal of the player's own click from AC's spell bar, not of anything RynthAi
+            // sent (RynthAi starts nothing while the player casts, ActionPacer.HandCastHolds). Counting it
+            // escalated the backoff to 8 s and, at the 4th, sent StopCompletely into the cast that was
+            // running (the player's, or RynthAi's own), which can drop it. A kit or buff of ours still
+            // waiting keeps waiting for its own result or give-up time.
+            if (ActionPacer.HandCasting(_host))
+            {
+                ObserveLastUseDone();
+                if (!_handRefusalLogged)
+                {
+                    _handRefusalLogged = true;
+                    _host.Log("[BuffChat] 'You're too busy!' answers the player's own cast by hand (AC's spell bar or a hotkey), not RynthAi's: no backoff, no stop, pending kept.");
+                }
+                return;
+            }
+            _handRefusalLogged = false;
             // A kit in flight with no result yet: this is its refusal (see KitRefused). Our bot
             // sends nothing else while a kit is pending (CheckVitals returns at KitPending).
             if (_kitUsedAt != DateTime.MinValue && _kitLandedAt == DateTime.MinValue
-                && (DateTime.Now - _kitUsedAt).TotalMilliseconds <= KitRefusalWindowMs)
+                && (RynthClock.Now - _kitUsedAt).TotalMilliseconds <= KitRefusalWindowMs)
                 KitRefused("You're too busy!");
             // A refusal, never "done" (2026-10-05). When the pending cast's incantation has come,
             // the server is running it and this refused something else (a loot use, a kit): the
@@ -4345,14 +5337,11 @@ public partial class BuffManager : IDisposable
             else if (_pendingSpellId != 0)
             {
                 var pendingSpell = SpellTableStub.GetById(_pendingSpellId);
-                if (pendingSpell != null && IsItemEnchantment(pendingSpell.Name))
-                {
-                    _itemSpellTimers.Remove(pendingSpell.Family);
-                    SaveBuffTimers();
-                }
-                _host.Log($"[BuffChat] PARKED pending={_pendingSpellId} — AC too busy (cast gesture in progress); throttle kept, backing off before re-issue.");
+                _host.Log($"[BuffChat] PARKED pending={_pendingSpellId}{(PendingIsShield ? " (on the shield)" : "")} — AC too busy (cast gesture in progress); throttle kept, backing off before re-issue.");
                 if (_pendingSpellId != _pendingVitalSpellId)
                     _chain.TooBusyLine(_pendingSpellId, s => _host.Log(s));
+                else
+                    _chain.TooBusyLineVital(_pendingSpellId, Now, s => _host.Log(s));
             }
             if (!pendingRunning) _pendingSpellId = 0;
 
@@ -4360,7 +5349,7 @@ public partial class BuffManager : IDisposable
             // on the 400ms tick. Cleared by NoteCastAccepted on the next success.
             _busyRefusalStreak++;
             double backoffMs = Math.Min(BusyBackoffBaseMs * Math.Pow(2, _busyRefusalStreak - 1), BusyBackoffMaxMs);
-            _busyBackoffUntil = DateTime.Now.AddMilliseconds(backoffMs);
+            _busyBackoffUntil = RynthClock.Now.AddMilliseconds(backoffMs);
             if (_busyRefusalStreak == 1 || _busyRefusalStreak % 5 == 0)
                 _host.Log($"[BuffChat] too-busy streak={_busyRefusalStreak} — backing off {backoffMs:0}ms before the next cast attempt.");
 
@@ -4397,34 +5386,56 @@ public partial class BuffManager : IDisposable
             lower.Contains("you must specify") ||
             lower.Contains("have all the components for this spell"))
         {
+            // The refusal names no spell: it answers the LAST cast sent. With a combat cast sent
+            // after this one (an attack while a buff or heal was pending), it is that cast's
+            // (CombatManager takes it) and ours is still in flight.
+            if (!RefusalIsForPending(_pendingSpellId))
+            {
+                _host.Log($"[BuffChat] refusal is for the last cast sent ({SpellTableStub.GetById(ActionPacer.LastCastSpellId)?.Name ?? ActionPacer.LastCastSpellId.ToString()}), " +
+                          $"not pending {SpellTableStub.GetById(_pendingSpellId)?.Name ?? _pendingSpellId.ToString()}: pending kept.");
+                return;
+            }
             _cast.Result(null, "refused by the server", atStart: true);
             if (_pendingSpellId != 0)
             {
                 var pendingSpell = SpellTableStub.GetById(_pendingSpellId);
-                bool noCompsVital = _pendingSpellId == _pendingVitalSpellId
-                    && (lower.Contains("components") || lower.Contains("missing some required"));
+                bool noComps = lower.Contains("components") || lower.Contains("missing some required");
+                bool noCompsVital = _pendingSpellId == _pendingVitalSpellId && noComps;
+                // Every level refused for components is passed over (vitals, buffs and combat alike).
+                if (noComps) _spellManager.MarkNoComponents(_pendingSpellId);
+                if (noComps && pendingSpell != null)
+                    NoComponentsWarning?.Invoke(pendingSpell.Name, noCompsVital
+                        ? "RynthAi heals with a lower level of it instead, or a kit or potion."
+                        : "RynthAi buffs with a lower level of it instead.");
                 if (pendingSpell != null && noCompsVital)
                 {
                     // A vital spell: pass over this level only; the next lower one goes next.
-                    _noComponentsUntil[_pendingSpellId] = DateTime.Now.AddSeconds(NoComponentsLevelSec);
-                    _host.WriteToChat($"[RynthAi] No components for {pendingSpell.Name}: using a lower level for {NoComponentsLevelSec / 60:0} min.", 2);
+                    _host.WriteToChat($"[RynthAi] No components for {pendingSpell.Name}: using a lower level for {SpellManager.NoComponentsSec / 60:0} min.", 2);
+                }
+                else if (pendingSpell != null && noComps && !PendingIsShield)
+                {
+                    // A buff: the same. FindBestSpellId passes over the level marked above, so the
+                    // next lower level of this buff goes next; with none left the buff is left out.
+                    // Parking the whole family here skipped the buff for the cooldown, then tried
+                    // the same top level again, although a lower level was castable.
+                    _host.WriteToChat($"[RynthAi] No components for {pendingSpell.Name}: buffing with a lower level for {SpellManager.NoComponentsSec / 60:0} min.", 2);
+                }
+                else if (pendingSpell != null && PendingIsShield)
+                {
+                    // Aimed at the shield: the family rests on the shield only; the armor's is on.
+                    ShieldCastRefused(pendingSpell, "hard rejection", BuffFailCooldownSec);
+                    _host.WriteToChat($"[RynthAi] Skipping {pendingSpell.Name} on the shield for {BuffFailCooldownSec / 60:0} min " +
+                                      $"({(noComps ? "no components for it" : "the server refused it")}).", 2);
                 }
                 else if (pendingSpell != null)
                 {
-                    if (IsItemEnchantment(pendingSpell.Name))
-                    {
-                        _itemSpellTimers.Remove(pendingSpell.Family);
-                        SaveBuffTimers();
-                    }
                     _buffFailCooldownUntil[pendingSpell.Family] =
-                        DateTime.Now.AddSeconds(BuffFailCooldownSec);
+                        RynthClock.Now.AddSeconds(BuffFailCooldownSec);
                     // AC's refusal doesn't name the spell and vital casts print no
                     // "Casting:" line, so say which one. The server's text is not
                     // echoed: this line comes back through this handler, and it must
                     // not match the refusal phrases above.
-                    bool noComps = lower.Contains("components") || lower.Contains("missing some required");
-                    _host.WriteToChat($"[RynthAi] Skipping {pendingSpell.Name} for {BuffFailCooldownSec / 60:0} min " +
-                                      $"({(noComps ? "no components for it" : "the server refused it")}).", 2);
+                    _host.WriteToChat($"[RynthAi] Skipping {pendingSpell.Name} for {BuffFailCooldownSec / 60:0} min (the server refused it).", 2);
                 }
                 _host.Log($"[BuffChat] CLEARED+COOLED pending={_pendingSpellId} ({BuffFailCooldownSec:0}s) — hard rejection in '{text}'");
             }
@@ -4445,7 +5456,7 @@ public partial class BuffManager : IDisposable
         if (lower.Contains("enough mana"))
         {
             _cast.Result(null, "not enough mana", atStart: true);
-            _lastManaRefusalAt = DateTime.Now;   // a combat cast's refusal too: ManaStarved with costs unknown
+            _lastManaRefusalAt = RynthClock.Now;   // a combat cast's refusal too: ManaStarved with costs unknown
             if (_pendingSpellId == 0) return;
             var pendingSpell = SpellTableStub.GetById(_pendingSpellId);
             // A recovery vital tries again soon for a better Mana Conversion roll (RecoveryRetry).
@@ -4453,18 +5464,15 @@ public partial class BuffManager : IDisposable
             {
                 _host.Log($"[BuffChat] CLEARED pending={_pendingSpellId} - not enough mana; retrying in {RecoveryRetryMs} ms, buffs {LowManaBuffPauseMs / 1000:0}s.");
                 _pendingSpellId = 0;
-                _lowManaPauseUntil = DateTime.Now.AddMilliseconds(LowManaBuffPauseMs);
+                _lowManaPauseUntil = RynthClock.Now.AddMilliseconds(LowManaBuffPauseMs);
                 _onCastResolved?.Invoke("not enough mana");
                 return;
             }
             double restSec = LowManaFamilyRestSec;
-            if (pendingSpell != null)
+            if (pendingSpell != null && PendingIsShield)
+                ShieldCastRefused(pendingSpell, "not enough mana", restSec);   // rests on the shield; the armor's timer stays
+            else if (pendingSpell != null)
             {
-                if (IsItemEnchantment(pendingSpell.Name))
-                {
-                    _itemSpellTimers.Remove(pendingSpell.Family);
-                    SaveBuffTimers();
-                }
                 // A vital rests only LowManaHealRestSec. A heal (2026-10-05): long enough for the
                 // mana step after it to cast Stamina to Mana or drink, not 15 s with no Heal Self
                 // after the mana was back. Stamina to Mana and Revitalize (2026-10-11): 15 s parked
@@ -4472,12 +5480,12 @@ public partial class BuffManager : IDisposable
                 // mana regenerates to its cost while attacks wait (the mana reserve), then it goes.
                 bool vitalSpell = _pendingSpellId == _pendingVitalSpellId;
                 restSec = vitalSpell ? LowManaHealRestSec : LowManaFamilyRestSec;
-                _buffFailCooldownUntil[pendingSpell.Family] = DateTime.Now.AddSeconds(restSec);
+                _buffFailCooldownUntil[pendingSpell.Family] = RynthClock.Now.AddSeconds(restSec);
             }
             _host.Log($"[BuffChat] CLEARED pending={_pendingSpellId} - not enough mana; resting the family {restSec:0}s, buffs {LowManaBuffPauseMs / 1000:0}s.");
             EndPendingUpgrade(_pendingSpellId, "not enough mana");
             _pendingSpellId = 0;
-            _lowManaPauseUntil = DateTime.Now.AddMilliseconds(LowManaBuffPauseMs);
+            _lowManaPauseUntil = RynthClock.Now.AddMilliseconds(LowManaBuffPauseMs);
             _onCastResolved?.Invoke("not enough mana");
             return;
         }
@@ -4492,17 +5500,25 @@ public partial class BuffManager : IDisposable
             if (_pendingSpellId != 0)
             {
                 var pendingSpell = SpellTableStub.GetById(_pendingSpellId);
-                if (pendingSpell != null && IsItemEnchantment(pendingSpell.Name))
-                {
-                    _itemSpellTimers.Remove(pendingSpell.Family);
-                    SaveBuffTimers();
-                }
-                _host.Log($"[BuffChat] CLEARED pending={_pendingSpellId} via soft-fail in '{text}'");
+                _host.Log($"[BuffChat] CLEARED pending={_pendingSpellId}{(PendingIsShield ? " (on the shield)" : "")} via soft-fail in '{text}'");
             }
             _lastCastAttempt = DateTime.MinValue;
             EndPendingUpgrade(_pendingSpellId, "fizzled");
             _pendingSpellId = 0;
             _onCastResolved?.Invoke("soft-fail");
+            return;
+        }
+
+        // "Flame Bane VI cannot be cast on Kite Shield." (ACE IsInvalidTarget: an item that takes no
+        // spells). Read only for a cast at the shield: shield buffing rests; the armor carries on.
+        if (PendingIsShield && lower.Contains(" cannot be cast on "))
+        {
+            _cast.Result(null, "refused by the server", atStart: true);
+            _host.Log($"[BuffChat] CLEARED pending={_pendingSpellId} on the shield 0x{(uint)_pendingShieldId:X8} - '{text}'");
+            MarkShieldUnbuffable(_pendingShieldId, text);   // never again, not just 30 min (BuffManager.Shield.cs)
+            _pendingSpellId = 0;
+            _pendingShieldId = 0;
+            _onCastResolved?.Invoke("can't be cast on the shield");
             return;
         }
 
@@ -4582,6 +5598,11 @@ public partial class BuffManager : IDisposable
         if (spellInfo == null && _pendingSpellId != 0)
             spellInfo = SpellTableStub.GetById(_pendingSpellId);
 
+        // An armor spell's line for the shield (its own cast, a late line, or a self-cast that
+        // reached a worn shield) goes on the shield's timer, not the armor's (BuffManager.Shield.cs).
+        if (spellInfo != null && !viaDueToCasting && ShieldCastLine(spellInfo, afterCast))
+            return;
+
         // A result that names another spell than the pending one is not the pending cast's
         // result: the pending cast keeps waiting for its own (or its give-up time).
         var pendingInfo = _pendingSpellId != 0 ? SpellTableStub.GetById(_pendingSpellId) : null;
@@ -4590,8 +5611,7 @@ public partial class BuffManager : IDisposable
             _buffFailCooldownUntil.Remove(spellInfo.Family);
             _silentNoShowCounts.Remove(spellInfo.Family);
             NoteCastAccepted();
-            if (IsItemEnchantment(spellInfo.Name)) RecordItemSpellCast(spellInfo);
-            else RecordSpellTimer(spellInfo);
+            RecordCastLine(spellInfo, afterCast, own: false);
             _host.Log($"[BuffChat] result for '{spellInfo.Name}' is not pending={_pendingSpellId} ('{pendingInfo.Name}') — recorded, pending kept.");
             return;
         }
@@ -4605,8 +5625,7 @@ public partial class BuffManager : IDisposable
             && (GetSpellLevel(spellInfo) < GetSpellLevel(pendingInfo)
                 || (tracked != null && tracked.SpellId != _pendingSpellId)))
         {
-            if (IsItemEnchantment(spellInfo.Name)) RecordItemSpellCast(spellInfo);
-            else RecordSpellTimer(spellInfo);
+            RecordCastLine(spellInfo, afterCast, own: false);
             _host.Log($"[BuffChat] result for '{spellInfo.Name}' is a lower level than pending={_pendingSpellId} ('{pendingInfo.Name}') - a late line, recorded; pending kept.");
             return;
         }
@@ -4623,10 +5642,8 @@ public partial class BuffManager : IDisposable
             // Chat-authoritative record: only NOW (AC confirmed "you cast X").
             // Item/armor enchants live in _itemSpellTimers (what IsBuffActive
             // checks for them); player buffs in _ramBuffTimers.
-            if (IsItemEnchantment(spellInfo.Name))
-                RecordItemSpellCast(spellInfo);
-            else
-                RecordSpellTimer(spellInfo);
+            RecordCastLine(spellInfo, afterCast,
+                own: pendingInfo != null && !PendingIsShield && pendingInfo.Family == spellInfo.Family);
         }
 
         if (_pendingSpellId != 0)
@@ -4644,7 +5661,7 @@ public partial class BuffManager : IDisposable
     {
         if (_vitals.MaxHealth <= 0) return HealNeed.None;
         int hp = _vitals.HealthPct;
-        int emergencyAt = _settings.EmergencyHealAt;
+        int emergencyAt = _settings.EmergencyHealLine;
         if (emergencyAt > 0 && hp <= emergencyAt) return HealNeed.Emergency;
         // A one-touch heal the player asked for counts as a heal whatever the lines say (BuffManager.OneTouch.cs).
         return HealthUnderAnyLine(hp, _vitals.StaminaPct) || _oneTouchHealthScope ? HealNeed.Heal : HealNeed.None;
@@ -4688,6 +5705,35 @@ public partial class BuffManager : IDisposable
             _host.GetUseDoneSeq(), Now, out _fastChainWhy);
     }
 
+    /// <summary>
+    /// The vital fast path for this tick (BuffCastChain, "Vital casts in the between-fights top-off"):
+    /// the setting and the pacing are on, the character is in Magic stance, no monster is within
+    /// Monster Range and health isn't falling (InCombatNow: in a fight nothing changes), a vital is
+    /// under a line (else the buff chain's own rules), no kit is in flight, no held stop, and the last
+    /// action was our own vital cast answered by UseDone(0) moments ago. Only a vital cast rides it.
+    /// </summary>
+    private bool FastVitalChainNow()
+    {
+        if (!_settings.FastBuffChain || !ActionPacer.Enabled) return false;
+        if (!_host.HasUseDoneSeq || CurrentCombatMode != CombatMode.Magic) return false;
+        if (_vitals.MaxHealth == 0 || KitPending() || VitalsClearOfEveryLine()) return false;
+        if (InCombatNow()) return false;
+        if (MoveAudit.HasPendingStop) return false;
+        bool hasLast = _host.TryGetLastUseDone(out int lastSeq, out uint lastErr);
+        return _chain.EligibleVital(ActionPacer.Started, ActionPacer.AttacksSent, MoveAudit.MovementSends, hasLast, lastSeq, lastErr,
+            _host.GetUseDoneSeq(), Now, out _fastChainWhy);
+    }
+
+    /// <summary>A kit, potion or peace switch on a vital fast-path tick: not sent (the animation gate was
+    /// skipped for a cast only); handled, so nothing else stands in for it, and it goes next tick.</summary>
+    private bool FastTickItemWait(string what)
+    {
+        _chain.HoldForAnimation();   // no fast path again until the next cast: the kit goes once the animation ends
+        _vitalWhy = $"{what} waits for the animation (this tick only lets a vital cast go)";
+        _healWaitKind = "cast gate (a gesture is animating)";
+        return true;
+    }
+
     /// <summary>True when health, stamina and mana are at or over every line the vitals step acts on
     /// (combat and idle, emergency included), and no kit or stamina run is in progress.</summary>
     private bool VitalsClearOfEveryLine()
@@ -4697,8 +5743,8 @@ public partial class BuffManager : IDisposable
         int hp = _vitals.HealthPct, st = _vitals.StaminaPct, mp = _vitals.ManaPct;
         if (HealthUnderAnyLine(hp, st)) return false;
         if (hp < Math.Max(_settings.HealAt, _settings.TopOffHP)) return false;
-        if (_settings.EmergencyHealAt > 0 && hp <= _settings.EmergencyHealAt) return false;
-        if (_settings.StaminaToHealthAt > 0 && hp <= _settings.StaminaToHealthAt) return false;
+        if (_settings.EmergencyHealLine > 0 && hp <= _settings.EmergencyHealLine) return false;
+        if (_settings.StaminaToHealthLine > 0 && hp <= _settings.StaminaToHealthLine) return false;
         if (mp < Math.Max(_settings.GetManaAt, _settings.TopOffMana)) return false;
         if (ManaUnderLine(true, out _) || ManaUnderLine(false, out _)) return false;   // the mana reserve too
         if (st < Math.Max(_settings.RestamAt, _settings.TopOffStam)) return false;
@@ -4828,7 +5874,7 @@ public partial class BuffManager : IDisposable
     /// (CastTracker.GiveUpAt), else <paramref name="fallbackMs"/> from the send.</summary>
     private bool PendingGiveUpReached(double fallbackMs) =>
         _cast.GiveUpReached(_pendingSpellId, fallbackMs)
-        ?? (DateTime.Now - _lastCastAttempt).TotalMilliseconds > fallbackMs;
+        ?? (RynthClock.Now - _lastCastAttempt).TotalMilliseconds > fallbackMs;
 
     private string GiveUpWhy(double fallbackMs)
     {
@@ -4867,7 +5913,7 @@ public partial class BuffManager : IDisposable
         _host.SetAutoRunBy("Buff/Nudge", false);
         CastNudges++;
         if (urgent) UrgentNudges++;
-        DateTime hold = DateTime.Now.AddMilliseconds(NudgeHoldMs);
+        DateTime hold = RynthClock.Now.AddMilliseconds(NudgeHoldMs);
         if (_busyBackoffUntil < hold) _busyBackoffUntil = hold;
         string why = urgent
             ? (held != null && IsHealCast(held.SpellId) ? "it is a heal" : $"health {_vitals.HealthPct}% is under a heal line") +
@@ -4902,7 +5948,7 @@ public partial class BuffManager : IDisposable
         int level = GetSpellLevel(spellInfo);
         _ramBuffTimers[spellInfo.Family] = new RamTimerInfo
         {
-            Expiration = DateTime.Now.AddSeconds(durationSeconds),
+            Expiration = RynthClock.Now.AddSeconds(durationSeconds),
             SpellLevel = level,
             SpellName = spellInfo.Name,
         };
@@ -5072,7 +6118,8 @@ public partial class BuffManager : IDisposable
     private bool HealIsUrgent(int hp, int stamPct)
     {
         string line = ActiveHealLine(hp, stamPct, out _, out bool inCombat);
-        return line is "Emergency Heal At" or "Stamina To Health At" || (line == "Heal At" && inCombat);
+        // Top Off HP while being hit with Combat off (FightHealthLine) is as urgent as Heal At in a fight.
+        return line is "Emergency Heal At" or "Stamina To Health At" || (line is "Heal At" or "Top Off HP" && inCombat);
     }
 
     private bool EnsureMagicMode(bool forBuff = false, bool urgentHeal = false)
@@ -5100,11 +6147,18 @@ public partial class BuffManager : IDisposable
             _bowDequipAttempts = 0;
             _wieldGateFailCount = 0;
             _wandWieldFails.Clear();
+            _serverMagicDueUntil = DateTime.MinValue;
+            if (_wandSwap.Active) FinishWandSwap(Now, done: true);   // the wand went on and Magic came: the swap is over
+            _magicAfterPeaceUntil = DateTime.MinValue;
             // In Magic, but the stance we asked for may still be settling: yield the tick.
             return StanceSettled(urgentHeal);
         }
 
-        int wandId = FindWandInItems();
+        // Buffing: the melee-defense ranking when that setting is on. A swap under way keeps its wand then
+        // (a heal asking between two steps would otherwise point it at the first listed caster and back).
+        int wandId = _settings.BuffWandPrefersDefense && _wandSwap.Active && _wandSwapWandId != 0
+            ? _wandSwapWandId
+            : FindWandInItems(forBuff);
         if (wandId == 0)
         {
             // No wand available — try to switch mode anyway (bare-handed magic).
@@ -5114,12 +6168,12 @@ public partial class BuffManager : IDisposable
             // _lastBuffStanceAttempt), while buffing held the bot.
             int noWandShift = Math.Min(_buffStanceConsecutiveFails, 5);
             int noWandGateMs = Math.Min(1000 << noWandShift, 30000);
-            if ((DateTime.Now - _lastBuffStanceAttempt).TotalMilliseconds > noWandGateMs
+            if ((Now - _lastBuffStanceAttempt).TotalMilliseconds > noWandGateMs
                 && _host.ChangeCombatModeFor(CombatMode.Magic, "Buff", "no wand: Magic mode bare-handed"))
             {
                 NoteStanceRequest();
-                _lastBuffStanceAttempt = DateTime.Now;
-                _lastCastAttempt = DateTime.Now;
+                _lastBuffStanceAttempt = Now;
+                _lastCastAttempt = Now;
                 if (_buffStanceConsecutiveFails < 6) _buffStanceConsecutiveFails++;
                 if (_buffStanceConsecutiveFails > 1)
                     _host.Log($"[BuffStance] no wand: ChangeCombatMode(Magic) retry #{_buffStanceConsecutiveFails} (next retry in {noWandGateMs / 1000}s)");
@@ -5141,148 +6195,24 @@ public partial class BuffManager : IDisposable
             return false;
         }
 
-        // Primary check: CurrentWieldedLocation (stype=10) — works even before the
-        // phys-obj offset probe fires, mirrors CombatManager.EquipWeaponAndSetStance.
-        bool alreadyWielded = false;
-        var wandObj = _worldObjectCache?[wandId];
-        if (wandObj != null)
-            alreadyWielded = wandObj.Values(LongValueKey.CurrentWieldedLocation, 0) > 0;
+        bool alreadyWielded = IsBuffWandWielded(wandId);   // shared with the vital wand gate (BuffManager.VitalWandGate.cs)
 
-        // Secondary check via API if primary didn't confirm
-        if (EquippedState.IsWielded(_host, wandId) is bool trackedWand) alreadyWielded = trackedWand;   // the server's word
-        else if (!alreadyWielded && _host.HasGetObjectWielderInfo)
+        if (!_settings.FastWeaponSwap)
         {
-            uint playerId = _host.GetPlayerId();
-            if (playerId != 0 &&
-                _host.TryGetObjectWielderInfo((uint)wandId, out uint wielder, out _) &&
-                wielder == playerId && _worldObjectCache?.InPackWalk(wandId) != true)   // a stale record (the wand in a pack)
-                alreadyWielded = true;
+            // Fast Weapon Swap off: the swap as before 2026-10-22 (BuffManager.LegacySwap.cs).
+            if (!alreadyWielded) return LegacyWandSwap(wandId, forBuff);
+            LegacyWandWielded(wandId);
         }
-
-        if (!alreadyWielded)
+        else if (_wandSwap.Active || !alreadyWielded)
         {
-            // Wield gate: don't spam UseObject. Hold off after the first issue
-            // until either the wielded check confirms (cleared on the Magic-mode
-            // branch above) or the resolve timeout elapses, then cool down
-            // before retrying. Mirrors the no-chat-timeout pattern used for
-            // spell casts at the top of OnHeartbeat. Checked BEFORE the shared
-            // swap gate so a denied attempt never claims the cross-subsystem slot.
-            DateTime now = DateTime.Now;
-            if (now < _wieldCooldownUntil)
+            // A cooldown after a swap that didn't finish: no new swap until it ends.
+            if (!_wandSwap.Active && Now < _wieldCooldownUntil)
                 return false;
-
-            if (_pendingWieldId != 0)
-            {
-                if ((now - _pendingWieldAt).TotalMilliseconds < WieldResolveTimeoutMs)
-                    return false;
-
-                if (_weaponSwapGate != null && _weaponSwapGate.Claims != _pendingWieldClaim)
-                {
-                    _pendingWieldId = 0;   // another swap since ours: not a failed wield
-                    return false;
-                }
-                int stillInHand = _pendingWieldDirect ? FindWieldedNonWandWeapon(wandId) : 0;
-                if (stillInHand != 0 && IsWieldedLive(stillInHand))
-                {
-                    _directSwapMisses++;
-                    _packFirstNext = true;
-                    _pendingWieldId = 0;
-                    _host.Log($"[WieldGate] using the wand didn't put 0x{(uint)stillInHand:X8} away in {WieldResolveTimeoutMs:0} ms; " +
-                              (_directSwapMisses >= DirectSwapMissesToStick
-                                  ? $"{_directSwapMisses} in a row: from now on the weapon goes into a pack first"
-                                  : "the next swap puts the weapon into a pack first, then the use is tried again"));
-                    return false;
-                }
-                _host.Log($"[WieldGate] UseObject(0x{(uint)_pendingWieldId:X8}) not confirmed in " +
-                          $"{WieldResolveTimeoutMs:0}ms — cooling down {WieldCooldownMs:0}ms");
-                NoteWandWieldFailed(_pendingWieldId);
-                _pendingWieldId = 0;
-                _wieldCooldownUntil = now.AddMilliseconds(WieldCooldownMs);
-                // FIX: bound the previously-infinite wield loop. If the wand still won't
-                // wield after a few cooldowns (e.g. no pack to free the bow, or an
-                // unresolvable collision), degrade so buffing yields and combat runs.
-                if (++_wieldGateFailCount >= WieldGateFailMax)
-                    return SignalSwapFailure(forBuff, FindWieldedNonWandWeapon(wandId), wandId);
+            // The wand swap's next step (HandSwapSequence): the off hand, the main hand, then the
+            // wand, each as soon as the server answers the last. True once the wand is in hand.
+            _wandSwapTouchedAt = Now;
+            if (!WandSwapStep(wandId, forBuff, Now))
                 return false;
-            }
-
-            // Shared weapon-swap gate: if CombatManager (or anything else) swapped
-            // a weapon within the last few seconds, wait — two equips in flight
-            // collide ("you can only move or use one item at a time" / AV).
-            if (_weaponSwapGate != null && !_weaponSwapGate.TryBeginSwap("buff-wand"))
-                return false;
-
-            // Tear down any in-flight physical combat BEFORE the UseObject. The
-            // transition Melee/Missile → Magic-via-wand must explicitly cancel the
-            // pending attack, or AC gets a UseObject while m_bAttacking is still
-            // set and wedges the item-action gate. Done only after we've claimed
-            // the swap slot above, so we don't cancel an attack then fail to swap.
-            if (!_combatTeardownDoneForCurrentBuffCycle &&
-                (CurrentCombatMode == CombatMode.Melee || CurrentCombatMode == CombatMode.Missile))
-            {
-                if (_host.HasCancelAttack)   _host.CancelAttack();
-                if (_host.HasStopCompletely) _host.StopCompletelyBy("Buff/WandSwap");
-                _combatTeardownDoneForCurrentBuffCycle = true;
-                _host.Log($"[BuffPre] CancelAttack+StopCompletely before wand equip (mode was {CurrentCombatMode})");
-            }
-
-            // FIX: stock ACE will NOT auto-dequip the bow for a Held-slot wand
-            // (CheckWeaponCollision refuses while mainhand != null). Stow the wielded
-            // non-wand weapon into a capacity-verified open pack FIRST (AutoCram pattern,
-            // AV-safe), then UseObject(wand) once the hand is free. Fully bounded.
-            int bowId = FindWieldedNonWandWeapon(wandId);
-            if (bowId != 0 && (PackFirst || !IsWieldedLive(bowId)))   // else the use swaps (see _directSwapMisses)
-            {
-                if (_bowDequipPendingId == bowId
-                    && (now - _bowDequipAt).TotalMilliseconds < WieldResolveTimeoutMs
-                    && IsWieldedLive(bowId))
-                    return false; // dequip still resolving
-
-                if (IsWieldedLive(bowId))
-                {
-                    int openPack = WorldObjectCache.FindPackFor(_host, _worldObjectCache, includeMainPack: true, requireFree: 1);
-                    if (openPack == 0 || _bowDequipAttempts >= BowDequipMaxAttempts)
-                    {
-                        // No verified-open pack to receive the bow, or repeated dequip
-                        // failures -> the swap provably can't complete now. Degrade.
-                        _host.Log($"[WieldGate] bow 0x{(uint)bowId:X8} dequip blocked (openPack=0x{(uint)openPack:X8}, attempts={_bowDequipAttempts}/{BowDequipMaxAttempts}) — degrading");
-                        if (openPack == 0)
-                            WorldObjectCache.WarnPackFull(_host, "can't put the weapon away to switch to the wand, so buffs and spell heals can't cast");
-                        return SignalSwapFailure(forBuff, bowId, wandId);
-                    }
-                    _bowDequipAttempts++;
-                    if (_worldObjectCache?[bowId] is WorldObject blocker && IsInOffhandSlot(blocker))
-                        OffhandStowed?.Invoke(bowId);   // a shield: combat puts it back after
-                    _host.MoveItemInternal((uint)bowId, (uint)openPack, 0, 1); // amount>=1 (engine rejects 0)
-                    _weaponSwapGate?.NoteMove(bowId, wieldedNow: true);
-                    _bowDequipPendingId = bowId;
-                    _bowDequipAt = now;
-                    _lastCastAttempt = now;
-                    _host.Log($"[WieldGate] dequip bow 0x{(uint)bowId:X8} -> pack 0x{(uint)openPack:X8} (attempt {_bowDequipAttempts}/{BowDequipMaxAttempts}) before wand equip");
-                    return false; // yield until the bow is out of hand
-                }
-                _bowDequipPendingId = 0; // bow confirmed unwielded — fall through to wield the wand
-            }
-
-            _pendingWieldDirect = bowId != 0 && !PackFirst;
-            // Hands free: wield the caster into the Held slot (GetAndWieldItem, the paperdoll drag),
-            // as the off hand does. A use only wields a plain caster: a caster with a spell of its own
-            // (Electric Baton, Acid Staff) takes the use as "cast it" and the client says it must be
-            // wielded first (Drakkon, 2026-10-18 14:00). With a weapon still in hand the use stays
-            // (the client swaps); when that misses, the next swap empties the hands first.
-            if (!_pendingWieldDirect && _host.HasWieldItem)
-            {
-                _host.WieldItem((uint)wandId, HeldSlot);
-                _host.Log($"[WieldGate] wielding 0x{(uint)wandId:X8} '{_worldObjectCache?[wandId]?.Name}' into the Held slot");
-            }
-            else
-                _host.UseFor((uint)wandId, "Buff", _pendingWieldDirect ? "buffing: switch to the wand" : "buffing: wield the wand");
-            NoteStanceRequest();
-            _pendingWieldClaim = _weaponSwapGate?.Claims ?? 0;
-            _pendingWieldId = wandId;
-            _pendingWieldAt = now;
-            _lastCastAttempt = now;
-            return false; // Yield — let the server equip the wand
         }
 
         // Wand is wielded — clear the gate and switch stance.
@@ -5290,8 +6220,15 @@ public partial class BuffManager : IDisposable
         {
             _pendingWieldId = 0;
             _wieldCooldownUntil = DateTime.MinValue;
-            if (_pendingWieldDirect) _directSwapMisses = 0;   // the use swapped: back to direct swaps
-            _packFirstNext = false;                           // a pack-route swap done: the next one tries the use
+        }
+
+        // The wand went on in a combat mode: the server switches to Magic by itself once the stance
+        // change of the last unwield is done (TryShuffleStance). Wait for that rather than queue a
+        // second stance change behind it.
+        if (Now < _serverMagicDueUntil)
+        {
+            LastBuffSkipReason = "the server is switching to Magic";
+            return false;
         }
 
         // Deadlock episode tracking: wand wielded but mode refuses to flip.
@@ -5302,10 +6239,13 @@ public partial class BuffManager : IDisposable
         // the clock restarts, so the refusals that follow are not counted as a wedged stance.
         if (_buffStanceStuckSince != DateTime.MinValue && ActionPacer.LastEngineRefusalMs > _buffStanceStuckStartMs)
         {
-            _buffStanceStuckSince = DateTime.Now;
+            _buffStanceStuckSince = Now;
             _buffStanceStuckStartMs = ActionPacer.NowMs();
         }
-        double stuckMs = _buffStanceStuckSince == DateTime.MinValue ? 0 : (DateTime.Now - _buffStanceStuckSince).TotalMilliseconds;
+        // No Magic request for a minute (buffing gave up or was taken over): that episode is over, this is a new one.
+        if (_buffStanceStuckSince != DateTime.MinValue && (Now - _lastBuffStanceAttempt).TotalMilliseconds > StanceEpisodeGapMs)
+            EndStanceEpisode();
+        double stuckMs = _buffStanceStuckSince == DateTime.MinValue ? 0 : (Now - _buffStanceStuckSince).TotalMilliseconds;
 
         // Capped re-equip recovery (mirrors CombatManager): handles the rare
         // stale "wielded reads true" by resyncing the wield once or twice.
@@ -5313,15 +6253,15 @@ public partial class BuffManager : IDisposable
         // and unbounded re-equip jams the item-action queue permanently.
         if (_buffStanceReEquips < BuffStanceReEquipMax
             && stuckMs > BuffStanceStuckRecoverMs
-            && (DateTime.Now - _buffStanceLastRecoverAt).TotalMilliseconds > BuffStanceStuckRecoverMs
+            && (Now - _buffStanceLastRecoverAt).TotalMilliseconds > BuffStanceStuckRecoverMs
             && (_weaponSwapGate == null || _weaponSwapGate.TryBeginSwap("buff-stance-recovery")))
         {
-            _buffStanceLastRecoverAt = DateTime.Now;
+            _buffStanceLastRecoverAt = Now;
             _buffStanceReEquips++;
             _host.Log($"[BuffStance] STUCK {stuckMs:0}ms (wielded, mode={CurrentCombatMode}≠Magic) — re-equip attempt {_buffStanceReEquips}/{BuffStanceReEquipMax} 0x{(uint)wandId:X8}");
             _host.UseFor((uint)wandId, "Buff", "buffing: stance stuck, wield the wand again");
             NoteStanceRequest();
-            _lastCastAttempt = DateTime.Now;
+            _lastCastAttempt = Now;
             return false;
         }
         // Past the cap and clearly wedged: warn ONCE so a multi-hour silent
@@ -5341,13 +6281,17 @@ public partial class BuffManager : IDisposable
         if (shift > 5) shift = 5;
         int gateMs = 1000 << shift;        // 1s, 2s, 4s, 8s, 16s, 32s
         if (gateMs > 30000) gateMs = 30000; // cap at 30s
-        if ((DateTime.Now - _lastBuffStanceAttempt).TotalMilliseconds > gateMs
-            && _host.ChangeCombatModeFor(CombatMode.Magic, "Buff", "wand wielded: Magic mode"))
+        // Right after a swap through peace, Magic goes as soon as the wand is in hand: the server holds a
+        // Magic change until its peace animation ends by itself (NextUseTime), and on that route no
+        // other stance change can be queued. Only past our own peace request, never past anything else.
+        bool magicAfterPeace = Now < _magicAfterPeaceUntil && OnlyOurPeaceRequestPending();
+        if ((Now - _lastBuffStanceAttempt).TotalMilliseconds > gateMs
+            && _host.ChangeCombatModeFor(CombatMode.Magic, "Buff", "wand wielded: Magic mode", force: magicAfterPeace))
         {
-            if (_buffStanceStuckSince == DateTime.MinValue) { _buffStanceStuckSince = DateTime.Now; _buffStanceStuckStartMs = ActionPacer.NowMs(); }
+            if (_buffStanceStuckSince == DateTime.MinValue) { _buffStanceStuckSince = Now; _buffStanceStuckStartMs = ActionPacer.NowMs(); }
             NoteStanceRequest();
-            _lastBuffStanceAttempt = DateTime.Now;
-            _lastCastAttempt = DateTime.Now;
+            _lastBuffStanceAttempt = Now;
+            _lastCastAttempt = Now;
             if (_buffStanceConsecutiveFails < 6) _buffStanceConsecutiveFails++;
             // Visible retry line (throttled by the backoff itself): the
             // 2026-06-12 coma produced ZERO log output from this path.
@@ -5360,40 +6304,6 @@ public partial class BuffManager : IDisposable
     /// so combat puts it back on (CombatManager.NoteOffhandStowed).</summary>
     public Action<int>? OffhandStowed { get; set; }
     private bool _offhandNoneNoted;
-
-    // The currently-wielded non-wand weapon (the bow) that blocks the Held-slot wand; else
-    // what is in the off hand (a shield, or an off-hand weapon): ACE refuses a Held-slot caster
-    // beside either. With the global Offhand setting None the off hand is never touched (the
-    // wand then can't be wielded; logged once).
-    private int FindWieldedNonWandWeapon(int wandId)
-    {
-        if (_worldObjectCache == null) return 0;
-        int offhand = 0;
-        foreach (var wo in _worldObjectCache.GetDirectInventory(forceRefresh: true))
-        {
-            if (wo.Id == wandId) continue;
-            if (IsWandObject(wo)) continue;
-            if (WorldObjectCache.IsAmmo(wo)) continue;   // arrows stay on; only the bow blocks the wand
-            if (IsInOffhandSlot(wo)) { offhand = wo.Id; continue; }
-            if ((wo.ObjectClass == AcObjectClass.MeleeWeapon
-                 || wo.ObjectClass == AcObjectClass.MissileWeapon)
-                && WorldObjectCache.IsWieldedByPlayer(_host, wo))
-                return wo.Id;
-        }
-        if (offhand != 0 && OffhandRules.Parse(_settings.OffhandDefault, OffhandMode.Auto) == OffhandMode.None)
-        {
-            if (!_offhandNoneNoted)
-            {
-                _offhandNoneNoted = true;
-                _host.Log($"[WieldGate] 0x{(uint)offhand:X8} '{_worldObjectCache[offhand]?.Name}' is in the off hand and Offhand is None — leaving it; the server won't wield the wand beside it");
-            }
-            return 0;
-        }
-        return offhand;
-    }
-
-    private static bool IsInOffhandSlot(WorldObject wo) =>
-        (wo.Values(LongValueKey.CurrentWieldedLocation, 0) & OffhandRules.ShieldSlot) != 0;
 
     // Live (forceRefresh) wielded check — never trusts a stale cache snapshot.
     private bool IsWieldedLive(int id)
@@ -5430,7 +6340,7 @@ public partial class BuffManager : IDisposable
         // one of these two branches fires per call — no same-tick wield/unwield race.
         if (wandId != 0 && IsWieldedLive(wandId))
         {
-            int openPack = WorldObjectCache.FindPackFor(_host, _worldObjectCache, includeMainPack: true, requireFree: 1);
+            int openPack = WorldObjectCache.FindPackFor(_host, _worldObjectCache, includeMainPack: true, requireFree: 1, new[] { wandId });
             if (openPack != 0) _host.MoveItemInternal((uint)wandId, (uint)openPack, 0, 1);
         }
         else if (bowId != 0 && !IsWieldedLive(bowId))
@@ -5446,19 +6356,346 @@ public partial class BuffManager : IDisposable
         return false;
     }
 
+    // ── The wand swap's steps (HandSwapSequence) ────────────────────────────
+
+    /// <summary>
+    /// The wand swap's next step. True once the wand is in hand (the caller then sees to the Magic
+    /// stance); false while a step is on its way, or when the swap stopped (_magicModeBlocked then
+    /// lets a vital's kit or potion go, and _wandSwapExhausted parks a buff).
+    /// </summary>
+    private bool WandSwapStep(int wandId, bool forBuff, DateTime now)
+    {
+        if (_wandSwap.Active && _wandSwapWandId != wandId)
+            FinishWandSwap(now, done: false, why: "another wand was chosen");
+        if (!_wandSwap.Active)
+        {
+            // Shared weapon-swap gate: one claim for the whole swap, held until it ends, so combat
+            // can't put a weapon back between its steps (two item actions in flight collide).
+            if (_weaponSwapGate != null && !_weaponSwapGate.TryBeginSwap("buff-wand"))
+                return false;
+            var start = ReadHands();
+            int off = HandAt(start, HandSwapSequence.ShieldSlot);
+            // With the global Offhand setting None the off hand is never touched, and the server won't
+            // wield a caster beside it: no swap, said once (the kit or potion gets its turn).
+            if (off != 0 && OffhandRules.Parse(_settings.OffhandDefault, OffhandMode.Auto) == OffhandMode.None)
+            {
+                if (!_offhandNoneNoted)
+                {
+                    _offhandNoneNoted = true;
+                    _host.Log($"[WieldGate] 0x{(uint)off:X8} '{ItemName(off)}' is in the off hand and Offhand is None — leaving it; the server won't wield the wand beside it");
+                }
+                return SignalSwapFailure(forBuff, 0, wandId);
+            }
+            // Tear down any in-flight physical combat BEFORE the first step: an item action while
+            // m_bAttacking is still set wedges the client's item-action gate.
+            if (!_combatTeardownDoneForCurrentBuffCycle &&
+                (CurrentCombatMode == CombatMode.Melee || CurrentCombatMode == CombatMode.Missile))
+            {
+                if (_host.HasCancelAttack)   _host.CancelAttack();
+                if (_host.HasStopCompletely) _host.StopCompletelyBy("Buff/WandSwap");
+                _combatTeardownDoneForCurrentBuffCycle = true;
+                _host.Log($"[BuffPre] CancelAttack+StopCompletely before wand equip (mode was {CurrentCombatMode})");
+            }
+            // From a combat mode, peace first (HandSwapSequence: one stance leg, then every move is
+            // answered at once, and no stance change is ever queued behind another).
+            int mode0 = CurrentCombatMode;
+            _wandSwap.Start("wand", now, new[] { (wandId, (int)HeldSlot) },
+                peaceFirst: mode0 == CombatMode.Melee || mode0 == CombatMode.Missile);
+            _weaponSwapGate?.Hold("buff-wand", (long)_wandSwap.GiveUpMs + 1000);
+            _wandSwapOpen = true;
+            _wandSwapWandId = wandId;
+            _wandSwapForBuff = forBuff;
+            _wandSwapMainAtStart = MainHandIn(start, wandId);
+            _wandSwapLastMoved = 0;
+            _host.Log($"[WieldGate] switching to 0x{(uint)wandId:X8} '{ItemName(wandId)}' ({DescribeHands(start)}, mode {CurrentCombatMode})");
+        }
+
+        var hands = ReadHands();
+        var step = _wandSwap.Next(hands, CurrentCombatMode, now);
+        switch (step.Act)
+        {
+            case HandSwapSequence.Act.Wait:
+                return false;
+
+            case HandSwapSequence.Act.Stance:
+            {
+                // The burst (test toggle /ra swaptest burst on): peace, both hands and the wand in one frame.
+                int burst = SwapBurst ? TryWandBurst(hands, wandId, now) : 0;
+                if (burst != 0) return false;
+                // Refused while the server owes an answer or the character animates (ActionPacer): next tick.
+                if (_host.ChangeCombatModeFor(step.Slot, "Buff", "wand swap: peace first, then the hands"))
+                {
+                    _wandSwap.Sent(step, now);
+                    _host.Log($"[WieldGate] peace first {(now - _wandSwap.StartedAt).TotalMilliseconds:0} ms into the switch (the moves are then answered at once)");
+                }
+                return false;
+            }
+
+            case HandSwapSequence.Act.MoveToPack:
+            {
+                int pack = WorldObjectCache.FindPackFor(_host, _worldObjectCache, includeMainPack: true, requireFree: 1, new[] { step.Id });
+                if (pack == 0)
+                {
+                    WorldObjectCache.WarnPackFull(_host, "can't put the weapon away to switch to the wand, so buffs and spell heals can't cast");
+                    return WandSwapFailed(_wandSwap.Abandon("no pack with room"), forBuff, wandId, now);
+                }
+                bool offhand = hands.TryGetValue(step.Id, out int slot) && (slot & HandSwapSequence.ShieldSlot) != 0;
+                if (offhand) OffhandPutAway(step.Id);   // combat puts it back after (and it is buffed in the pack)
+                _host.MoveItemInternal((uint)step.Id, (uint)pack, 0, 1);   // amount>=1 (engine rejects 0)
+                _wandSwap.Sent(step, now);
+                _wandSwapLastMoved = step.Id;
+                _host.Log($"[WieldGate] 0x{(uint)step.Id:X8} '{ItemName(step.Id)}' ({(offhand ? "off hand" : "main hand")}) -> pack 0x{(uint)pack:X8} " +
+                          $"{(now - _wandSwap.StartedAt).TotalMilliseconds:0} ms into the switch");
+                return false;
+            }
+
+            case HandSwapSequence.Act.Wield:
+            {
+                // GetAndWieldItem into the Held slot (the paperdoll drag). A use only wields a plain
+                // caster: one with a spell of its own (Electric Baton, Acid Staff) takes the use as
+                // "cast it" (Drakkon, 2026-10-18 14:00).
+                if (_host.HasWieldItem) _host.WieldItem((uint)step.Id, (uint)step.Slot);
+                else _host.UseFor((uint)step.Id, "Buff", "buffing: wield the wand");
+                _wandSwap.Sent(step, now);
+                _wandSwapLastMoved = step.Id;
+                NoteStanceRequest();
+                _pendingWieldId = step.Id;
+                _pendingWieldAt = now;
+                // No _lastCastAttempt here: the cast interval would hold the Magic request 400 ms (seen on
+                // Freya, 10-22 22:36); the first cast waits for the stance to settle anyway.
+                int mode = CurrentCombatMode;
+                _serverMagicDueUntil = mode == CombatMode.Melee || mode == CombatMode.Missile
+                    ? now.AddMilliseconds(ServerMagicWaitMs) : DateTime.MinValue;
+                _host.Log($"[WieldGate] wielding 0x{(uint)step.Id:X8} '{ItemName(step.Id)}' into the Held slot " +
+                          $"{(now - _wandSwap.StartedAt).TotalMilliseconds:0} ms into the switch");
+                return false;
+            }
+
+            case HandSwapSequence.Act.Done:
+                FinishWandSwap(now, done: true);
+                MagicAfterPeace(now);
+                return true;
+
+            default:
+                return WandSwapFailed(step, forBuff, wandId, now);
+        }
+    }
+
+    /// <summary>The swap stopped short: bounded retries, then the degrade (kits and potions for vitals, parked buffs).</summary>
+    private bool WandSwapFailed(HandSwapSequence.Step step, bool forBuff, int wandId, DateTime now)
+    {
+        int mainAtStart = _wandSwapMainAtStart;
+        bool wandUnanswered = _wandSwap.FailedId == wandId;
+        FinishWandSwap(now, done: false, why: step.Why);
+        if (step.Why == "no pack with room") return SignalSwapFailure(forBuff, mainAtStart, wandId);
+        if (wandUnanswered) NoteWandWieldFailed(wandId);
+        _pendingWieldId = 0;
+        _serverMagicDueUntil = DateTime.MinValue;
+        _wieldCooldownUntil = now.AddMilliseconds(WieldCooldownMs);
+        // A vital's kit or potion gets its turn now, not after the retries.
+        _magicModeBlocked = true;
+        if (++_wieldGateFailCount >= WieldGateFailMax)
+            return SignalSwapFailure(forBuff, mainAtStart, wandId);
+        return false;
+    }
+
+    /// <summary>The swap is over (<paramref name="done"/>: the wand is in hand): the gate is free again, and the log says how long it took.</summary>
+    private void FinishWandSwap(DateTime now, bool done, string why = "")
+    {
+        if (!_wandSwapOpen) return;   // once per swap (a failed sequence has already stopped itself)
+        _wandSwapOpen = false;
+        double ms = (now - _wandSwap.StartedAt).TotalMilliseconds;
+        string trail = _wandSwap.Trail;
+        _magicAfterPeaceUntil = done && _wandSwap.WentThroughPeace ? now.AddMilliseconds(MagicAfterPeaceMs) : DateTime.MinValue;
+        _wandSwap.Cancel();
+        _weaponSwapGate?.Release("buff-wand", _wandSwapLastMoved);
+        LastWandSwapMs = ms;
+        LastWandSwapTrail = trail;
+        _host.Log(done
+            ? $"[WieldGate] wand in hand {ms:0} ms after the switch began ({trail})"
+            : $"[WieldGate] the switch to the wand stopped after {ms:0} ms: {why} ({trail})");
+    }
+
+    /// <summary>
+    /// Each heartbeat, before the cast gates: a swap step the server has answered is followed at once
+    /// (the cast interval, a gesture or a busy count hold casts, not item moves), and a swap nothing
+    /// asks for any more (the heal or buff went away) stops, without counting as a failure.
+    /// </summary>
+    private void TickWandSwap()
+    {
+        if (!_wandSwap.Active) return;
+        DateTime now = Now;
+        if ((now - _wandSwapTouchedAt).TotalMilliseconds > WandSwapAbandonMs)
+        {
+            FinishWandSwap(now, done: false, why: "nothing needs the wand now");
+            return;
+        }
+        WandSwapStep(_wandSwapWandId, _wandSwapForBuff, now);
+    }
+
+    /// <summary>A death, a portal or the macro stopping ended the swap: not a failed swap.</summary>
+    private void DropWandSwap(string why)
+    {
+        if (!_wandSwap.Active) return;
+        FinishWandSwap(Now, done: false, why: why);
+        _pendingWieldId = 0;
+        _serverMagicDueUntil = DateTime.MinValue;
+    }
+
+    /// <summary>What the server says is wielded (item id -> EquipMask), read fresh.</summary>
+    private Dictionary<int, int> ReadHands() => EquippedState.ReadFresh(_host, _worldObjectCache);
+
+    /// <summary>
+    /// The burst: peace, the moves out of the hands (raw PutItemInContainer, which the client doesn't
+    /// gate on a pending item request) and the wand's wield, queued in one tick so they go out in one
+    /// frame, before the client starts the peace animation that holds item actions (0.6 s a step on
+    /// the step route). In peace the server answers every one at once. Only when the server can't be
+    /// mid-animation: no combat-mode change for BurstQuietMs (ACE NextUseTime is set by stance changes,
+    /// uses and kits; the pacer refuses the peace request while a use is unanswered). Anything that
+    /// hasn't landed in HandSwapSequence.BurstResolveMs goes on one step at a time.
+    /// 0 = not tried (the step route), 1 = held this tick, 2 = sent.
+    /// </summary>
+    private int TryWandBurst(IReadOnlyDictionary<int, int> hands, int wandId, DateTime now)
+    {
+        if (!_host.HasPutItemInContainer || !_host.HasWieldItem) return 0;
+        if ((now - _modeChangedAt).TotalMilliseconds < BurstQuietMs) return 0;
+        var moves = _wandSwap.Blockers(hands);
+        if (moves.Count == 0 || moves.Count > 2) return 0;
+        int pack = WorldObjectCache.FindPackFor(_host, _worldObjectCache, includeMainPack: true, requireFree: moves.Count, moves);
+        if (pack == 0) return 0;
+        if (!_host.ChangeCombatModeFor(CombatMode.NonCombat, "Buff", "wand swap burst: peace, the hands and the wand at once")) return 1;
+        foreach (int id in moves)
+        {
+            if (hands.TryGetValue(id, out int slot) && (slot & HandSwapSequence.ShieldSlot) != 0) OffhandPutAway(id);
+            _host.PutItemInContainer(unchecked((uint)id), unchecked((uint)pack), 0);
+        }
+        _host.WieldItem(unchecked((uint)wandId), HeldSlot);
+        _wandSwap.SentBurst(moves, now);
+        _wandSwapLastMoved = wandId;
+        NoteStanceRequest();
+        _pendingWieldId = wandId;
+        _pendingWieldAt = now;
+        _host.Log($"[WieldGate] burst {(now - _wandSwap.StartedAt).TotalMilliseconds:0} ms into the switch: peace, " +
+                  string.Join(", ", moves.ConvertAll(id => $"0x{(uint)id:X8} '{ItemName(id)}'")) +
+                  $" -> pack 0x{(uint)pack:X8}, 0x{(uint)wandId:X8} '{ItemName(wandId)}' -> Held, in one frame");
+        return 2;
+    }
+
+    /// <summary>
+    /// The burst goes with Fast Weapon Swap (when the server is quiet; else the step route). /ra swaptest
+    /// burst on|off overrides it until the next reload, to compare the two routes.
+    /// </summary>
+    internal bool SwapBurst { get => _swapBurstOverride ?? _settings.FastWeaponSwap; set => _swapBurstOverride = value; }
+    private bool? _swapBurstOverride;
+    private const double BurstQuietMs = 1300;
+    private int _lastSeenMode = -1;
+    private DateTime _modeChangedAt = DateTime.MinValue;
+    /// <summary>When the combat mode last changed, read every heartbeat (combat's tick doesn't run while buffing has it).</summary>
+    internal DateTime LastModeChangeAt => _modeChangedAt;
+
+    /// <summary>Each heartbeat: when the combat mode last changed (the burst waits out a stance change's animation).</summary>
+    private void NoteModeChange()
+    {
+        int m = CurrentCombatMode;
+        if (m == _lastSeenMode) return;
+        bool first = _lastSeenMode == -1;   // the first read after a load is not a change
+        _lastSeenMode = m;
+        if (!first) _modeChangedAt = Now;
+        // In Magic: a stance episode is over, whoever got there. EnsureMagicMode ends it only when it runs in
+        // Magic itself; when the cast went out from another step, or combat took the stance back to its weapons
+        // first, the clock kept running and the next buff, 18 minutes later, logged "stuck 1123s". The
+        // launcher's wedge rule (a stance stuck over 300 s = an item-action hard lock) killed Drakkon on it (10-23).
+        if (m == CombatMode.Magic) EndStanceEpisode();
+    }
+
+    /// <summary>The stance-stuck bookkeeping back to "no episode" (Magic was reached).</summary>
+    private void EndStanceEpisode()
+    {
+        _buffStanceConsecutiveFails = 0;
+        _buffStanceStuckSince = DateTime.MinValue;
+        _buffStanceReEquips = 0;
+        _buffStanceWedgeWarned = false;
+    }
+
+    /// <summary>A stance request after this long without one starts a new episode (the backoff's longest wait is 30 s).</summary>
+    private const double StanceEpisodeGapMs = 60_000;
+
+    /// <summary>
+    /// The wand is in hand after a swap through peace: Magic is asked for now, from the swap itself (it
+    /// can run before the cast gates, which the pacer holds while our own peace request settles: 0.75 s
+    /// on Freya, 10-22 22:49). The server holds the change until the peace animation ends by itself.
+    /// The same bookkeeping as the Magic request in EnsureMagicMode, which won't send it twice.
+    /// </summary>
+    private void MagicAfterPeace(DateTime now)
+    {
+        if (now >= _magicAfterPeaceUntil || CurrentCombatMode != CombatMode.NonCombat || !OnlyOurPeaceRequestPending()) return;
+        if (!_host.ChangeCombatModeFor(CombatMode.Magic, "Buff", "wand in hand after peace: Magic mode", force: true)) return;
+        if (_buffStanceStuckSince == DateTime.MinValue) { _buffStanceStuckSince = now; _buffStanceStuckStartMs = ActionPacer.NowMs(); }
+        NoteStanceRequest();
+        _lastBuffStanceAttempt = now;
+        _lastCastAttempt = now;
+        if (_buffStanceConsecutiveFails < 6) _buffStanceConsecutiveFails++;
+        _host.Log($"[WieldGate] Magic asked for {(now - _wandSwap.StartedAt).TotalMilliseconds:0} ms into the switch (the server starts it when the peace animation ends)");
+    }
+
+    /// <summary>Nothing the pacer waits on but our own request for peace (or nothing at all).</summary>
+    private bool OnlyOurPeaceRequestPending()
+    {
+        var a = ActionPacer.Current(_host);
+        return a == null || (a.Kind == PacedKind.CombatMode && a.ModeTarget == CombatMode.NonCombat && a.Who == "Buff");
+    }
+
+    private static int HandAt(IReadOnlyDictionary<int, int> hands, int slot)
+    {
+        foreach (var kv in hands) if ((kv.Value & slot) != 0) return kv.Key;
+        return 0;
+    }
+
+    /// <summary>The weapon in the main hand (not the wand being wielded, not the off hand); 0 = none.</summary>
+    private static int MainHandIn(IReadOnlyDictionary<int, int> hands, int wandId)
+    {
+        const int main = HandSwapSequence.MeleeSlot | HandSwapSequence.MissileSlot | HandSwapSequence.TwoHandedSlot | HandSwapSequence.HeldSlot;
+        foreach (var kv in hands) if (kv.Key != wandId && (kv.Value & main) != 0) return kv.Key;
+        return 0;
+    }
+
+    private string DescribeHands(IReadOnlyDictionary<int, int> hands)
+    {
+        var parts = new List<string>();
+        foreach (var kv in hands)
+        {
+            if ((kv.Value & HandSwapSequence.HandSlots) == 0) continue;
+            string where = (kv.Value & HandSwapSequence.ShieldSlot) != 0 ? "off hand" : "main hand";
+            parts.Add($"{where} 0x{(uint)kv.Key:X8} '{ItemName(kv.Key)}'");
+        }
+        return parts.Count == 0 ? "hands empty" : string.Join(", ", parts);
+    }
+
+    private string ItemName(int id) => _worldObjectCache?[id]?.Name ?? "?";
+
     /// <summary>
     /// Locates a wand to equip: a listed wand, the one already in hand first (so buffing
     /// doesn't swap one listed wand for another). The pack is searched only when the Items list
     /// has no wand at all and WieldUnlistedWandWhenNoneListed is on, by object class only.
     /// Shares WeaponList.FindWand with CombatManager.FindWandInItems.
+    /// <paramref name="forBuff"/>: the wand buffing takes out. With "Buff with the best melee-defense
+    /// wand" (BuffWandPrefersDefense) it is the listed caster with the best melee defense bonus first
+    /// (WandRanking); a heal's wand (forBuff false) keeps the usual order, so the setting never changes
+    /// what a vital spell swaps to or whether the vital wand gate lets it.
     /// </summary>
-    private int FindWandInItems()
+    private int FindWandInItems(bool forBuff = false)
     {
         if (_worldObjectCache == null) return 0;
         var cache = _worldObjectCache;
+        bool byDefense = forBuff && _settings.BuffWandPrefersDefense;
         return WeaponList.FindWand(_settings.ItemRules, i => cache[i], wo => WorldObjectCache.IsWieldedByPlayer(_host, wo),
-            cache.GetInventory(), _settings.WieldUnlistedWandWhenNoneListed, out _, SkipBuffWand, BuffWandRank);
+            cache.GetInventory(), _settings.WieldUnlistedWandWhenNoneListed, out _, SkipBuffWand, BuffWandRank,
+            meleeDefense: byDefense ? WandRanking.WeaponDefenseOf : null,
+            use: forBuff ? WandRanking.Use.Buff : WandRanking.Use.Any);
     }
+
+    /// <summary>The wand buffing would take out now (/ra buffwanddefense status); 0 = none.</summary>
+    internal int BuffWandChoice() => FindWandInItems(forBuff: true);
 
     /// <summary>0 = no wield requirement (a plain caster: the surest), 1 = a requirement it meets.</summary>
     private int BuffWandRank(WorldObject wo) => WieldRequirements.Has(_host, unchecked((uint)wo.Id)) ? 1 : 0;
@@ -5490,7 +6727,7 @@ public partial class BuffManager : IDisposable
     {
         if (_wandSkipUntil.TryGetValue(wo.Id, out DateTime until))
         {
-            if (DateTime.Now < until) return true;
+            if (RynthClock.Now < until) return true;
             _wandSkipUntil.Remove(wo.Id);
             _wandWieldFails.Remove(wo.Id);
         }
@@ -5503,13 +6740,13 @@ public partial class BuffManager : IDisposable
             _wandIdAsked.TryGetValue(wo.Id, out var asked);
             if (asked.Count < WandIdMaxAsks)
             {
-                if ((DateTime.Now - asked.At).TotalSeconds >= WandIdRetrySec)
+                if ((RynthClock.Now - asked.At).TotalSeconds >= WandIdRetrySec)
                 {
                     // Counted only when the engine took it: a refused ask (a death or a portal) is not one of the
                     // WandIdMaxAsks, and the wand is held back and asked about again.
                     if (_host.RequestId(uid))
                     {
-                        _wandIdAsked[wo.Id] = (asked.Count + 1, DateTime.Now);
+                        _wandIdAsked[wo.Id] = (asked.Count + 1, RynthClock.Now);
                         _host.Log($"[WieldGate] identifying 0x{uid:X8} '{wo.Name}' before using it to buff (its wield requirement isn't known yet)");
                     }
                 }
@@ -5543,7 +6780,7 @@ public partial class BuffManager : IDisposable
         bool tooLow = _host.HasGetLastWeenieError && _host.TryGetLastWeenieError(out _, out uint wErr, out _, out uint wObj)
                       && wObj == unchecked((uint)wandId) && wErr != 0 && wErr != 0x1D;
         if (n < WandWieldFailMax && !tooLow) return;
-        _wandSkipUntil[wandId] = DateTime.Now.AddMinutes(WandSkipMin);
+        _wandSkipUntil[wandId] = RynthClock.Now.AddMinutes(WandSkipMin);
         _wandWieldFails.Remove(wandId);
         string name = _worldObjectCache?[wandId]?.Name ?? "?";
         _host.Log($"[WieldGate] 0x{(uint)wandId:X8} '{name}' didn't wield after {n} tries: left out of buffing for {WandSkipMin:0} min");

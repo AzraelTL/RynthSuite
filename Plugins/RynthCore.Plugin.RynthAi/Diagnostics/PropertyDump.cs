@@ -35,6 +35,14 @@ internal sealed class PropertyDumpData
     public readonly Dictionary<uint, uint> DataIds = new();
     public readonly Dictionary<uint, uint> InstanceIds = new();
     public readonly List<uint> Spells = new();
+    /// <summary>
+    /// The object's palettes as the engine captured them at CreateObject (the data a loot rule's
+    /// palette condition reads, VTankLootEvaluator.GetItemPalettes): sub-palette DID and range
+    /// offset, in slot order.
+    /// </summary>
+    public readonly List<(uint SubId, uint Offset)> Palettes = new();
+    /// <summary>True: this engine can read palettes (an empty list then means none held for the object).</summary>
+    public bool PalettesReadable;
 
     public int PropertyCount => Ints.Count + Int64s.Count + Bools.Count + Floats.Count + Strings.Count
                               + DataIds.Count + InstanceIds.Count;
@@ -81,6 +89,8 @@ internal static class PropertyDump
         Section(lines, "DataId Values", d.DataIds, PropertyNames.GetDataIdName, v => $"0x{v:X8}");
         Section(lines, "InstanceId Values", d.InstanceIds, PropertyNames.GetInstanceIdName, v => $"0x{v:X8}{Who(v, objectName)}");
 
+        PaletteSection(lines, d);
+
         if (d.Spells.Count > 0)
         {
             lines.Add($"Spells ({d.Spells.Count}):");
@@ -96,6 +106,30 @@ internal static class PropertyDump
         if (!d.HasIdData && !d.IsPlayer)
             lines.Add("Not identified: only what the client gets without an appraisal is listed.");
         return lines;
+    }
+
+    // The palette data a loot rule's palette condition matches against (a loot rule's "slot N exact
+    // palette" compares the low 24 bits of that slot's sub-palette id with its number), laid out so a
+    // rule's number can be read off the line. PaletteTemplate (int 3) is named here even when the
+    // client holds none, so its absence is visible.
+    private static void PaletteSection(List<string> lines, PropertyDumpData d)
+    {
+        bool hasTemplate = d.Ints.TryGetValue(3, out int template);
+        if (!hasTemplate && d.Palettes.Count == 0 && !d.PalettesReadable) return;
+        lines.Add("Palettes:");
+        lines.Add(hasTemplate ? $"  PaletteTemplate (3) = {template}" : "  PaletteTemplate (3) = not held by the client");
+        if (d.Palettes.Count == 0)
+        {
+            lines.Add(d.PalettesReadable
+                ? "  No sub-palettes held (none captured for this object, or the client released it)."
+                : "  Sub-palettes unavailable: this engine can't read palettes.");
+            return;
+        }
+        for (int i = 0; i < d.Palettes.Count; i++)
+        {
+            var (sub, off) = d.Palettes[i];
+            lines.Add($"  Slot {i}: SubPalette = 0x{sub:X8}, rule id {sub & 0x00FFFFFFu}, Offset = {off}");
+        }
     }
 
     // One section, only when it has entries (as UtilityBelt): named keys by name, then unknown keys by number.

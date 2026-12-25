@@ -120,6 +120,7 @@ internal sealed class PetsTab
         if (w is >= 78780001 and <= 78780012) return false;     // capture devices
         if (w is >= 787802001 and <= 787802072) return false;   // summoned combat pet creatures
         if (w is >= 787801001 and <= 787801072) return true;    // combat essence block
+        if (PetElements.IsHolder(_ctx.Host, unchecked((uint)wo.Id), wo.Name)) return true;   // a server's holder of summons
 
         if (HasSummonGemUnderlay(wo)) return true;
         if (RequiresSummoning(wo)) return true;
@@ -130,7 +131,7 @@ internal sealed class PetsTab
 
     /// <summary>Name hints UB's pet scan uses; never sufficient on their own (see <see cref="IsPetDevice"/>).</summary>
     private static bool IsPetNameCandidate(string n)
-        => n.EndsWith(" Essence", StringComparison.OrdinalIgnoreCase)
+        => PetEssenceName.EndsWithEssence(n)
            || LooksLikeHealPet(n) || LooksLikeStaminaPet(n) || LooksLikeCosmeticPet(n);
 
     /// <summary>UseRequiresSkill / UseRequiresSkillSpec is Summoning (appraisal data).</summary>
@@ -190,10 +191,26 @@ internal sealed class PetsTab
         }
         assigned = false;
         if (NameIs(wo, S.HealPetName)) return PetKind.Healing;
+        if (IsPassiveEssence(wo)) return PetKind.Cosmetic;
         if (!IsPetDevice(wo)) return null;
         if (LooksLikeHealPet(wo.Name)) return PetKind.Healing;
         if (LooksLikeCosmeticPet(wo.Name)) return PetKind.Cosmetic;
         return PetKind.Combat;
+    }
+
+    /// <summary>
+    /// An essence that summons a passive pet: the combat summoner learned it this session (its pet
+    /// came out and it is no combat pet device), or it is in the combat list and its appraisal
+    /// shows no combat pet device (PetDeviceKind). It is shown under Cosmetic, not ticked as a
+    /// combat pet (2026-11-08, R-20261108-215240-651b: a "Common Golem Essence" listed as a combat
+    /// pet by the pack fill, which the Pets tab didn't show at all: no charges, so no pet device).
+    /// An appraised item that is not listed stays as before (an "... Essence" trade item is no pet).
+    /// </summary>
+    private bool IsPassiveEssence(WorldObject wo)
+    {
+        if (PetDeviceKind.IsLearned(wo.Id)) return true;
+        if (!PetRules().Any(r => r.Id == wo.Id || r.Name.Equals(wo.Name, StringComparison.OrdinalIgnoreCase))) return false;
+        return PetDeviceKind.Judge(_ctx.Host, unchecked((uint)wo.Id)) == PetDeviceKind.Verdict.NotCombat;
     }
 
     private static bool NameIs(WorldObject wo, string name)
@@ -233,7 +250,7 @@ internal sealed class PetsTab
         var essence = FindCarried(S.CosmeticPetName);
         if (pet == null || essence == null) return false;
         if (!PetMatchesEssence(pet, essence) && _cosmeticOutEssenceId != essence.Id) return false;
-        if (_ctx.Inventory.IsBusy || !_ctx.Inventory.Use(essence)) return false;
+        if (_ctx.Inventory.IsBusy || !_ctx.Inventory.Use(essence, "dismiss the cosmetic pet so a combat pet can be summoned")) return false;
 
         long now = MiniRemoteContext.NowMs;
         _cosmeticOutEssenceId = 0;
@@ -341,7 +358,7 @@ internal sealed class PetsTab
                 var essence = FindHealEssence();
                 if (essence == null) { _healStatus = "no heal-pet essence found"; return; }
                 if (_ctx.Inventory.Uses(essence) == 0 && !AllowSummonOnEmpty()) { _healStatus = "heal-pet essence is empty"; return; }
-                if (!_ctx.Inventory.Use(essence)) return;
+                if (!_ctx.Inventory.Use(essence, $"summon the heal pet (HP {pct}%)")) return;
                 _healEssenceId = essence.Id;
                 _lastSummonEssenceId = essence.Id;
                 _healStartedAt = now;
@@ -379,7 +396,7 @@ internal sealed class PetsTab
     {
         var cache = _ctx.Inventory.Cache;
         var essence = cache?[_healEssenceId];
-        if (essence != null) _ctx.Inventory.Use(essence);
+        if (essence != null) _ctx.Inventory.Use(essence, "dismiss the heal pet");
     }
 
     // ── Active pet ──────────────────────────────────────────────────────────
@@ -398,8 +415,7 @@ internal sealed class PetsTab
     /// <summary>"Fire Banshee Essence (250)" → "Fire Banshee": the part the summoned creature is named after.</summary>
     private static string EssenceBaseName(string essenceName)
     {
-        int i = essenceName.IndexOf(" Essence", StringComparison.OrdinalIgnoreCase);
-        return (i > 0 ? essenceName[..i] : essenceName).Trim();
+        return PetEssenceName.BaseName(essenceName);
     }
 
     private static bool PetMatchesEssence(WorldObject pet, WorldObject essence) => PetMatchesEssence(pet, essence.Name);
@@ -458,7 +474,7 @@ internal sealed class PetsTab
             _cosmeticNextAt = now + 30_000;
             return;
         }
-        if (!_ctx.Inventory.Use(essence)) return;
+        if (!_ctx.Inventory.Use(essence, "keep the cosmetic pet out")) return;
         _cosmeticOutEssenceId = essence.Id;
         _lastSummonEssenceId = essence.Id;
         // Covers the summon round-trip so the pet isn't re-summoned before it appears.
@@ -479,7 +495,7 @@ internal sealed class PetsTab
         WorldObject? essence = essenceId != 0 ? _ctx.Inventory.Items().FirstOrDefault(w => w.Id == essenceId) : ChosenEssence(kind);
         if (essence == null) { _ctx.Chat($"[Mini Remote] No {KindNames[(int)kind].ToLowerInvariant()} pet selected."); return; }
         if (_ctx.Inventory.Uses(essence) == 0 && !AllowSummonOnEmpty()) { _ctx.Chat($"[Mini Remote] {essence.Name} has no uses left."); return; }
-        if (!_ctx.Inventory.Use(essence)) return;
+        if (!_ctx.Inventory.Use(essence, "Summon (Mini Remote Pets tab)", UseKind.Asked)) return;
 
         _lastSummonEssenceId = essence.Id;
         if (NameIs(essence, S.CosmeticPetName)) _cosmeticOutEssenceId = essence.Id;
@@ -494,7 +510,7 @@ internal sealed class PetsTab
         if (_ctx.Inventory.IsBusy) { _ctx.Chat("[Mini Remote] Busy — try again in a moment."); return; }
         var essence = ResolveActiveEssence(pet);
         if (essence == null) { _ctx.Chat($"[Mini Remote] Couldn't find the essence for {pet.Name}."); return; }
-        if (!_ctx.Inventory.Use(essence)) return;
+        if (!_ctx.Inventory.Use(essence, "Despawn (Mini Remote Pets tab)", UseKind.Asked)) return;
 
         // A manual dismiss shouldn't be undone straight away by "Keep cosmetic pet out".
         _cosmeticNextAt = MiniRemoteContext.NowMs + Math.Max(5, S.CosmeticRespawnSeconds) * 1000L;
@@ -516,7 +532,7 @@ internal sealed class PetsTab
                 foreach (var r in rules)
                 {
                     var wo = _ctx.Inventory.Items().FirstOrDefault(w => w.Id == r.Id || NameIs(w, r.Name));
-                    if (wo != null) return wo;
+                    if (wo != null && !IsPassiveEssence(wo)) return wo;   // a listed passive pet is no combat pick
                 }
                 return null;
         }
@@ -645,6 +661,7 @@ internal sealed class PetsTab
             }
 
             var s = PetStatsReader.Read(_ctx.Host, _ctx.Inventory, wo, unixNow);
+            ShowElements(s, wo);
             s.Kind = kind.Value;
             s.KindAssigned = assigned;
             int pri = rules.FindIndex(r => r.Id == wo.Id || r.Name.Equals(wo.Name, StringComparison.OrdinalIgnoreCase));
@@ -662,6 +679,21 @@ internal sealed class PetsTab
                 appraised++;
         }
         _pets = rows.ToArray();
+    }
+
+    /// <summary>
+    /// The row's element(s) when the server sent no damage type: "Fire", or "Fire+Cold" for a holder
+    /// of two summons (PetElements), with "holds 1 of 2" for one that can't summon yet.
+    /// </summary>
+    private void ShowElements(PetStats s, WorldObject wo)
+    {
+        var info = PetElements.Describe(_ctx.Host, unchecked((uint)wo.Id), wo.Name);
+        string text = s.DamageType.Length > 0 ? s.DamageType : info.ElementText;
+        if (info.IsHolder && !info.Ready)
+            text = (text.Length > 0 ? text + ", " : "") + $"holds {info.Held.Count} of {info.Slots}";
+        if (text == s.DamageType) return;
+        s.DamageType = text;
+        PetStatsReader.FormatLines(s);
     }
 
     // ── UI (render thread) ──────────────────────────────────────────────────
@@ -824,6 +856,23 @@ internal sealed class PetsTab
                 if (ImGui.InputInt("Min monsters", ref minMobs)) _ctx.Post(() => { settings.PetMinMonsters = Math.Max(1, minMobs); _ctx.SaveCombatSettings?.Invoke(); });
                 bool refill = settings.PetAutoRefill;
                 if (ImGui.Checkbox("Refill empty essences with Encapsulated Spirit", ref refill)) _ctx.Post(() => { settings.PetAutoRefill = refill; _ctx.SaveCombatSettings?.Invoke(); });
+                int refillAt = settings.PetRefillAtCharges;
+                ImGui.SetNextItemWidth(90);
+                if (ImGui.InputInt("Refill at or below (charges)", ref refillAt)) _ctx.Post(() => { settings.PetRefillAtCharges = Math.Clamp(refillAt, 0, 999); _ctx.SaveCombatSettings?.Invoke(); });
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip("0 refills an essence only when it is empty. 3 or 5 refills it before it runs dry.\nNeeds Refill empty essences on, an Encapsulated Spirit in the pack, and the essence listed as a Pet in the Items panel.");
+                bool refillManual = settings.PetRefillWhileManual;
+                if (ImGui.Checkbox("Refill essences while I play by hand (no summoning)", ref refillManual)) _ctx.Post(() => { settings.PetRefillWhileManual = refillManual; _ctx.SaveCombatSettings?.Invoke(); });
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip("With the bot off (or Summon Pets off), RynthAi still refills the listed essences, only when you are standing idle: no cast, no attack swing, nothing in flight.\nIt never summons. If the refill drops you out of your combat stance, it puts you back.");
+                ImGui.TextUnformatted("Pet element");
+                ImGui.SameLine();
+                ImGui.SetNextItemWidth(110);
+                int petElem = PetChoice.SettingIndex(settings.PetElement);
+                if (ImGui.Combo("##petelement", ref petElem, PetChoice.SettingChoices, PetChoice.SettingChoices.Length))
+                {
+                    string chosen = PetChoice.SettingValue(petElem);
+                    _ctx.Post(() => { settings.PetElement = chosen; _ctx.SaveCombatSettings?.Invoke(); });
+                }
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip(PetChoice.SettingTooltip);
                 ImGui.TextDisabled("Tick pets to add them to the summon list; with Sort = Priority the arrows set the order.");
                 break;
             }

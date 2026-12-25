@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using RynthCore.PluginSdk;
 
 namespace RynthCore.Plugin.RynthAi.Raycasting
@@ -46,15 +47,55 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
         public float MagicArcVelocity    { get; set; } = MissileBallistics.AceArcSpellSpeed;
 
         /// <summary>
-        /// How far above the chest-height line (feet + 1 m) an arc spell leaves the caster. ACE
-        /// spawns arc projectiles at the caster's full height (CalculatePreOffset startFactor 1.0
-        /// for Arc, 2/3 for every other shape), about 1.8 m for a character, and aims them at
-        /// 5/6 of the target's height (taken as the usual chest line, feet + 1 m).
+        /// How far above the chest-height line (feet + 1 m) an arc spell leaves a caster whose height
+        /// isn't known: ACE spawns arcs at the caster's full height, about 1.8 m for a character.
         /// </summary>
         public const float MagicArcLaunchAboveChest = 0.8f;
 
-        // If true, use arc checks for missile weapons. If false, treat all as linear.
-        public bool UseArcs { get; set; } = true;
+        // ── Body heights (2026-12-23) ──────────────────────────────────────────────────────────
+        // Every shot was tested from 1 m above the character's feet to 1 m above the target's, whatever the
+        // target. The server goes by how tall the two are: of the shots that would have flown clear past a wall,
+        // 14-21% of bolts and 24-30% of arrows were refused, most of them for this. The client has the same
+        // heights (RynthCore API v105, GetObjectBody).
+
+        /// <summary>How tall the two bodies are, in meters (0 = not known), and the height a missile is aimed at
+        /// (0 low, 1 medium, 2 high; -1 = no missile is flying).</summary>
+        public readonly record struct BodyHeights(float Shooter, float Target, int MissileAim = -1);
+
+        private const float ChestHeight = 1.0f;
+
+        /// <summary>
+        /// How far above the feet a shot leaves and lands. ACE: an arrow leaves at 0.8454 of the shooter's height
+        /// (Creature_Missile.ProjSpawnHeight) for a third, half or all of the target's (Player.GetAimHeight, by attack
+        /// height); a spell at two thirds for two thirds, an arc from the top of the head for five sixths
+        /// (WorldObject_Magic). Melee, and a body whose height isn't known: the chest, 1 m up.
+        /// </summary>
+        internal static (float From, float To) ShotHeights(AttackType type, bool arcSpell, in BodyHeights b)
+        {
+            if (type == AttackType.Melee) return (ChestHeight, ChestHeight);
+            bool missile = IsMissileArc(type);
+            float from = b.Shooter > 0f ? b.Shooter * (missile ? 0.8454f : arcSpell ? 1f : 2f / 3f)
+                       : arcSpell ? ChestHeight + MagicArcLaunchAboveChest : ChestHeight;
+            float to = b.Target > 0f ? b.Target * (missile ? b.MissileAim switch { 0 => 1f / 3f, 2 => 1f, _ => 0.5f } : arcSpell ? 5f / 6f : 2f / 3f)
+                     : ChestHeight;
+            return (from, to);
+        }
+
+        /// <summary>The attack height a missile at this target is aimed at (0 low, 1 medium, 2 high), -1 when no
+        /// missile weapon is up. Set by CombatManager.</summary>
+        public Func<uint, int>? MissileAimFor { get; set; }
+
+        /// <summary>The wielded weapon's own launch speed is in use, not a setting (CombatManager.UseWeaponLaunchSpeed).</summary>
+        public bool WeaponSpeedKnown { get; set; }
+
+        /// <summary>What the host knows of the two bodies' heights; zeros on a host without GetObjectBody.</summary>
+        internal BodyHeights HeightsFor(RynthCoreHost host, uint targetId)
+        {
+            if (!host.HasObjectBody) return default;
+            host.TryGetObjectBody(host.GetPlayerId(), out _, out float me, out _);
+            host.TryGetObjectBody(targetId, out _, out float target, out _);
+            return new BodyHeights(me, target, MissileAimFor?.Invoke(targetId) ?? -1);
+        }
 
         // Extra headroom (m) the missile arc must have at mid-flight, on top of the modelled
         // flight path. Covers launch height, the real launch speed and the projectile's size.
@@ -72,27 +113,177 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
             public AttackType Type;
             public bool  Dungeon;
             public bool  Checked;       // false = no verdict computed (no geometry near, too far, no position)
+            /// <summary>The walls or a position couldn't be read, so "not blocked" is no answer: combat holds the attack.</summary>
+            public bool  Unknown;
             public float Velocity;      // launch speed used for a missile arc (0 = straight line)
             public bool  LineBlocked;
             public bool  ArcChecked;
             public RaycastEngine.ArcLosResult Arc;
+            public bool  TerrainBlocked;   // outdoors: the ground rises above the path (a hill between)
+            public float TerrainAlong;     // where along the path, in meters from the shooter
+            // Where the path is blocked (2026-11-26, Show Line of Sight): the wall or object the line
+            // or the arc hits, or the ground above the path; global meters (landblock * 192 + local,
+            // Z the height). HasHit false: clear, or blocked with no point (an arc out of reach).
+            public bool    HasHit;
+            public Vector3 Hit;
+        }
+
+        // ── Hills (2026-11-22, R-20261122-203611-ff3d) ─────────────────────────────────────────
+        // The verdict tested objects and buildings only, never the ground: on the Withered Tumerok
+        // hills a caster 56-68 m below its targets (11 m lower) cast Blade Arc after Blade Arc into
+        // the hillside ("stopped short of the target"), three no-damage casts and a blacklist per
+        // monster, round the whole group. Outdoors the path is now sampled every TerrainStepMeters
+        // against the landscape: the ground above it by TerrainClearance anywhere past the first and
+        // before the last TerrainEndSkipMeters (the slopes the two stand on) blocks the shot.
+        // Stricter since 2026-12-20 (R-20261217-190338-94af: war bolts cast through a slight hill at
+        // targets 25-36 m off and 1.6-1.8 m higher, three no-damage casts and a blacklist each): ground
+        // within 0.2 m BELOW the path now blocks (it had to rise 0.25 m above it), sampled every 0.5 m
+        // instead of 1.5 m so a narrow crest isn't stepped over - the rule Tools/RynthCore.LosProof uses.
+        internal const float TerrainStepMeters = 0.5f, TerrainEndSkipMeters = 2.0f, TerrainClearance = -0.2f;
+
+        // ── Water (2026-12-22, R-20261222-195141-bfb4) ─────────────────────────────────────────
+        // AC stands a body in deep water 0.9 m under the landscape (0.45 m at its edge), so a chest there is 0.1 m
+        // above "the ground": inside the 0.2 m above, and every shot past 4 m between two bodies in water was "a hill
+        // between" (a mage walked to 4 m of each monster whatever Monster Range said). The path is lifted by what each
+        // end stands under the ground. Less than the minimum is a slope's own unevenness; more is not water (a cellar).
+        internal const float WaterSinkMin = 0.25f, WaterSinkMax = 1.0f;
+
+        /// <summary>How deep feet at <paramref name="feetZ"/> stand in water where the ground is at <paramref name="ground"/>; 0 = not in water.</summary>
+        internal static float WaterSink(float ground, float feetZ)
+        {
+            float sink = ground - feetZ;   // unknown ground (NaN): no water
+            return sink >= WaterSinkMin && sink <= WaterSinkMax ? sink : 0f;
+        }
+
+        /// <summary>
+        /// Outdoors, whether the ground rises above the path from <paramref name="a"/> to <paramref name="b"/>
+        /// (chest heights, global meters); with <paramref name="sag"/> &gt; 0 the path bows up by that much at
+        /// its middle (an arc). <paramref name="along"/>: where, in meters from <paramref name="a"/>.
+        /// </summary>
+        public bool TerrainBetween(Vector3 a, Vector3 b, float sag, out float along)
+            => TerrainBetween(a, b, sag, out along, out _);
+
+        /// <summary>As above; <paramref name="hit"/> is the ground point that rises above the path.</summary>
+        public bool TerrainBetween(Vector3 a, Vector3 b, float sag, out float along, out Vector3 hit)
+            => TerrainBetween(_geoLoader.GetTerrainZWorld, a, b, sag, out along, out hit, _geoLoader.InRoom);
+
+        // Known heights: the path is the shot's own, so the ground only has to stay the shot's radius under it. Two
+        // thirds up a small monster is less than the 0.2 m above.
+        private const float KnownPathTerrainClearance = -ProjectileRadius;
+
+        /// <summary>The same against any ground (<paramref name="groundAt"/>: x, y to z; NaN = unknown).</summary>
+        /// <param name="inRoom">Whether a ground spot lies in a building's room: a house dug into a slope has the
+        /// landscape running through it, and nothing in its rooms collides with that.</param>
+        internal static bool TerrainBetween(Func<float, float, float> groundAt, Vector3 a, Vector3 b, float sag, out float along, out Vector3 hit,
+                                            Func<float, float, float, bool>? inRoom = null, float clearance = TerrainClearance)
+        {
+            along = 0f;
+            hit = Vector3.Zero;
+            float dx = b.X - a.X, dy = b.Y - a.Y;
+            float flat = (float)Math.Sqrt(dx * dx + dy * dy);
+            if (flat <= 2 * TerrainEndSkipMeters) return false;
+            for (float s = TerrainEndSkipMeters; s <= flat - TerrainEndSkipMeters; s += TerrainStepMeters)
+            {
+                float f = s / flat;
+                float x = a.X + dx * f, y = a.Y + dy * f;
+                float ground = groundAt(x, y);
+                if (float.IsNaN(ground)) continue;
+                float pathZ = a.Z + (b.Z - a.Z) * f + (sag > 0 ? 4f * sag * f * (1f - f) : 0f);
+                if (ground > pathZ + clearance && inRoom?.Invoke(x, y, ground) != true) { along = s; hit = new Vector3(x, y, ground); return true; }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Fill <see cref="LosDetail.HasHit"/>/<see cref="LosDetail.Hit"/> for a blocked straight line too
+        /// (an arc's hit and the ground point are always given). Off: the straight-line test stops at the first wall
+        /// it finds, as before; on, it looks on for the nearest (Show Line of Sight sets it; the verdict
+        /// is the same either way).
+        /// </summary>
+        public bool ReportHitPoints { get; set; }
+
+        private bool LineTest(Vector3 origin, Vector3 targetPos, List<BoundingVolume> geometry, bool multiRay, ref LosDetail detail,
+                              float upDown = RaycastEngine.RayVerticalOffset)
+        {
+            if (ReportHitPoints)
+            {
+                detail.LineBlocked = RaycastEngine.IsLinearPathBlocked(origin, targetPos, geometry, multiRay, out Vector3 hit, upDown);
+                if (detail.LineBlocked) { detail.HasHit = true; detail.Hit = hit; }
+            }
+            else
+                detail.LineBlocked = RaycastEngine.IsLinearPathBlocked(origin, targetPos, geometry, multiRay, upDown);
+            return detail.LineBlocked;
+        }
+
+        // What flies has a size: the collision sphere of arrows, quarrels, darts and most spell bolts is 0.1 m
+        // (their setups in the portal dat). A path passing a corner closer than that hits it, and the line down
+        // the middle read clear (2026-12-23). Melee flies nothing. Dungeon lines already have wider side rays.
+        private const float ProjectileRadius = 0.1f;
+        private static readonly Vector3 ShotUp = new(0, 0, ProjectileRadius);
+
+        private static Vector3 BesidePath(Vector3 from, Vector3 to)
+        {
+            var side = new Vector3(from.Y - to.Y, to.X - from.X, 0);
+            float len = side.Length();
+            return len > 1e-4f ? side * (ProjectileRadius / len) : new Vector3(ProjectileRadius, 0, 0);
+        }
+
+        // knownPath: the ends are where the shot leaves and lands, so its top and bottom count too, as its sides do.
+        // Indoors its five rays go no further up and down than that: 0.3 m under a shot at a rat is the floor.
+        private bool ShotTest(Vector3 origin, Vector3 targetPos, List<BoundingVolume> geometry, bool multiRay, ref LosDetail detail, bool knownPath = false)
+        {
+            if (LineTest(origin, targetPos, geometry, multiRay, ref detail, knownPath ? ProjectileRadius : RaycastEngine.RayVerticalOffset)) return true;
+            if (multiRay) return false;
+            Vector3 side = BesidePath(origin, targetPos);
+            return LineTest(origin - side, targetPos - side, geometry, false, ref detail)
+                || LineTest(origin + side, targetPos + side, geometry, false, ref detail)
+                || (knownPath && (LineTest(origin + ShotUp, targetPos + ShotUp, geometry, false, ref detail)
+                                  || LineTest(origin - ShotUp, targetPos - ShotUp, geometry, false, ref detail)));
+        }
+
+        /// <summary>The arc the shot really flies (heights and speed known), as thick as the shot: no headroom, and no
+        /// straight line under it, so a shot that arcs over a low wall counts.</summary>
+        private static bool KnownArcTest(Vector3 launch, Vector3 targetPos, in MissileArc arc, List<BoundingVolume> geometry, ref LosDetail detail)
+        {
+            if (RaycastEngine.IsBallisticArcBlocked(launch, targetPos, in arc, 0f, geometry, out detail.Arc))
+                return true;
+            Vector3 side = BesidePath(launch, targetPos);
+            for (int i = 0; i < 4; i++)
+            {
+                Vector3 off = i switch { 0 => side, 1 => side * -1f, 2 => ShotUp, _ => ShotUp * -1f };
+                if (!RaycastEngine.IsBallisticArcBlocked(launch + off, targetPos + off, arc.Beside(off.X, off.Y, off.Z), 0f, geometry, out var beside))
+                    continue;
+                detail.Arc = beside;
+                return true;
+            }
+            return false;
+        }
+
+        private bool ArcTest(Vector3 launch, Vector3 targetPos, in MissileArc arc, List<BoundingVolume> geometry, ref LosDetail detail)
+        {
+            if (RaycastEngine.IsBallisticArcBlocked(launch, targetPos, in arc, MissileArcClearance, geometry, out detail.Arc))
+                return true;
+            Vector3 side = BesidePath(launch, targetPos);
+            for (int i = 0; i < 2; i++, side = side * -1f)
+            {
+                if (!RaycastEngine.IsBallisticArcBlocked(launch + side, targetPos + side, arc.Beside(side.X, side.Y),
+                        MissileArcClearance, geometry, out var beside))
+                    continue;
+                detail.Arc = beside;
+                return true;
+            }
+            return false;
         }
 
         private static bool IsMissileArc(AttackType t) =>
             t == AttackType.BowArc || t == AttackType.CrossbowArc || t == AttackType.AtlatlArc;
 
         /// <summary>
-        /// The path an arc spell flies from <paramref name="chestOrigin"/> to
-        /// <paramref name="chestTarget"/> (both at chest height, feet + 1 m): it leaves
-        /// <see cref="MagicArcLaunchAboveChest"/> higher, at <paramref name="lateralSpeed"/>
-        /// horizontally, and lands on the target. <paramref name="launch"/> is that start point.
+        /// The path an arc spell flies from <paramref name="launch"/> (the caster's head) to
+        /// <paramref name="target"/>: at <paramref name="lateralSpeed"/> horizontally, landing on it.
         /// </summary>
-        public static MissileArc MagicArcPath(Vector3 chestOrigin, Vector3 chestTarget, float lateralSpeed, out Vector3 launch)
-        {
-            launch = new Vector3(chestOrigin.X, chestOrigin.Y, chestOrigin.Z + MagicArcLaunchAboveChest);
-            return MissileBallistics.SolveLateral(launch.X, launch.Y, launch.Z,
-                                                  chestTarget.X, chestTarget.Y, chestTarget.Z, lateralSpeed);
-        }
+        public static MissileArc MagicArcPath(Vector3 launch, Vector3 target, float lateralSpeed)
+            => MissileBallistics.SolveLateral(launch.X, launch.Y, launch.Z, target.X, target.Y, target.Z, lateralSpeed);
 
         /// <summary>Launch speed configured for a missile attack type.</summary>
         public float VelocityFor(AttackType t) => t switch
@@ -127,7 +318,7 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
         /// As <see cref="IsTargetBlocked(RynthCoreHost, uint, AttackType)"/>, and reports how the
         /// verdict was reached.
         ///
-        /// Missile weapons (bow, crossbow, atlatl) with UseArcs on: the target must pass the
+        /// Missile weapons (bow, crossbow, atlatl): the target must pass the
         /// straight line (walls, corner seams) AND the arc the missile really flies, low
         /// ballistic solution at the weapon's launch speed plus MissileArcClearance headroom.
         /// Indoors this is what catches ceilings: the old code forced a straight-line test in
@@ -144,26 +335,50 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
             try
             {
                 Vector3 origin = GetPlayerPosition(host);
-                if (origin == Vector3.Zero)
-                    return false;
-
                 Vector3 targetPos = GetObjectPosition(host, targetId);
-                if (targetPos == Vector3.Zero)
+                if (origin == Vector3.Zero || targetPos == Vector3.Zero)
+                {
+                    detail.Unknown = true;
                     return false;
+                }
 
-                return IsPathBlocked(GetPlayerLandcell(host), origin, targetPos, attackType, out detail);
+                ReadLiveWalls(targetId, attackType);
+                return IsPathBlocked(GetPlayerLandcell(host), origin, targetPos, attackType, out detail, HeightsFor(host, targetId));
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"[Targeting] Error checking LOS: {ex.Message}");
+                NoteFault(ex, "line of sight");
+                detail.Unknown = true;
                 return false;
             }
+            finally { _liveNow = null; }
+        }
+
+        /// <summary>
+        /// Walls the server places as live objects, which no dat holds (CombatManager.Walls.cs): those that
+        /// stand between for the given target, never the target itself. Null = none.
+        /// </summary>
+        public Func<uint, List<BoundingVolume>?>? LiveWalls { get; set; }
+        private List<BoundingVolume>? _liveNow;
+
+        /// <summary>They stand in the way of a body only. A shot flies through every creature but its target, and
+        /// those walls are creatures: ACE's ObjectInfo.MissileIgnore, the client's OBJECTINFO::missile_ignore.</summary>
+        private void ReadLiveWalls(uint targetId, AttackType attackType)
+            => _liveNow = attackType == AttackType.Melee ? LiveWalls?.Invoke(targetId) : null;
+
+        // A check that throws has no answer (LosDetail.Unknown): the first few go to the log.
+        private int _faultsLogged;
+        private void NoteFault(Exception ex, string where)
+        {
+            System.Diagnostics.Debug.WriteLine($"[Targeting] {where}: {ex.Message}");
+            if (_faultsLogged >= 5) return;
+            _faultsLogged++;
+            RynthLog.Exception(LogCat.Raycast, ex, where + " (no answer: combat holds the attack)");
         }
 
         /// <summary>
         /// Would an ARC SPELL cast at <paramref name="targetId"/> now reach it? The straight line
-        /// (walls) and the arc the spell really flies (ceilings, in dungeons too), whatever
-        /// UseArcs says (that setting is about missile target selection). True = blocked.
+        /// (walls) and the arc the spell really flies (ceilings, in dungeons too). True = blocked.
         /// No geometry or no positions: false (clear), the arc is cast as before.
         /// </summary>
         public bool IsMagicArcBlocked(RynthCoreHost host, uint targetId, out LosDetail detail)
@@ -175,24 +390,28 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
             try
             {
                 Vector3 origin = GetPlayerPosition(host);
-                if (origin == Vector3.Zero)
-                    return false;
                 Vector3 targetPos = GetObjectPosition(host, targetId);
-                if (targetPos == Vector3.Zero)
+                if (origin == Vector3.Zero || targetPos == Vector3.Zero)
+                {
+                    detail.Unknown = true;
                     return false;
-                return IsPathBlockedCore(GetPlayerLandcell(host), origin, targetPos, AttackType.MagicArc, forceArc: true, out detail);
+                }
+                ReadLiveWalls(targetId, AttackType.MagicArc);
+                return IsPathBlockedCore(GetPlayerLandcell(host), origin, targetPos, AttackType.MagicArc, out detail, HeightsFor(host, targetId));
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"[Targeting] Error checking magic arc: {ex.Message}");
+                NoteFault(ex, "arc check");
+                detail.Unknown = true;
                 return false;
             }
+            finally { _liveNow = null; }
         }
 
         /// <summary>As <see cref="IsMagicArcBlocked(RynthCoreHost, uint, out LosDetail)"/> for
         /// known feet positions (global meters), for tools running against the dats offline.</summary>
-        public bool IsMagicArcPathBlocked(uint landcell, Vector3 origin, Vector3 targetPos, out LosDetail detail)
-            => IsPathBlockedCore(landcell, origin, targetPos, AttackType.MagicArc, forceArc: true, out detail);
+        public bool IsMagicArcPathBlocked(uint landcell, Vector3 origin, Vector3 targetPos, out LosDetail detail, BodyHeights heights = default)
+            => IsPathBlockedCore(landcell, origin, targetPos, AttackType.MagicArc, out detail, heights);
 
         /// <summary>
         /// The LOS verdict for known positions: <paramref name="origin"/> is the player's feet
@@ -201,10 +420,10 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
         /// player's cell. No client reads, so tools can run it against the dat files offline
         /// (Tools/RynthCore.LosProof).
         /// </summary>
-        public bool IsPathBlocked(uint landcell, Vector3 origin, Vector3 targetPos, AttackType attackType, out LosDetail detail)
-            => IsPathBlockedCore(landcell, origin, targetPos, attackType, forceArc: false, out detail);
+        public bool IsPathBlocked(uint landcell, Vector3 origin, Vector3 targetPos, AttackType attackType, out LosDetail detail, BodyHeights heights = default)
+            => IsPathBlockedCore(landcell, origin, targetPos, attackType, out detail, heights);
 
-        private bool IsPathBlockedCore(uint landcell, Vector3 origin, Vector3 targetPos, AttackType attackType, bool forceArc, out LosDetail detail)
+        private bool IsPathBlockedCore(uint landcell, Vector3 origin, Vector3 targetPos, AttackType attackType, out LosDetail detail, BodyHeights heights)
         {
             detail = default;
             detail.Type = attackType;
@@ -218,32 +437,51 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
                 float dy = targetPos.Y - origin.Y;
                 float flatDist = (float)Math.Sqrt(dx * dx + dy * dy);
                 if (flatDist > MaxScanDistanceMeters)
-                    return false; // Too far to bother checking, let combat handle range
+                {
+                    detail.Unknown = true;   // too far to look: not "clear"
+                    return false;
+                }
 
-                // Offset to chest height
-                origin.Z += 1.0f;
-                targetPos.Z += 1.0f;
-
+                float feet = origin.Z, targetFeet = targetPos.Z;
                 uint cellPart = landcell & 0xFFFF;
                 bool isDungeon = cellPart >= 0x0100;
                 detail.Dungeon = isDungeon;
+
+                // Out of a building (2026-12-23): its rooms are cells like a dungeon's, so a character in a house or
+                // a tower was given its own landblock only and no hills. Of the shots out of buildings that read
+                // clear, one in ten went into a hillside. From a room that sees the landscape, on or above the
+                // ground (not a cellar), it is the outdoors: the landblocks round it and the ground.
+                bool outOfBuilding = isDungeon && _geoLoader.RoomSeesOutside(landcell)
+                                     && !(feet < _geoLoader.GetTerrainZWorld(origin.X, origin.Y) - WaterSinkMin);
 
                 // Arc spells fly the arc ACE gives them (fixed horizontal speed, from the
                 // caster's head), tested like a missile's: straight line, then the arc, ceilings
                 // included. They used to get the old flat-ground arc outdoors and a straight line
                 // in dungeons, so an arc into a low ceiling passed.
-                bool magicArc = attackType == AttackType.MagicArc && (UseArcs || forceArc);
-                bool missileArc = (UseArcs && IsMissileArc(attackType)) || magicArc;
+                bool magicArc = attackType == AttackType.MagicArc;
+                bool missileArc = IsMissileArc(attackType) || magicArc;
 
-                // Arcs off: a straight line indoors. Melee keeps its own test.
-                if (isDungeon && !missileArc && attackType != AttackType.Melee)
-                    attackType = AttackType.Linear;
-                detail.Type = attackType;
+                // From where the shot leaves to where it lands.
+                var (from0, to0) = ShotHeights(attackType, magicArc, in heights);
+                bool knownHeights = heights.Shooter > 0f && heights.Target > 0f && attackType != AttackType.Melee;
+                origin.Z += from0;
+                targetPos.Z += to0;
 
-                var geometry = _geoLoader.GetLandblockGeometry(landcell);
+                var geometry = _geoLoader.GetLandblockGeometry(outOfBuilding ? (landcell & 0xFFFF0000u) | 1u : landcell);
+                if (_liveNow != null)   // never into the cached list
+                    geometry = geometry == null ? _liveNow : new List<BoundingVolume>(geometry.Concat(_liveNow));
 
-                if (geometry == null || geometry.Count == 0)
+                // Walls that couldn't be read, or a room without any: no answer. Open country with nothing
+                // standing on it still has its hills (this returned "clear" before they were looked at).
+                bool noWalls = isDungeon && !outOfBuilding && !(geometry?.Count > 0);
+                bool unread = _geoLoader.WallsUnread(landcell, !isDungeon || outOfBuilding, origin, targetPos);
+                if (noWalls || unread)
+                {
+                    if (!unread) _geoLoader.SayNoWalls(landcell >> 16);
+                    detail.Unknown = true;
                     return false;
+                }
+                geometry ??= new List<BoundingVolume>();
 
                 // The missile's real path: solved up front so the pre-filter box covers its apex.
                 MissileArc arc = default;
@@ -253,10 +491,32 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
                 {
                     detail.Velocity = VelocityFor(attackType);
                     arc = magicArc
-                        ? MagicArcPath(origin, targetPos, detail.Velocity, out launch)
+                        ? MagicArcPath(launch, targetPos, detail.Velocity)
                         : MissileBallistics.Solve(origin.X, origin.Y, origin.Z,
                                                   targetPos.X, targetPos.Y, targetPos.Z, detail.Velocity);
+                    // A caster of unknown height: the line under the arc is still the chest's.
+                    if (magicArc && heights.Shooter <= 0f) origin.Z = feet + ChestHeight;
                     arcHeadroom = arc.ApexAboveLaunch + (launch.Z - origin.Z) + Math.Max(0f, MissileArcClearance) + 0.5f;
+                }
+
+                // Outdoors: a hill between (TerrainBetween). Before the pre-filter below, which only
+                // knows objects: open hillsides have none near the path.
+                if (!isDungeon || outOfBuilding)
+                {
+                    float sag = missileArc && arc.Valid ? arc.MaxRiseAboveChord : 0f;
+                    Vector3 from = missileArc ? launch : origin, to = targetPos;
+                    from.Z += WaterSink(_geoLoader.GetTerrainZWorld(origin.X, origin.Y), feet);
+                    to.Z += WaterSink(_geoLoader.GetTerrainZWorld(targetPos.X, targetPos.Y), targetFeet);
+                    if (TerrainBetween(_geoLoader.GetTerrainZWorld, from, to, sag, out float along, out Vector3 ground, _geoLoader.InRoom,
+                                       knownHeights ? KnownPathTerrainClearance : TerrainClearance))
+                    {
+                        detail.Checked = true;
+                        detail.TerrainBlocked = true;
+                        detail.TerrainAlong = along;
+                        detail.HasHit = true;
+                        detail.Hit = ground;
+                        return true;
+                    }
                 }
 
                 // Pre-filter: skip full ray test if no geometry near the path
@@ -268,13 +528,23 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
 
                 detail.Checked = true;
 
+                // Outdoors, a shot whose heights and speed are known is tested along the arc it flies and nothing else.
+                // Indoors the wider test stays: corners there have let shots through.
+                if (missileArc && knownHeights && !isDungeon && (magicArc || WeaponSpeedKnown) && arc.Valid
+                    && arc.MaxRiseAboveChord >= ArcSagIgnoreMeters)
+                {
+                    detail.ArcChecked = true;
+                    bool hit = KnownArcTest(launch, targetPos, in arc, geometry, ref detail);
+                    if (hit) { detail.HasHit = true; detail.Hit = detail.Arc.HitPoint; }
+                    return hit;
+                }
+
                 if (missileArc)
                 {
                     // Walls first (cheap, and most blocked targets stop here). In dungeons use
                     // multi-ray: 5 rays covering the player silhouette catch thin corner
                     // geometry that a single center ray slips through.
-                    detail.LineBlocked = RaycastEngine.IsLinearPathBlocked(origin, targetPos, geometry, multiRay: isDungeon);
-                    if (detail.LineBlocked)
+                    if (ShotTest(origin, targetPos, geometry, isDungeon, ref detail, knownHeights))
                         return true;
 
                     // A short, flat shot is the straight line just tested.
@@ -286,8 +556,13 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
                     }
 
                     detail.ArcChecked = true;
-                    return RaycastEngine.IsBallisticArcBlocked(launch, targetPos, in arc,
-                        MissileArcClearance, geometry, out detail.Arc);
+                    bool arcBlocked = ArcTest(launch, targetPos, in arc, geometry, ref detail);
+                    if (arcBlocked && !detail.Arc.OutOfReach)
+                    {
+                        detail.HasHit = true;
+                        detail.Hit = detail.Arc.HitPoint;
+                    }
+                    return arcBlocked;
                 }
 
                 // In dungeons use multi-ray checks — 5 rays covering the player silhouette
@@ -295,12 +570,7 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
                 switch (attackType)
                 {
                     case AttackType.Linear:
-                    case AttackType.BowArc:       // arcs off (UseArcs=false) → straight line
-                    case AttackType.CrossbowArc:
-                    case AttackType.AtlatlArc:
-                    case AttackType.MagicArc:
-                        detail.LineBlocked = RaycastEngine.IsLinearPathBlocked(origin, targetPos, geometry, multiRay: isDungeon);
-                        return detail.LineBlocked;
+                        return ShotTest(origin, targetPos, geometry, isDungeon, ref detail, knownHeights);
 
                     // Melee: nothing flies, so the only question is whether a wall stands
                     // between the two bodies: one ray, chest to chest. The five silhouette rays
@@ -311,8 +581,7 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
                     // single ray 88, and both block every one of 199 walls, also with the
                     // player and the monster pressed against it.
                     case AttackType.Melee:
-                        detail.LineBlocked = RaycastEngine.IsLinearPathBlocked(origin, targetPos, geometry, multiRay: false);
-                        return detail.LineBlocked;
+                        return LineTest(origin, targetPos, geometry, false, ref detail);
 
                     default:
                         return false;
@@ -320,7 +589,8 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"[Targeting] Error checking LOS: {ex.Message}");
+                NoteFault(ex, "line of sight");
+                detail.Unknown = true;
                 return false;
             }
         }
@@ -432,7 +702,7 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
         /// <summary>
         /// Determines the attack type based on combat mode and wielded weapon name.
         /// Magic mode ALWAYS returns Linear (spells travel straight).
-        /// Missile weapons each get their own arc when UseArcs is true: bow, crossbow,
+        /// Missile weapons each get their own arc: bow, crossbow,
         /// or atlatl. Melee and peace modes are Linear.
         ///
         /// Combat modes: 1=noncombat, 2=melee, 4=missile, 8=magic
@@ -459,7 +729,7 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
                 // combat scan used to pass "" here, which fell through to Linear, so no missile
                 // LOS check ever used an arc or the per-weapon velocities.
                 if (currentCombatMode == 4 && string.IsNullOrEmpty(wieldedWeaponName))
-                    return UseArcs ? AttackType.BowArc : AttackType.Linear;
+                    return AttackType.BowArc;
 
                 if (currentCombatMode == 4)
                 {
@@ -467,18 +737,18 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
 
                     // Crossbows — flattest arc, high velocity
                     if (name.Contains("crossbow"))
-                        return UseArcs ? AttackType.CrossbowArc : AttackType.Linear;
+                        return AttackType.CrossbowArc;
 
                     // Atlatls and thrown weapons arc more
                     if (name.Contains("atlatl") || name.Contains("thrown") || name.Contains("dart"))
-                        return UseArcs ? AttackType.AtlatlArc : AttackType.Linear;
+                        return AttackType.AtlatlArc;
 
                     // Regular bows — fast, flat arc
                     if (name.Contains("bow"))
-                        return UseArcs ? AttackType.BowArc : AttackType.Linear;
+                        return AttackType.BowArc;
 
                     // Unknown missile weapon — treat as bow arc
-                    return UseArcs ? AttackType.BowArc : AttackType.Linear;
+                    return AttackType.BowArc;
                 }
             }
             catch (Exception ex)

@@ -1,6 +1,7 @@
 using System;
 using RynthCore.Plugin.RynthAi;
 using RynthCore.Plugin.RynthOracle.Data;
+using RynthCore.Plugin.Shared;
 using RynthCore.PluginSdk;
 
 namespace RynthCore.Plugin.RynthOracle;
@@ -33,6 +34,73 @@ internal sealed class OracleContext
     /// as the active server's owner offers; none without one (retail quests only).
     /// </summary>
     public readonly RynthCore.Plugin.Shared.ServerQuestPackClient QuestPacks = new();
+    /// <summary>
+    /// The active server plugin's own quest guide ("RynthServer.QuestGuide", 2026-11-27): its wiki's quests
+    /// with their steps, shown in the Guide tab over the AC Community Wiki's. None without one.
+    /// </summary>
+    public readonly RynthCore.Plugin.Shared.ServerQuestGuideClient ServerGuide = new();
+    /// <summary>The AC Community Wiki feed (off by default; Settings.WikiFeedOn): the Guide tab's quests on every server.</summary>
+    public readonly CommunityWikiFeed Wiki = new();
+    /// <summary>Stamps seen in chat this session ("You've stamped X!"), as GuideStamp keys; SessionStampRevision goes up with each.</summary>
+    public readonly System.Collections.Generic.HashSet<string> SessionStamps = new(StringComparer.Ordinal);
+    public int SessionStampRevision;
+    /// <summary>Kill task lines seen in chat this session.</summary>
+    public readonly KillChat Kills = new();
+    /// <summary>Where guide quests stand for this character (the flags, the session's stamps and kill lines).</summary>
+    public readonly GuideProgress Progress;
+    /// <summary>The seam for running a guide quest later; null in this version (no run controls drawn).</summary>
+    public IGuideQuestRunner? GuideRunner;
+
+    public OracleContext()
+    {
+        Progress = new GuideProgress(Flags, SessionStamps, Kills);
+    }
+
+    /// <summary>A chat line for the guide: a stamp ("You've stamped X!") or a kill task's kill line. True when it was one.</summary>
+    public bool OnGuideChatLine(string line, DateTime utcNow)
+    {
+        if (GuideStamp.FromChat(line) is string stamp && line.TrimStart().StartsWith("You've stamped ", StringComparison.OrdinalIgnoreCase))
+        {
+            if (SessionStamps.Add(GuideStamp.Key(stamp))) SessionStampRevision++;
+            return true;
+        }
+        return Kills.OnChatLine(line, utcNow);
+    }
+
+    /// <summary>
+    /// Turns the AC Community Wiki feed on or off (the About and Guide tabs' buttons, /ro wiki on|off). Turning it on
+    /// says what it reads and from where, then starts the first read. The answer, for the caller to show.
+    /// </summary>
+    public (bool Ok, string Text) SetWikiFeed(bool on)
+    {
+        if (Settings.WikiFeedOn == on)
+            return (true, on ? "The AC Community Wiki feed is already on. " + WikiStatus() : "The AC Community Wiki feed is already off: nothing is fetched.");
+        Settings.WikiFeedOn = on;
+        Settings.Save();
+        if (!on)
+        {
+            Wiki.Stop();
+            return (true, "AC Community Wiki feed off: nothing more is fetched (the copy already saved stays in the Guide tab).");
+        }
+        bool started = Wiki.Start(on: true);
+        return (true, "AC Community Wiki feed on. It reads " + CommunityWikiFeed.WhatItReads
+                      + (started ? " Reading it now." : " A read is already under way."));
+    }
+
+    /// <summary>Reads the wiki now (the Guide tab's Read now, /ro wiki read): only with the feed on.</summary>
+    public (bool Ok, string Text) ReadWikiNow()
+    {
+        if (!Settings.WikiFeedOn)
+            return (false, "The AC Community Wiki feed is off, so nothing is fetched. Turn it on first (About tab, Guide tab, or /ro wiki on); it reads "
+                           + CommunityWikiFeed.WhatItReads);
+        if (Wiki.Running) return (false, "The AC Community Wiki is being read already: " + Wiki.Status);
+        return Wiki.Start(on: true)
+            ? (true, "Reading the AC Community Wiki (" + CommunityWikiFeed.Host + "): only the pages edited since the last read.")
+            : (false, "Couldn't start reading the AC Community Wiki.");
+    }
+
+    /// <summary>"on: 812 quests, ... (read ...)" or "off".</summary>
+    public string WikiStatus() => (Settings.WikiFeedOn ? "On: " : "Off (nothing is fetched). Saved copy: ") + Wiki.Status + ".";
     /// <summary>
     /// The active server's Void DoT duration rule: its plugin's profile value "voidDotDurationScale"
     /// (RynthConquest publishes Conquest's), 1 on every other server or without the plugin.
@@ -81,11 +149,24 @@ internal sealed class OracleContext
 
     public Func<uint, int> Props => id => Character.Int(Host, id);
 
+    /// <summary>
+    /// The plugin's chat lines, queued and written by the tick (Plugins/Shared/CommandReply.cs: the host
+    /// drops a line within 100 ms of another plugin's, so a quest's several lines used to go missing).
+    /// Null before Initialize (and in the offline tests, which use <see cref="PrintSink"/>).
+    /// </summary>
+    public CommandReply? Reply;
+
     /// <summary>A line in the player's chat window only (nothing is sent to the server).</summary>
-    public void Print(string text)
+    public void Print(string text) => Print(text, ok: true);
+
+    /// <summary>A line saying a command didn't work (the failure colour).</summary>
+    public void PrintFail(string text) => Print(text, ok: false);
+
+    private void Print(string text, bool ok)
     {
         if (PrintSink != null) { PrintSink(text); return; }
-        if (!Host.WriteToChat("[RynthOracle] " + text, 1))
+        if (Reply != null) { Reply.Say(ok, text); return; }
+        if (!Host.WriteToChat("[RynthOracle] " + text, ok ? CommandReply.OkChatType : CommandReply.FailChatType))
             Host.Log("[RynthOracle] " + text);
     }
 

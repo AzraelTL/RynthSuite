@@ -79,12 +79,27 @@ internal sealed class ManaStoneManager
     // can refill gear with tapping off, where nothing else ever tells us it is charged.
     private readonly Dictionary<int, long> _stoneIdRequestedAt = new();
     private const long StoneIdRetryMs = 5 * 60 * 1000;
+    // A drain RynthAi didn't do (by hand, or another plugin) charges a stone it already read as empty,
+    // and an appraised stone is never asked again, so the charged stone stayed "empty" for good
+    // (Greater Mana Stone filled by hand from Viamontian Laced Boots, Sollerets at 16%, 2026-12-11).
+    // Set by such a drain: on the next think pass every carried stone with no charge read is identified
+    // again, appraised or not, whether or not the gear needs mana yet (only the refill path looked, so a
+    // stone charged while the gear was fine was missed once the gear ran low). Stays set until all are asked.
+    private bool _recheckStones;
 
     // The server said the worn gear is full ("Your items are fully charged." / "You have no items
     // equipped that need mana."). Worn-item mana is read from appraisals too, so the gear can still read
     // low; no refill for a while instead of a stone every think tick.
     private long _refillHoldUntil;
     private const long RefillHoldMs = 2 * 60 * 1000;
+
+    // ...and once the hold ran out, the same stale read asked for a stone again: R-20261201-171624-0bcf (Coldeve),
+    // Loafers read 21% from before a refill, a stone every 2 minutes, each answered "Your items are fully
+    // charged" (the re-appraisal of 17 worn items didn't get through while looting was appraising). Now the
+    // server's "fully charged" stands for each worn item until its read changes (a newer appraisal) or the
+    // server says it is low: the read each item had then is kept, and that same read counts as full.
+    private readonly Dictionary<int, int> _gearFullAtRead = new();
+    private bool _gearFullSnapshotDue;
     private long _lastNoStoneDiagAt;
 
     // Worn gear's mana is read from its last appraisal, and ACE never sends a change to it while the
@@ -110,6 +125,7 @@ internal sealed class ManaStoneManager
     // With an Eternal Mana Charge (never used up) there's no reason to wait for 25%: top
     // gear up below 75% (Lucy carried one on her Items list and it was never used, 2026-09-30).
     private const double WornRefillPctOfMaxEternal = 0.75;
+    private const long EternalRetryMs = 20_000;
     private long _lastGearDiagAt;
     private readonly Dictionary<int, long> _manaIdRequestedAt = new();
 
@@ -125,6 +141,16 @@ internal sealed class ManaStoneManager
     /// matches the item. Draining destroys the item, so kept loot is never a tap target.
     /// </summary>
     public Func<WorldObject, bool>? IsLootKept { get; set; }
+
+    /// <summary>
+    /// Set by the plugin (RynthAiPlugin.FightIsOn): true while a fight is on. Draining loot into an
+    /// empty stone is optional work and waits for it to end: every UseObjectOn cancels the move-to
+    /// chains and bumps the busy count, and between melee swings it held the next swing (a swing
+    /// repeat is not a paced action). Refilling worn gear that runs low still goes ahead: armor
+    /// with no mana drops its spells mid-fight.
+    /// </summary>
+    public Func<bool>? FightIsOn { get; set; }
+    private bool _drainHeldForFight;
 
     // Items the looter picked up as "ManaTap" (looted only to be drained), with the
     // time each was recorded. Draining destroys the item, so these are the ONLY tap
@@ -188,7 +214,9 @@ internal sealed class ManaStoneManager
         // on for any refill, so charged stones and bought Mana Charges were never used with it
         // off (2026-10-08).
         if (!_settings.EnableManaTapping && !HasChargedRefillStone()) { Reset(); return; }
-        if (!_settings.IsMacroRunning)    { Reset(); return; }
+        // Mana tap with macro off (on by default, 2026-11-19): stones refill worn gear and drain
+        // tap loot while you play by hand too. Off: only while the macro runs, as before.
+        if (!_settings.IsMacroRunning && !_settings.ManaTapMacroOff) { Reset(); return; }
 
         long now = NowMs;
 
@@ -229,8 +257,12 @@ internal sealed class ManaStoneManager
             // re-select it every tick and never get to Priority 2 (drain looted).
             if (_state == TapState.UsingOnPlayer && _activeStoneId != 0)
             {
-                _stoneUseOnPlayerCooldownUntil[_activeStoneId] = now + StoneUseOnPlayerCooldownMs;
-                _host.Log($"[RynthAi] ManaStone: blacklisting stone 0x{(uint)_activeStoneId:X8} for use-on-player ({StoneUseOnPlayerCooldownMs / 1000}s cooldown).");
+                // An Eternal charge can't be used up or be the problem: a use that got no answer is
+                // tried again soon (one sent mid stance change never left the client, 2026-11-06).
+                WorldObject? timedOut = _objectCache[_activeStoneId];
+                long stoneCooldown = timedOut != null && IsEternal(timedOut) ? EternalRetryMs : StoneUseOnPlayerCooldownMs;
+                _stoneUseOnPlayerCooldownUntil[_activeStoneId] = now + stoneCooldown;
+                _host.Log($"[RynthAi] ManaStone: blacklisting stone 0x{(uint)_activeStoneId:X8} for use-on-player ({stoneCooldown / 1000}s cooldown).");
             }
             // For the tap path, the STONE is the more likely culprit when an
             // action silently fails — AC won't drain into a charged stone, so
@@ -277,6 +309,8 @@ internal sealed class ManaStoneManager
         if (now - _lastThinkAt < ThinkIntervalMs) return;
         _lastThinkAt = now;
 
+        if (_recheckStones) RecheckStones(now);
+
         if (_state == TapState.Idle)
             TryBeginAction();
     }
@@ -295,16 +329,29 @@ internal sealed class ManaStoneManager
                 _host.Log($"[RynthAi] ManaStone: the server says worn gear is low ('{text.Trim()}') - refilling whatever the gear's mana reads say.");
             _serverSaidGearLowAt = NowMs;
             _refillHoldUntil = 0;   // the server's word is newer than "fully charged"
+            _gearFullAtRead.Clear();
+            _gearFullSnapshotDue = false;
             return;
         }
         // The stone-on-player reply's second line; it may arrive as a line of its own.
         if (text.Contains("Your items are fully charged"))
         {
             _serverSaidGearLowAt = 0;
+            _gearFullSnapshotDue = true;
             HoldRefills("the server says the worn items are fully charged");
         }
         if (text.Contains("no items equipped that need mana"))
+        {
             _serverSaidGearLowAt = 0;
+            _gearFullSnapshotDue = true;
+        }
+
+        if (_state != TapState.TappingItem && text.Contains("The Mana Stone drains"))
+        {
+            _recheckStones = true;
+            _host.Log("[RynthAi] ManaStone: a stone was charged outside RynthAi - identifying the stones again.");
+            return;
+        }
 
         if (_state == TapState.TappingItem)
         {
@@ -538,7 +585,9 @@ internal sealed class ManaStoneManager
         //     can loop forever on items like wielded weapons that AC won't
         //     refill via stone — that loop blacklists stones one by one and
         //     starves the drain path entirely.
-        int stoneId  = _settings.EnableManaTapping ? FindEmptyStone() : 0;
+        // Not in a fight (FightIsOn): the drain waits for it to end.
+        bool drainWaits = DrainWaitsForFight();
+        int stoneId  = TappingApplies && !drainWaits ? FindEmptyStone() : 0;
         int targetId = stoneId != 0 ? FindTapTarget(threshold) : 0;
 
         if (stoneId != 0 && targetId != 0)
@@ -569,6 +618,28 @@ internal sealed class ManaStoneManager
                 _host.Log($"[RynthAi] ManaStone: worn gear needs mana but no charged stone is known ({_stoneKnownCharged.Count} known charged, {_stoneKnownEmpty.Count} known empty).");
             }
         }
+    }
+
+    /// <summary>
+    /// <see cref="FightIsOn"/> says a fight is on: drains wait. One log line per fight while an
+    /// item looted to tap is waiting.
+    /// </summary>
+    private bool DrainWaitsForFight()
+    {
+        bool fight;
+        try { fight = FightIsOn?.Invoke() == true; }
+        catch { fight = false; }
+        if (!fight)
+        {
+            _drainHeldForFight = false;
+            return false;
+        }
+        if (!_drainHeldForFight && _lootedForTap.Count > 0)
+        {
+            _drainHeldForFight = true;
+            _host.Log("[RynthAi] ManaStone: a fight is on - draining loot into a stone waits for it to end.");
+        }
+        return true;
     }
 
     private void IssueTapItem(int stoneId, int itemId)
@@ -669,6 +740,7 @@ internal sealed class ManaStoneManager
     /// </summary>
     public int FreeEmptyStoneSlots()
     {
+        if (HasEternalChargeCached()) return 0;   // tapping is ignored: nothing is looted to drain
         if (_lootedForTap.Count > 0) return 0;
         return CountEmptyStones() > 0 ? 1 : 0;
     }
@@ -682,7 +754,10 @@ internal sealed class ManaStoneManager
     {
         if (_state == TapState.TappingItem) return true;
         if (_lootedForTap.Count == 0) return false;
-        if (!_settings.EnableManaTapping || !_settings.IsMacroRunning || !_host.HasUseObjectOn) return false;
+        if (!TappingApplies || !_settings.IsMacroRunning || !_host.HasUseObjectOn) return false;
+        // The drain waits for the fight to end, so it holds nothing meanwhile. No second item is
+        // looted to tap: FreeEmptyStoneSlots is 0 while this one waits.
+        if (DrainWaitsForFight()) return false;
         long now = NowMs;
         if (now - _holdLootAt < HoldCheckMs) return _holdLoot;
         _holdLootAt = now;
@@ -710,8 +785,7 @@ internal sealed class ManaStoneManager
         bool hasRule = false;
         foreach (var rule in _settings.ConsumableRules)
         {
-            if (!rule.Type.Equals("ManaStone", StringComparison.OrdinalIgnoreCase)) continue;
-            if (string.IsNullOrWhiteSpace(rule.Name)) continue;
+            if (!IsStoneRule(rule)) continue;
             hasRule = true;
             if (rule.Name.Equals(item.Name, StringComparison.OrdinalIgnoreCase))
                 return true;
@@ -729,6 +803,24 @@ internal sealed class ManaStoneManager
         return OrdinaryStoneNames.Contains(item.Name)
                || item.Name.Contains("Mana Charge", StringComparison.OrdinalIgnoreCase);
     }
+
+    /// <summary>
+    /// A ManaStone line in Items that names a stone. A kit isn't one: "Greater Mana Kit" (a kit that
+    /// restores your own mana) was typed ManaStone from the word "Mana" (Drakkon, 10-23). As a stone rule
+    /// it switched off the ordinary stones (rules → named ones only), so his Greater and Major Mana Stones
+    /// were never used and his shirt ran dry, and RynthAi tried to drain gear into the kit (refused).
+    /// </summary>
+    private bool IsStoneRule(ConsumableRule rule)
+    {
+        if (!rule.Type.Equals("ManaStone", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(rule.Name)) return false;
+        if (!IsKitName(rule.Name)) return true;
+        if (_kitRulesNoted.Add(rule.Name))
+            _host.Log($"[RynthAi] ManaStone: '{rule.Name}' is in Items as a mana stone but is a kit: not used as a stone (Items: change its type).");
+        return false;
+    }
+    private readonly HashSet<string> _kitRulesNoted = new(StringComparer.OrdinalIgnoreCase);
+
+    internal static bool IsKitName(string name) => name.TrimEnd().EndsWith(" Kit", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The retail tapping stones (ACE world data names), smallest to largest.</summary>
     internal static readonly HashSet<string> OrdinaryStoneNames = new(StringComparer.OrdinalIgnoreCase)
@@ -765,10 +857,26 @@ internal sealed class ManaStoneManager
         if (IsManaStone(item)) return true;
         if (_settings.EnableManaTapping || string.IsNullOrEmpty(item.Name)) return false;
         foreach (var rule in _settings.ConsumableRules)
-            if (rule.Type.Equals("ManaStone", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(rule.Name))
+            if (IsStoneRule(rule))
                 return false;   // rules decide (IsManaStone already said no)
         return OrdinaryStoneNames.Contains(item.Name)
                || item.Name.Contains("Mana Charge", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// What the charged-stone search looks at: the pack walk (the client's own pack lists, what
+    /// <see cref="HasEternalCharge"/> reads) first, then every object the cache knows. The walk can
+    /// hold an item the cache has no entry for yet: on 11-30 a character's gear sat at 30-46% mana for
+    /// an hour with "eternal=True needs=True" and "no charged stone is known" every minute, because
+    /// the search read the cache alone and the Eternal Mana Charge was only in the walk.
+    /// </summary>
+    private IEnumerable<WorldObject> RefillCandidates()
+    {
+        var seen = new HashSet<int>();
+        foreach (var item in _objectCache.GetDirectInventory(forceRefresh: false))
+            if (seen.Add(item.Id)) yield return item;
+        foreach (var item in _objectCache.AllKnownObjects())
+            if (seen.Add(item.Id)) yield return item;
     }
 
     // FindChargedStone walks every known object; with tapping off it gates the whole tick, so
@@ -783,6 +891,37 @@ internal sealed class ManaStoneManager
         _chargedCached = HasEternalCharge() || FindChargedStone() != 0;
         return _chargedCached;
     }
+
+    // With an Eternal Mana Charge in the pack tapping is ignored (the owner, 2026-11-06): the charge
+    // does all the refilling and always wins, so a stone that drained something would just stay full.
+    // No draining, nothing looted to drain, no stones looted. The Mana Tap setting itself is untouched,
+    // so it applies again if the charge leaves the pack.
+    private bool TappingApplies => _settings.EnableManaTapping && !HasEternalChargeCached();
+
+    private long _eternalCheckAt = long.MinValue;
+    private bool _eternalCached;
+    private bool _eternalNoted;
+
+    /// <summary>An Eternal Mana Charge is in the pack (looked up at most every 2 s: the looter asks per item).</summary>
+    internal bool HasEternalChargeCached()
+    {
+        long now = NowMs;
+        if (_eternalCheckAt != long.MinValue && now - _eternalCheckAt < 2000) return _eternalCached;
+        _eternalCheckAt = now;
+        _eternalCached = HasEternalCharge();
+        if (_eternalCached != _eternalNoted)
+        {
+            _eternalNoted = _eternalCached;
+            if (_settings.EnableManaTapping)
+                _host.Log(_eternalCached
+                    ? "[RynthAi] ManaStone: an Eternal Mana Charge is in the pack: mana tapping is ignored while it is."
+                    : "[RynthAi] ManaStone: no Eternal Mana Charge in the pack any more: mana tapping applies again.");
+        }
+        return _eternalCached;
+    }
+
+    /// <summary>True for an Eternal Mana Charge (internal so the looter can tell one from a stone).</summary>
+    internal static bool IsEternalCharge(WorldObject item) => IsEternal(item);
 
     private bool HasEternalCharge()
     {
@@ -921,7 +1060,7 @@ internal sealed class ManaStoneManager
         int bestMana = 0;
         bool requestedId = false;
 
-        foreach (var item in _objectCache.AllKnownObjects())
+        foreach (var item in RefillCandidates())
         {
             if (!IsRefillStone(item)) continue;
             if (!IsOwnedByPlayer(item, playerId) || !InPack(item.Id)) continue;
@@ -953,15 +1092,34 @@ internal sealed class ManaStoneManager
     }
 
     /// <summary>
+    /// After a drain RynthAi didn't do: identifies again every carried stone with no charge read (one of
+    /// them is charged now). A refused request (a death, a portal) leaves the recheck for the next pass.
+    /// </summary>
+    private void RecheckStones(long now)
+    {
+        if (!_host.HasRequestId) { _recheckStones = false; return; }
+        int playerId = unchecked((int)_host.GetPlayerId());
+        bool all = true;
+        foreach (var item in RefillCandidates())
+        {
+            if (!IsRefillStone(item) || IsEternal(item)) continue;
+            if (!IsOwnedByPlayer(item, playerId) || !InPack(item.Id)) continue;
+            if (ReadStoneMana(item.Id) is > 0) continue;
+            if (!RequestStoneId(item.Id, now, recheck: true)) all = false;
+        }
+        if (all) _recheckStones = false;
+    }
+
+    /// <summary>
     /// Identifies a stone whose charge can't be read (at most every 5 minutes), so a charged one shows
     /// its charge. Not when it already has appraisal data: ACE leaves CurrentMana out for an empty
     /// stone, so an appraised stone with no readable charge is empty.
     /// </summary>
-    private bool RequestStoneId(int id, long now)
+    private bool RequestStoneId(int id, long now, bool recheck = false)
     {
         if (!_host.HasRequestId) return false;
-        if (_host.HasHasAppraisalData && _host.HasAppraisalData(unchecked((uint)id))) return false;
-        if (_stoneIdRequestedAt.TryGetValue(id, out long at) && now - at < StoneIdRetryMs) return false;
+        if (!recheck && _host.HasHasAppraisalData && _host.HasAppraisalData(unchecked((uint)id))) return false;
+        if (!recheck && _stoneIdRequestedAt.TryGetValue(id, out long at) && now - at < StoneIdRetryMs) return false;
         if (!_host.RequestId(unchecked((uint)id))) return false;   // refused (a death or a portal): asked again next pass, not in 5 minutes
         _stoneIdRequestedAt[id] = now;
         _host.Log($"[RynthAi] ManaStone: identifying stone 0x{(uint)id:X8} (its charge can't be read).");
@@ -1057,6 +1215,9 @@ internal sealed class ManaStoneManager
         string lowestName = "";
         bool needs = false;
         bool requestedThisPass = false;
+        bool snapshot = _gearFullSnapshotDue;   // the server just said full: keep each read it had then
+        _gearFullSnapshotDue = false;
+        int trustedFull = 0;
 
         foreach (var item in _objectCache.AllKnownObjects())
         {
@@ -1121,6 +1282,13 @@ internal sealed class ManaStoneManager
                     requestedThisPass = true;
                 }
             }
+            // The server said the gear is full since this read was taken: the same read counts as full.
+            if (snapshot) _gearFullAtRead[item.Id] = curMana;
+            if (_gearFullAtRead.TryGetValue(item.Id, out int fullRead))
+            {
+                if (fullRead == curMana) { trustedFull++; continue; }
+                _gearFullAtRead.Remove(item.Id);   // a newer appraisal: the read is real again
+            }
             int p = (int)(curMana * 100L / maxMana);
             if (p < lowestPct) { lowestPct = p; lowestName = item.Name ?? ""; }
 
@@ -1146,6 +1314,7 @@ internal sealed class ManaStoneManager
             _lastGearDiagAt = now;
             _host.Log($"[RynthAi] ManaStone: gear check - worn={worn} manaReadable={readable} lowest={(readable > 0 ? $"{lowestPct}% ({lowestName})" : "n/a")} " +
                       $"refillBelow={(int)(pct * 100)}% eternal={eternal} needs={needs} tapping={_settings.EnableManaTapping}" +
+                      (trustedFull > 0 ? $" fullPerServer={trustedFull}" : "") +
                       (serverLow ? $" serverSaidLow={(now - _serverSaidGearLowAt) / 1000}s ago" : "") +
                       (now < _refillHoldUntil ? $" hold={(_refillHoldUntil - now) / 1000}s" : ""));
         }

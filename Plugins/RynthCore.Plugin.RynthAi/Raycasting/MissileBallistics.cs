@@ -46,6 +46,10 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
             Valid = valid; Vertical = vertical;
         }
 
+        /// <summary>This arc flown from a launch point moved by (dx, dy, dz): every point of it moves alike.</summary>
+        public MissileArc Beside(float dx, float dy, float dz = 0f)
+            => new(OX + dx, OY + dy, OZ + dz, DirX, DirY, HorizDist, Rise, TanTheta, K, Valid, Vertical);
+
         /// <summary>Height above the launch point at horizontal fraction t (no clearance).</summary>
         public float HeightAt(float t)
         {

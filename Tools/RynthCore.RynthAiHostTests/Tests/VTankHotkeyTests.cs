@@ -174,6 +174,23 @@ internal static class VTankHotkeyTests
         Check.True(bot.LastChat.Contains("can't be attacked"), "an NPC: refused (" + bot.LastChat + ")");
         Check.Eq(t.Combat.ForcedTargetId, 0, "no lock");
 
+        // A corpse selected mid-fight (R-20261021-191720-c788): never a target, and the fight goes on.
+        const uint Corpse = 0x80000505;
+        FakeHost.Names[Corpse] = "Corpse of Mob A";
+        FakeHost.ItemTypes[Corpse] = ItemTypeContainer;
+        FakeHost.Positions[Corpse] = (Lb | 0x1C, 96f, 97f, 0f);
+        FakeHost.Bitfields[Corpse] = 0x00002000;   // the corpse flag
+        FakeHost.NotAttackable.Add(Corpse);
+        t.Cache.OnCreateObject(Corpse);
+        t.Cache.Tick();
+        Check.Eq(t.Pick((B, 3)), B, "fighting B");
+        FakeHost.SelectedItem = Corpse;
+        bot.P.OnSelectedTargetChange(Corpse, B);
+        bot.Ra("/ra targetlock");
+        Check.True(bot.LastChat.Contains("isn't a monster"), "a corpse: refused (" + bot.LastChat + ")");
+        Check.Eq(t.Combat.ForcedTargetId, 0, "no lock on the corpse");
+        Check.Eq(t.Pick((B, 3)), B, "the corpse selected: still fighting B");
+
         t.Cache.OnUpdateHealth(A, 0f);
         FakeHost.SelectedItem = A;
         bot.Ra("/ra targetlock");
@@ -214,6 +231,7 @@ internal static class VTankHotkeyTests
         {
             typeof(RynthPluginBase).GetMethod("Attach", Any)!.Invoke(P, new object[] { FakeHost.LastApi });
             var dash = (LegacyDashboardRenderer)RuntimeHelpers.GetUninitializedObject(typeof(LegacyDashboardRenderer));
+            typeof(LegacyDashboardRenderer).GetField("_profileLoaded", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(dash, true);   // a stand-in with its profile in memory
             typeof(LegacyDashboardRenderer).GetField("_settings", Any)!.SetValue(dash, S);
             Set("_dashboard", dash);
             Cache = cache ?? new WorldObjectCache(host);
@@ -371,6 +389,7 @@ internal static class VTankHotkeyTests
         bot.UseGemProfile();
         bot.S.IsMacroRunning = false;
         bot.S.EnableLooting = false;
+        bot.S.LootChestsMacroOff = false;   // the chest waits for LootThisCont (Pickup with macro off would take it)
         bot.Create(Chest, Gem, Spoon);
         FakeHost.GroundContainer = Chest;
         bot.P.OnViewObjectContents(Chest);
@@ -495,7 +514,7 @@ internal static class VTankHotkeyTests
         var host = FakeHost.Create();
         s = new LegacyUiSettings
         {
-            IsMacroRunning = false, HealAt = 50, TopOffHP = 90, EmergencyHealAt = 0, StaminaToHealthAt = 0,
+            IsMacroRunning = false, EnableCombat = true, HealAt = 50, TopOffHP = 90, EmergencyHealAt = 0, StaminaToHealthAt = 0,
             RestamAt = 0, TopOffStam = 0, GetManaAt = 0, TopOffMana = 0, UsePotions = false,
         };
         var skills = new CharacterSkills(host);

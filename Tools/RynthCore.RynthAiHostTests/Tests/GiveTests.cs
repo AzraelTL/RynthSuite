@@ -20,6 +20,7 @@ internal static class GiveTests
 {
     private const uint Player = 0x50000F01;
     private const uint Npc = 0x80281000;
+    private const uint Friend = 0x50000F02;   // another player
     private const uint Mote1 = 0x80281101, Mote2 = 0x80281102, Mote3 = 0x80281103, WornMote = 0x80281104, Other = 0x80281105;
     private const BindingFlags Any = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
 
@@ -31,6 +32,8 @@ internal static class GiveTests
         r.Add("give: /ub givep matches part of the name", UbGivePartial);
         r.Add("give: a meta's /ub give hands over every match too (it used to take /mt give's one)", MetaUbGivesAll);
         r.Add("give: give-all never hands over RynthAi's own items, attuned or equipped ones", GiveAllSkipsProtected);
+        r.Add("give: an attuned quest item goes to an NPC by /ub give and /mt give alike, never to a player (R-20261211-200404-79de)", AttunedGoesToNpcOnly);
+        r.Add("give: /mt give skips RynthAi's own items as /ub give does and gives the first unprotected match", MtGiveSkipsProtected);
         r.Add("give: a running meta's give-all also keeps what the loot profile keeps; a typed one does not", GiveAllLootKeepOnlyForMeta);
         r.Add("give: give-all logs every stack it queues and caps one command at 500", GiveAllLogsAndCaps);
         r.Add("give: a delayed /ub give keeps the standing of the line that queued it", DelayedGiveKeepsStanding);
@@ -40,6 +43,7 @@ internal static class GiveTests
         r.Add("give: busy refusals re-send with no cap", BusyResendsUncapped);
         r.Add("give: a permanent refusal skips the stack at once and moves on", PermanentSkips);
         r.Add("give: item not found after a re-send counts as given", ItemNotFoundAfterResendCounts);
+        r.Add("give: 'You allow X to examine your Y' is an answer: no re-send, the next stack goes, counted apart", ExaminedIsAnAnswer);
         r.Add("give: the summary counts items, not stacks", SummaryCountsItems);
         r.Add("give: no answer at all re-sends once, then skips", NoAnswerSkips);
         r.Add("give: an unreadable stack count is no information, not a shrink", UnreadableStackIsNotAShrink);
@@ -57,6 +61,39 @@ internal static class GiveTests
         r.Add("give: /ub givea queues a give-all (0), so an unreadable count there sends the whole object", GiveAllQueuesWholeStack);
         r.Add("give: a target that stays busy for a minute is skipped and counted", BusyGivesUpAfterAMinute);
         r.Add("give: a no-answer re-send that could not go out still counts as a try", FailedResendCountsAsATry);
+        r.Add("give: a saved Give Interval of 150 (the old default) loads as 0; a tuned one is kept", OldGiveIntervalLoadsAsZero);
+        r.Add("give: with the interval at 0 each give goes on the tick the last was answered", ZeroIntervalNoGap);
+        r.Add("give profile: one actiontrygiveprofile call hands the NPC every matching stack (UB's ItemGiver); 1 while going, 0 when done", MetaProfileGivesAll);
+        r.Add("give profile: a stack the NPC never took is not offered again, so a meta looping until 0 ends", MetaProfileNotTakenNotOfferedAgain);
+        r.Add("give: a target that takes nothing for 3 stacks in a row ends the run (timed out), the rest not sent", RunTimesOutAfterThreeUntaken);
+    }
+
+    private static void OldGiveIntervalLoadsAsZero()
+    {
+        Check.Eq(new LegacyUiSettings().GiveQueueIntervalMs, 0, "new settings: 0");
+        Check.Eq(LegacyUiSettings.MigrateGiveQueueIntervalMs(150), 0, "saved 150 (the default until 2026-10-12) -> 0");
+        Check.Eq(LegacyUiSettings.MigrateGiveQueueIntervalMs(0), 0, "0 stays 0");
+        Check.Eq(LegacyUiSettings.MigrateGiveQueueIntervalMs(-5), 0, "nonsense -> 0");
+        Check.Eq(LegacyUiSettings.MigrateGiveQueueIntervalMs(200), 200, "a tuned value is kept");
+        Check.Eq(LegacyUiSettings.MigrateGiveQueueIntervalMs(9000), 2000, "clamped to the slider's 2000");
+        var old = System.Text.Json.JsonSerializer.Deserialize("{\"GiveQueueIntervalMs\":150}", RynthAiJsonContext.Default.LegacyUiSettings)!;
+        Check.Eq(old.GiveQueueIntervalMs, 150, "the old profile really carries 150");
+        Check.Eq(LegacyUiSettings.MigrateGiveQueueIntervalMs(old.GiveQueueIntervalMs), 0, "an old profile with 150 loads as 0");
+    }
+
+    private static void ZeroIntervalNoGap()
+    {
+        var w = new World();
+        w.S.GiveQueueIntervalMs = 0;
+        // The fake server answers every give at once. Run ticks the queue 20 times with the clock
+        // standing still: each answer is seen on the next tick and the next give leaves on that tick,
+        // so all three go with no time passing. With the old 150 ms floor only the first would.
+        w.Run("/ub give Mana Mote to Town Crier");
+        Check.Eq(FakeHost.Gives.Count, 3, "all three given, each as soon as the last was answered, no time passing");
+        var w2 = new World();
+        w2.S.GiveQueueIntervalMs = 150;
+        w2.Run("/ub give Mana Mote to Town Crier");
+        Check.Eq(FakeHost.Gives.Count, 1, "a 150 ms floor (the old default) holds the second give though the server answered");
     }
 
     private sealed class World
@@ -66,10 +103,21 @@ internal static class GiveTests
         /// <summary>The queue's fake millisecond clock.</summary>
         public long Now;
         public readonly WorldObjectCache Cache;
+        public readonly RynthCoreHost Host;
 
-        public World()
+        /// <param name="bitfields">Give the host GetObjectBitfield: the NPC reads 0 (not a
+        /// player, not attackable) and a second player, Friend, reads player.</param>
+        public World(bool bitfields = false)
         {
             FakeHost.Reset();
+            if (bitfields)
+            {
+                FakeHost.Names[Friend] = "Friend";
+                FakeHost.Positions[Friend] = (0x1048002Au, 102f, 100f, 0f);
+                FakeHost.ItemTypes[Friend] = 0x10;
+                FakeHost.Bitfields[Friend] = 0x8 | 0x10;   // player, attackable
+                FakeHost.Bitfields[Npc] = 0x0;
+            }
             FakeHost.SalvageCalls = true;   // MoveItemExternal + GetObjectWielderInfo (Wielded)
             FakeHost.GiveCalls = true;
             FakeHost.Names[Player] = "Giver";
@@ -87,9 +135,10 @@ internal static class GiveTests
                 FakeHost.ItemTypes[id] = 0x80;   // misc
             }
             FakeHost.Wielded[WornMote] = 0x8000;   // worn: never given
-            var host = FakeHost.Create(playerId: Player);
+            var host = Host = FakeHost.Create(playerId: Player);
             typeof(RynthPluginBase).GetMethod("Attach", Any)!.Invoke(P, new object[] { FakeHost.LastApi });
             var dash = (LegacyDashboardRenderer)RuntimeHelpers.GetUninitializedObject(typeof(LegacyDashboardRenderer));
+            typeof(LegacyDashboardRenderer).GetField("_profileLoaded", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(dash, true);   // a stand-in with its profile in memory
             typeof(LegacyDashboardRenderer).GetField("_settings", Any)!.SetValue(dash, S);
             Set("_dashboard", dash);
             Cache = new WorldObjectCache(host);
@@ -100,6 +149,7 @@ internal static class GiveTests
             Set("_loginComplete", true);
             Set("_giveClock", (Func<long>)(() => Now));
             foreach (uint id in new[] { Npc, Mote1, Mote2, Mote3, WornMote, Other }) Cache.OnCreateObject(id);
+            if (bitfields) Cache.OnCreateObject(Friend);
             Cache.Tick();
         }
 
@@ -147,6 +197,93 @@ internal static class GiveTests
         public bool ChatHas(string part) => FakeHost.Chat.Any(c => c.Contains(part, StringComparison.Ordinal));
 
         public uint[] GivenItems => FakeHost.Gives.Select(g => g.Item).ToArray();
+
+        /// <summary>A meta's expression engine wired to this plugin's give queue, as MetaManager wires it.</summary>
+        public RynthCore.Plugin.RynthAi.Meta.ExpressionEngine MetaEngine()
+        {
+            FakeHost.Bitfields[Npc] = 0x4;   // an NPC: not a player, not attackable (actiontrygiveprofile gives to NPCs only)
+            Cache.OnCreateObject(Npc);
+            Cache.Tick();
+            Directory.CreateDirectory(RynthCore.Plugin.RynthAi.Meta.ExpressionEngine.ItemGiverDir);
+            var p = new LootProfile { Name = "give all" };
+            p.Rules.Add(new LootRule { Name = "All", Action = LootAction.Keep });
+            p.Save(Path.Combine(RynthCore.Plugin.RynthAi.Meta.ExpressionEngine.ItemGiverDir, "giveall.json"));
+            var e = ExpressionTests.Engine(Host, playerId: Player);
+            e.SetObjectCache(Cache);
+            e.ProfileGive = P.StartMetaProfileGive;
+            return e;
+        }
+
+        /// <summary>
+        /// One tick, as the game has it after a give to an NPC: the server destroys the item it took, and
+        /// the client's delete takes it off the cache's pack list (the list actiontrygiveprofile reads).
+        /// </summary>
+        public void TickWithDeletes(long advanceMs = 0)
+        {
+            Tick(advanceMs);
+            foreach (var (item, owner) in FakeHost.Containers.ToArray())
+                if (owner == Npc && Cache[unchecked((int)item)] != null) Cache.OnDeleteObject(item);
+        }
+    }
+
+    // Backticks: an unquoted name with a space doesn't reach the action as one argument.
+    private const string ProfileGiveExpr = "actiontrygiveprofile[`giveall.json`,`Town Crier`]";
+
+    private static void MetaProfileGivesAll()
+    {
+        var w = new World();
+        w.AddStack(Carapace, "Olthoi Slayer Carapace", 3);
+        w.NpcTakesOnePerGive();
+        var e = w.MetaEngine();
+        Check.Eq(e.Evaluate(ProfileGiveExpr), "1", "the run starts");
+        w.TickWithDeletes();
+        int sent = FakeHost.Gives.Count;
+        Check.Eq(e.Evaluate(ProfileGiveExpr), "1", "called again mid-run: still going");
+        Check.Eq(FakeHost.Gives.Count, sent, "and that call sends nothing of its own");
+        for (int i = 0; i < 40; i++) w.TickWithDeletes();   // no more meta calls: the run carries on by itself
+        foreach (uint id in new[] { Mote1, Mote2, Mote3, Other })
+            Check.True(w.GivenItems.Contains(id), $"0x{id:X8} handed in");
+        Check.Eq(w.GivenItems.Count(id => id == Carapace), 3, "the stack fed to the NPC one per give until gone");
+        Check.False(w.GivenItems.Contains(WornMote), "worn gear stays on");
+        Check.True(FakeHost.Gives.All(g => g.Target == Npc), "all to the NPC");
+        Check.True(w.ChatHas("Give queue complete: 7 item(s) given"), "the run's summary");
+        Check.Eq(e.Evaluate(ProfileGiveExpr), "0", "nothing left: 0");
+    }
+
+    private static void MetaProfileNotTakenNotOfferedAgain()
+    {
+        var w = new World();
+        // The NPC never answers Mote2; everything else lands.
+        FakeHost.GiveHandler = (item, target, _) => { if (item != Mote2) FakeHost.Containers[item] = target; };
+        var e = w.MetaEngine();
+        int calls = 0;
+        // A meta that calls the action every pulse until it says 0.
+        while (calls < 100 && e.Evaluate(ProfileGiveExpr) == "1") { calls++; w.TickWithDeletes(1000); }
+        Check.True(calls < 100, "the loop ends");
+        Check.Eq(w.GivenItems.Count(id => id == Mote2), 2, "the untaken stack: two tries, never offered again");
+        foreach (uint id in new[] { Mote1, Mote3, Other })
+            Check.Eq(w.GivenItems.Count(g => g == id), 1, $"0x{id:X8} handed in once");
+        Check.True(w.ChatHas("1 stack(s) skipped"), "the summary counts the skip");
+    }
+
+    private static void RunTimesOutAfterThreeUntaken()
+    {
+        var w = new World();
+        FakeHost.GiveLands = false;   // the target never takes anything
+        foreach (uint id in new[] { Mote1, Mote2, Mote3, Other }) w.Call("EnqueueGive", id, Npc, 0);
+        for (int i = 0; i < 20; i++) w.Tick(3001);
+        Check.Eq(FakeHost.Gives.Count, 6, "three stacks, two tries each");
+        Check.False(w.GivenItems.Contains(Other), "the fourth is never sent");
+        Check.True(w.ChatHas("took nothing for 3 stacks in a row"), "and it says why it stopped");
+        Check.True(w.ChatHas("timed out with 1 stack(s) left"), "the summary says it timed out");
+
+        // One stack taken resets the count: untaken, taken, untaken, untaken runs to the end.
+        var w2 = new World();
+        FakeHost.GiveHandler = (item, target, _) => { if (item == Mote2) FakeHost.Containers[item] = target; };
+        foreach (uint id in new[] { Mote1, Mote2, Mote3, Other }) w2.Call("EnqueueGive", id, Npc, 0);
+        for (int i = 0; i < 20; i++) w2.Tick(3001);
+        Check.Eq(FakeHost.Gives.Count, 7, "every stack tried");
+        Check.False(w2.ChatHas("took nothing"), "no time-out");
     }
 
     private static void UbGivesAll()
@@ -206,12 +343,64 @@ internal static class GiveTests
         w2.Run("/ub give Mana Mote to Town Crier");
         Check.True(FakeHost.Gives.Count == 1 && FakeHost.Gives[0].Item == Mote3, "a monster rule's weapon and off hand stay");
 
-        // An attuned item can't be given, and isn't tried.
-        var w3 = new World();
+        // An attuned item can't go to a player, and isn't tried.
+        var w3 = new World(bitfields: true);
         foreach (uint id in new[] { Mote1, Mote2, Mote3 }) FakeHost.Ints[(id, 114u)] = 1;
-        w3.Run("/ub give Mana Mote to Town Crier");
-        Check.Eq(FakeHost.Gives.Count, 0, "attuned motes are not given");
+        w3.Run("/ub give Mana Mote to Friend");
+        Check.Eq(FakeHost.Gives.Count, 0, "attuned motes are not given to a player");
         Check.True(w3.ChatWith("Nothing to give") == 1, "and it says why nothing was queued");
+    }
+
+    // A public quest meta hands its attuned quest item to the NPC with /ub give: RynthAi said
+    // "every item ... is protected" while /mt give handed it over. Quests take attuned items;
+    // only a player can't receive one.
+    private static void AttunedGoesToNpcOnly()
+    {
+        foreach (bool bitfields in new[] { false, true })
+        {
+            string how = bitfields ? " (bitfield readable)" : " (no bitfield)";
+            var ub = new World(bitfields);
+            FakeHost.Ints[(Mote1, 114u)] = 1;
+            ub.Run("/ub give Mana Mote to Town Crier");
+            Check.Eq(FakeHost.Gives.Count, 3, "/ub give: the attuned mote goes to the NPC with the rest" + how);
+            Check.True(ub.GivenItems.Contains(Mote1), "the attuned one among them" + how);
+
+            var mt = new World(bitfields);
+            FakeHost.Ints[(Mote1, 114u)] = 1;
+            mt.Run("/mt give Mana Mote to Town Crier");
+            Check.Eq(FakeHost.Gives.Count, 1, "/mt give: one item to the NPC" + how);
+            Check.Eq(FakeHost.Gives[0].Item, Mote1, "the attuned first match" + how);
+        }
+
+        // To a player both refuse it, /mt give moving on to the next match.
+        var ubP = new World(bitfields: true);
+        FakeHost.Ints[(Mote1, 114u)] = 1;
+        ubP.Run("/ub give Mana Mote to Friend");
+        Check.False(ubP.GivenItems.Contains(Mote1), "/ub give: not the attuned one to a player");
+        Check.Eq(ubP.LogWith("skipped 0x80281101 'Mana Mote': attuned"), 1, "logged");
+
+        var mtP = new World(bitfields: true);
+        FakeHost.Ints[(Mote1, 114u)] = 1;
+        mtP.Run("/mt give Mana Mote to Friend");
+        Check.Eq(FakeHost.Gives.Count, 1, "/mt give: one item to the player");
+        Check.True(FakeHost.Gives[0].Item != Mote1 && FakeHost.Gives[0].Target == Friend, "the next match, not the attuned one");
+    }
+
+    private static void MtGiveSkipsProtected()
+    {
+        var w = new World();
+        w.S.ItemRules.Add(new ItemRule { Id = unchecked((int)Mote1), Name = "Mana Mote" });
+        w.Run("/mt give Mana Mote to Town Crier");
+        Check.Eq(FakeHost.Gives.Count, 1, "one item");
+        Check.True(FakeHost.Gives[0].Item != Mote1, "not the one on RynthAi's Weapons list");
+        Check.Eq(w.LogWith("skipped 0x80281101 'Mana Mote': on RynthAi's Weapons list"), 1, "the skip is logged");
+
+        var all = new World();
+        foreach (uint id in new[] { Mote1, Mote2, Mote3 })
+            all.S.ConsumableRules.Add(new ConsumableRule { Id = unchecked((int)id), Name = "Mana Mote" });
+        all.Run("/mt give Mana Mote to Town Crier");
+        Check.Eq(FakeHost.Gives.Count, 0, "every match protected: nothing goes");
+        Check.True(all.ChatWith("Nothing to give") == 1, "and it says why");
     }
 
     private static string KeepEverythingProfile()
@@ -405,6 +594,27 @@ internal static class GiveTests
         FakeHost.Containers[Mote2] = Npc;
         w.Tick();
         Check.True(w.ChatHas("1 item(s) given, 1 stack(s) skipped"), "summary: one given, one skipped with its reason");
+    }
+
+    // ACE's Refuse emote (an NPC that only looks at an item, e.g. to stamp a parchment) leaves the item with
+    // the player and says "You allow X to examine your Y." That was no answer: re-sent, then skipped.
+    private static void ExaminedIsAnAnswer()
+    {
+        var w = new World();
+        FakeHost.GiveLands = false;
+        w.Call("EnqueueGive", Mote1, Npc, 1);
+        w.Call("EnqueueGive", Mote2, Npc, 1);
+        w.Tick();
+        Check.Eq(FakeHost.Gives.Count, 1, "first stack out");
+        w.Chat("You allow Town Crier to examine your Mana Mote.");
+        w.Tick();
+        Check.Eq(FakeHost.Gives.Count, 2, "answered: the next stack goes on that same tick");
+        Check.Eq(FakeHost.Gives[1].Item, Mote2, "the second stack, not a re-send of the first");
+        w.Chat("You allow Town Crier to examine your Mana Mote.");
+        w.Tick();
+        w.Tick(3001);
+        Check.Eq(FakeHost.Gives.Count, 2, "no re-send after the confirm time");
+        Check.True(w.ChatHas("0 item(s) given, 2 examined and handed back, 0 stack(s) skipped"), "summary: examined, not given or skipped");
     }
 
     private static void ItemNotFoundAfterResendCounts()

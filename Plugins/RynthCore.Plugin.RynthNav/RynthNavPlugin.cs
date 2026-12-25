@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using DotRecast.Core.Numerics;
@@ -25,7 +26,7 @@ namespace RynthCore.Plugin.RynthNav;
 public sealed partial class RynthNavPlugin : RynthPluginBase
 {
     internal static readonly IntPtr NamePointer    = Marshal.StringToHGlobalAnsi("RynthNav");
-    internal const string PluginVersion = "0.6.7";
+    internal const string PluginVersion = "0.6.8";   // 0.6.8: the route maker (makeroute, makeloop, makepath, routeinfo, "RynthNav.Routes")
     internal static readonly IntPtr VersionPointer = Marshal.StringToHGlobalAnsi(PluginVersion);
 
     /// <summary>Lets PluginExports log through this plugin's host (the base Log is protected).</summary>
@@ -42,6 +43,14 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
     private const int MaxTiles = 256;
     private const int MaxCorridorTiles = 220;
     private const double ArrivalUnits = 7.0;
+    // The goto's own goal (the coords given, not a portal or a route leg's end) is stood on: within
+    // FinalArrivalUnits, run at with the tight servo from FinalApproachUnits out. A spot it can't get
+    // that close to (something standing on it) counts once within ArrivalUnits and no closer for
+    // CloseEnoughMs. Before 11-19 every leg ended 7 u out (a player: "it stops 1 yard or so before").
+    private const double FinalArrivalUnits = 2.5;
+    private const double FinalApproachUnits = 20.0;
+    private const long CloseEnoughMs = 2000;
+    private const double CornerLookaheadUnits = 6.0;  // a path corner is cut from this far out when the next is in plain view
     private const int PreviewMaxLandblocks = 3;   // preview only targets this many landblocks away (a <= 6x6 tile box)
     private const int BlindPushTicks = 45;        // ~1.5 s straight at the goal when the plan runs out short of it (crosses a seam)
     private const int NoProgressTicks = 30 * 30;  // ~30 s without getting ProgressUnits closer to the leg's goal = give up
@@ -104,14 +113,16 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
     private int _blindTicks;                  // ticks since the plan ran out (see BlindPushTicks)
     private int _legTicks, _bestTick;         // progress watchdog for the current leg
     private double _bestDist = double.MaxValue;
+    private double _nearBest = double.MaxValue;   // the closest yet within ArrivalUnits of the final goal...
+    private long _nearBestMs;                     // ...and when (CloseEnoughMs)
     private string _gotoName = "";            // what the goto is walking to (for its chat lines)
     private volatile bool _echoChat;          // the pending load/test/preview came from chat: answer there
 
     // Portal route execution (tick thread only).
     private List<PortalLink>? _portals;          // loaded lazily from NavData\portals.tsv
-    // OFF by default: goto walks straight to the coord (the original, working behavior).
-    // Portal routing is opt-in via "/rnav portals on" while we get it reliable.
-    private volatile bool _portalsEnabled = false;
+    // ON by default since 2026-11-19: Go and Route take portals, the Town Network and recalls when
+    // that is quicker. "/rnav portals off" (or the panel's switch) walks only; the choice is saved.
+    private volatile bool _portalsEnabled = true;
     private List<RouteStep>? _route;             // current planned legs (null = pure navmesh goto)
     private int _routeIdx;
     private bool _portalWait;                     // standing at a portal entrance, waiting for the teleport
@@ -136,16 +147,19 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
 
     public override int Initialize()
     {
+        _ = Reply;
         _status = "initialized";
         // Every use logged (Plugins/Shared/UseAudit.cs). No macro here: no door/corpse guard.
         RynthCore.Plugin.Shared.UseAudit.Reset("RynthNav", null);
         // The panel's switches survive reloads and relogs (rynthnav.json, next to navDataDir).
-        _portalsEnabled = NavDataConfig.ReadSwitch("portals", false);
+        _portalsEnabled = NavDataConfig.ReadSwitch("portals", true);
         _recallsEnabled = NavDataConfig.ReadSwitch("recalls", true);
         LoadAvoidSettings();
+        LoadInsideSettings();   // RynthNavPlugin.Inside.cs
+        LoadFollowSettings();   // RynthNavPlugin.Follow.cs
         LoadMarkerSettings();
         LoadMeshSettings();
-        Host.Log($"[RynthNav] Initialized v{PluginVersion} (tiled streaming + long-range goto + portal/recall routing + arrow + atlas). Panel: RynthNav. Tiles: {NavDataDir} ({NavConfig.Source})");
+        Host.Log($"[RynthNav] Initialized v{PluginVersion} (tiled streaming + long-range goto + portal/recall routing + arrow + atlas + route maker). Panel: RynthNav. Tiles: {NavDataDir} ({NavConfig.Source})");
         InitTravel();
         LoadGraph();
         LoadTownNet();
@@ -177,17 +191,18 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
         _hasPose = false; _lastSeenLb = 0;
         lock (_gate) { _status = "logged out"; _lastPath = ""; }
         lock (_moveGate) { _desiredRun = 0; _turnState = 0; _haltPending = true; }
-        _gotoActive = false;
+        _gotoActive = false; _paused = false;
         _route = null; _portalWait = false; _portalWaitTicks = 0; _wasPortaling = false; _settling = false;
         ResetHub();
         lock (_gotoGate) { _gotoPath = null; _gotoIdx = 0; }
         _badTiles.Clear();
         _tileRegions.Clear(); _tilePrints.Clear(); ResetCoarse();
-        _chatOut.Clear();
+        Reply.Clear();
         _goNote = "";
         HideMarkers("logged out");
         _meshView.Clear(); _meshDunLb = 0;
         _trip = null; _tripPath = null;
+        ResetPathApi();
         OnLogoutTravel();
     }
 
@@ -210,21 +225,22 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
         TickMarkers();
         TickMeshView();
         UpdateGoLine();
+        TickRouteJobs();
         FlushChat();
     }
 
     // Chat from the tick thread. The engine drops an off-thread WriteToChat that comes
     // within 100 ms of any other plugin's (RynthAi writes often), so a line said here is
     // queued and retried on later ticks until it goes through (one line per tick; a line
-    // that still can't be written after ~3 s is dropped so the queue never jams).
-    private readonly System.Collections.Concurrent.ConcurrentQueue<string> _chatOut = new();
-    private int _chatTries;
-    private void Say(string text) { if (_chatOut.Count < 64) _chatOut.Enqueue("[RynthNav] " + text); }
-    private void FlushChat()
-    {
-        if (!_chatOut.TryPeek(out string? line)) return;
-        if (Host.WriteToChat(line, 1) || ++_chatTries > 90) { _chatOut.TryDequeue(out _); _chatTries = 0; }
-    }
+    // that still can't be written after ~1.5 s goes to the log so the queue never jams).
+    // The queue is the shared one every plugin answers commands through (Plugins/Shared/CommandReply.cs).
+    private RynthCore.Plugin.Shared.CommandReply? _reply;
+    private RynthCore.Plugin.Shared.CommandReply Reply =>
+        _reply ??= new RynthCore.Plugin.Shared.CommandReply("[RynthNav]", (t, c) => Host.WriteToChat(t, c), t => Host.Log(t));
+    private void Say(string text) => Reply.Ok(text);
+    /// <summary>A command that didn't work: why, and the usage (the failure colour).</summary>
+    private void SayFail(string text) => Reply.Fail(text);
+    private void FlushChat() => Reply.Flush();
 
     private uint CurrentLandblock => (_cellId >> 16) & 0xFFFF;
 
@@ -282,7 +298,11 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
         lock (_gate) _status = _tileCount > 0 ? $"{_tileCount} tiles @ 0x{centerLb:X4}" : $"no tile for 0x{centerLb:X4} — bake it";
     }
 
-    // Feed the bake-ahead watcher: player landblock + goto-target landblock.
+    // Feed the bake-ahead watcher: player landblock + goto-target landblock. Written only when it
+    // changes (2026-11-02): every client rewrote it a few times a second, and Windows Defender scans
+    // each write.
+    private string _lastPosText = "";
+
     private void WritePosFile()
     {
         try
@@ -290,7 +310,10 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
             int pX = (int)((_cellId >> 24) & 0xFF), pY = (int)((_cellId >> 16) & 0xFF);
             int tX = pX, tY = pY;
             if (_gotoActive) { tX = (int)(_gotoTew / 192.0); tY = (int)(_gotoTns / 192.0); }
-            File.WriteAllText(Path.Combine(NavDataDir, "_player.txt"), $"{pX},{pY},{tX},{tY}");
+            string text = $"{pX},{pY},{tX},{tY}";
+            if (text == _lastPosText) return;
+            File.WriteAllText(Path.Combine(NavDataDir, "_player.txt"), text);
+            _lastPosText = text;
         }
         catch { }
     }
@@ -311,6 +334,26 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
             _loadedTiles.Remove(lb);
             OnTileUnloaded(lb);
         }
+    }
+
+    /// <summary>
+    /// The "RynthNav.Path" interface's tiles: the box from (sx, sy) to (gx, gy) plus a one-tile margin
+    /// (<see cref="NavPathQuery.TileBox"/>; <paramref name="shrinkMargin"/>: without the margin when that
+    /// alone fits). False when it's more than <paramref name="maxTiles"/>; else <see cref="_query"/> is
+    /// ready (made again when a tile was added).
+    /// </summary>
+    [System.Diagnostics.CodeAnalysis.MemberNotNullWhen(true, nameof(_query))]
+    private bool LoadPathBox(double sx, double sy, double gx, double gy, int maxTiles, bool shrinkMargin)
+    {
+        EnsureNavMesh();
+        if (!NavPathQuery.TileBox(sx, sy, gx, gy, maxTiles, shrinkMargin, out int minX, out int minY, out int maxX, out int maxY)) return false;
+        bool changed = false;
+        for (int x = minX; x <= maxX; x++)
+            for (int y = minY; y <= maxY; y++)
+                changed |= !_loadedTiles.Contains((uint)((x << 8) | y)) && EnsureTile((uint)((x << 8) | y));
+        if (changed || _query == null) _query = new DtNavMeshQuery(_navMesh!);
+        _tileCount = _loadedTiles.Count;
+        return true;
     }
 
     // Load every tile in the bounding box from player to target (the route corridor).
@@ -350,7 +393,7 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
         if (cancel)
         {
             if (_gotoActive) _goNote = "stopped";   // the panel's status line (the d-pad and Stop say nothing in chat)
-            _gotoActive = false; _route = null; _portalWait = false; if (_recallWait) EndRecall();
+            _gotoActive = false; _paused = false; _route = null; _portalWait = false; if (_recallWait) EndRecall();
             ResetHub();
             HideMarkers("cancelled");
         }
@@ -396,6 +439,7 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
 
         if (walk)
         {
+            _goJobId = 0;   // a goto of its own: no route maker go job's any more
             StartWalk(given.Length > 0 ? given : NavCoords.Fmt(tns, tew), "", tns, tew);
             return;
         }
@@ -438,7 +482,7 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
     {
         if (!_hasPose) { lock (_gate) _status = "no pose"; Note("goto: no player position yet"); return; }
         // A new goto (not the re-plan after "no route over land") may re-plan once again.
-        if (!landReplan) { _landReplanned = false; _enterPortal = enter.Length > 0 ? _nextEnterPortal : ""; _nextEnterPortal = ""; }
+        if (!landReplan) { _landReplanned = false; _tripReplans = 0; _enterPortal = enter.Length > 0 ? _nextEnterPortal : ""; _nextEnterPortal = ""; }
         // Whatever was running stops first: a refused goto must not leave the old one half-changed.
         if (_gotoActive) { _gotoActive = false; _route = null; _portalWait = false; ResetHub(); AutoRun.Stop(); HideMarkers("a new goto"); }
         double twx = NavCoords.WorldX(tew), twy = NavCoords.WorldY(tns);
@@ -449,6 +493,7 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
             return;
         }
         if (_recallWait) EndRecall();
+        _paused = false;
         _finalTew = twx; _finalTns = twy;
         _replanTick = 0;
         _portalWait = false; _portalWaitTicks = 0; _wasPortaling = false; _settling = false;
@@ -484,6 +529,7 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
             _route = plan.Steps; portalsUsed = plan.Teleports; est = plan.Est;
         }
         _routeRecalls = recalls;
+        _tripEst = est; _tripTimes = inHub ? PlanTimes() : _planTimes;   // the time left (RynthNavPlugin.TripTime.cs)
 
         _routeIdx = 0;
         // Into a dungeon (or through a portal): the last leg walks into its portal and waits for
@@ -491,7 +537,7 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
         _enterName = enter; _enterType = enterType;
         if (enter.Length > 0) _route = Entrance.EndingInPortal(_route, tns, tew, enter);
         _shownRoute = _route ?? new List<RouteStep> { new(tns, tew, false, false, "walk") };
-        _shownRouteFor = name; _shownRouteEst = est; _shownRouteLive = true; _routeVersion++;
+        _shownRouteFor = name; SetShownRouteGoal(tns, tew); _shownRouteEst = est; _shownRouteLive = true; _routeVersion++;
         SetSubGoalToCurrentLeg();
         if (_route != null && portalsUsed > 0) _arrow.SetRoute(_route, name, type, tns, tew);
         else _arrow.SetTarget(name, type, tns, tew);
@@ -528,7 +574,9 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
         _gotoActive = true;
         _gotoName = name; _gotoType = type;
         _walkHaveLast = false;
-        string via = (_route != null && portalsUsed > 0) ? $" via {portalsUsed} teleport(s), ~{est:F0}u" : "";
+        string eta = AboutTime(_tripTimes, est);
+        string via = (_route != null && portalsUsed > 0) ? $" via {portalsUsed} teleport(s), {(eta.Length > 0 ? eta + " " : "")}(~{est:F0}u)"
+            : eta.Length > 0 ? ", " + eta : "";
         lock (_gate) { _status = $"walking -> {NavCoords.Fmt(tns, tew)}{via}"; _lastPath = "planning…"; }
         Host.Log($"[RynthNav] goto {name} ({tns:F2},{tew:F2}){via}");
         string at = name == NavCoords.Fmt(tns, tew) ? name : $"{name} at {NavCoords.Fmt(tns, tew)}";
@@ -545,7 +593,8 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
         // #17) instead of mutating _gotoActive/_route/_portalWait directly —
         // those are tick-thread-owned state read non-atomically by
         // StepGoto/OnSubGoalReached.
-        lock (_reqGate) _reqCancel = true;
+        // While paused the d-pad moves you and the trip stays on the map; its Stop still ends the trip.
+        if (!_paused || cmd == 5) lock (_reqGate) _reqCancel = true;
         lock (_moveGate)
         {
             switch (cmd)
@@ -559,9 +608,15 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
         }
     }
 
+    private long _walkTickMs = long.MinValue / 2;   // the last tick that walked a goto
+
+    /// <summary>A goto is walking now (not paused, and ticked lately): RynthAi's own walking waits (PluginExports.GetWalkJson).</summary>
+    internal bool WalkingNow => _gotoActive && !_paused && NowMs - _walkTickMs < 5000;
+
     private void ApplyMovement()
     {
-        if (_gotoActive) { _wasGoto = true; StepGoto(); return; }
+        // Paused (RynthNavPlugin.Pause.cs): the trip stays, the walking stops, the d-pad works.
+        if (_gotoActive && !_paused) { _wasGoto = true; _walkTickMs = NowMs; StepGoto(); return; }
         if (_wasGoto)
         {
             _wasGoto = false;
@@ -643,27 +698,53 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
             return;
         }
         _walkHaveLast = true; _walkLastWx = _wx; _walkLastWy = _wy;
+        _clock.RunTick(NowMs, _wx, _wy, AutoRun.Running);   // run speed (RynthNavPlugin.TripTime.cs)
         RefreshAvoid(force: false);
 
         bool isPortalLeg = _route != null && _routeIdx < _route.Count && _route[_routeIdx].UsePortal;
-        double arrive = isPortalLeg ? PortalArriveUnits : ArrivalUnits;
+        // The goto's own goal: stood on, not stopped 7 u short of (FinalArrivalUnits).
+        bool finalLeg = !isPortalLeg && (_route == null || _routeIdx >= _route.Count - 1);
+        double endReach = finalLeg ? FinalArrivalUnits : ArrivalUnits;
+        double arrive = isPortalLeg ? PortalArriveUnits : endReach;
         double fdew = _gotoTew - _wx, fdns = _gotoTns - _wy;
         double toGoal = Math.Sqrt(fdew * fdew + fdns * fdns);
         // A /loc inside a building, a tree or on a steep slope has no walkable ground:
         // the path ends at the nearest walkable spot, which can be more than
         // ArrivalUnits from the typed point. Standing on that spot is arriving.
-        bool atMeshGoal = !isPortalLeg && _goalOnMesh &&
-            Math.Sqrt((_goalMeshEw - _wx) * (_goalMeshEw - _wx) + (_goalMeshNs - _wy) * (_goalMeshNs - _wy)) < ArrivalUnits;
+        double toMeshGoal = Math.Sqrt((_goalMeshEw - _wx) * (_goalMeshEw - _wx) + (_goalMeshNs - _wy) * (_goalMeshNs - _wy));
+        bool atMeshGoal = !isPortalLeg && _goalOnMesh && toMeshGoal < endReach;
+        // Close to the goal but no closer for CloseEnoughMs (an NPC, a chest or a tree on the spot): there.
+        if (finalLeg && !atMeshGoal)
+        {
+            double near = _goalOnMesh ? Math.Min(toGoal, toMeshGoal) : toGoal;
+            if (near < ArrivalUnits)
+            {
+                if (near < _nearBest - 0.3) { _nearBest = near; _nearBestMs = NowMs; }
+                else if (NowMs - _nearBestMs > CloseEnoughMs)
+                {
+                    Host.Log($"[RynthNav] goto: {near:F1}u from the goal and no closer for {CloseEnoughMs / 1000} s: arrived");
+                    atMeshGoal = true;
+                }
+            }
+        }
         // A portal is run into straight from PortalArriveUnits: only with nothing between, as far as
         // the navmesh shows. A portal round a corner (a wall within 14 u of it) is reached along
-        // the path first; it used to be run at through the wall, 12 s a try, five tries.
+        // the path first; it used to be run at through the wall, 12 s a try, five tries. So is one
+        // whose straight line passes another portal's circle (a housing cluster): the path bends
+        // round the others, the straight run left it for the portal too soon (R-20261206-135059-75f7).
         if (isPortalLeg && toGoal < arrive && toGoal > PortalContactUnits && !atMeshGoal)
         {
             bool pathLeft;
             lock (_gotoGate) pathLeft = _gotoPath != null && _gotoIdx < _gotoPath.Count;
-            if (pathLeft && !StraightOnMesh(_gotoTew, _gotoTns)) arrive = PortalContactUnits;
+            if (pathLeft && (_avoid.Crosses(_wx, _wy, _gotoTew, _gotoTns) || !StraightOnMesh(_gotoTew, _gotoTns)))
+                arrive = PortalContactUnits;
         }
-        if (toGoal < arrive || atMeshGoal)
+        // A portal down the cellar stairs is right under you from the street: arrived only on its floor.
+        // Close to one whose floor hasn't been looked for yet: plan once now, which looks (PortalFloorGoal).
+        if (isPortalLeg && toGoal < arrive && _legFloorReach == null && !double.IsNaN(_legSpotZ)
+            && (_legSpotIndoor || Math.Abs(_legSpotZ - _wz) > PortalLevelUnits))
+            Replan();
+        if ((toGoal < arrive || atMeshGoal) && !(isPortalLeg && PortalOnOtherLevel))
         {
             OnSubGoalReached();
             return;
@@ -711,16 +792,14 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
         lock (_gotoGate) { path = _gotoPath; idx = _gotoIdx; }
         if (path != null)
         {
-            while (idx < path.Count)
-            {
-                double ddew = path[idx].ew - _wx, ddns = path[idx].ns - _wy;
-                // A corner is reached close up (cornerReachMetres); only the path's end uses
-                // ArrivalUnits. 7 u for every corner turned early and cut across the inside of
-                // each one, into the building it was going round (10-01 20:15).
-                double reach = idx >= path.Count - 1 ? ArrivalUnits : _cornerReach;
-                if (Math.Sqrt(ddew * ddew + ddns * ddns) < reach) idx++;
-                else break;
-            }
+            // A corner is reached close up (cornerReachMetres); only the path's end uses
+            // ArrivalUnits. 7 u for every corner turned early and cut across the inside of
+            // each one, into the building it was going round (10-01 20:15). From
+            // CornerLookaheadUnits out, a corner is also passed once the next one can be walked to
+            // straight (the navmesh's raycast: the agent radius from every wall it knows, and out
+            // of the portal circles): the walk turns smoothly instead of overshooting each corner
+            // at run speed and turning back to it (11-01).
+            idx = PathFollow.Advance(path, idx, _wx, _wy, _cornerReach, endReach, CornerLookaheadUnits, WalkableStraight);
             lock (_gotoGate) _gotoIdx = idx;
         }
         if (path == null || idx >= path.Count)
@@ -755,7 +834,9 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
         // hub portals' circles, a wall beside), it held 234 deg into the wall while the path wanted
         // 301 and re-planned every 0.6 s (10-01 20:07, "just spazzing"). Steering is for the
         // blind push and the last steps onto a portal, where there is no path.
-        WalkDrive(desired);
+        // The last FinalApproachUnits to the goal: the tight servo (4 deg dead zone, stops to turn past
+        // 20), so the run lines up on a 2.5 u spot instead of passing beside it.
+        WalkDrive(desired, tight: finalLeg && toGoal < FinalApproachUnits);
     }
 
     // ── Portal routing ───────────────────────────────────────────────────────────
@@ -773,7 +854,9 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
         if (step.UsePortal)
         {
             _portalWait = true; _portalWaitTicks = 0; _wasPortaling = false;
+            _portalStepMs = NowMs;   // the trip clock: from here to the jump (RynthNavPlugin.TripTime.cs)
             _prePortalWx = _wx; _prePortalWy = _wy; _prePortalLb = CurrentLandblock;
+            ResetTeleportJump();
             BeginPortalAim();
             lock (_gate) _status = $"taking portal '{Trunc(step.Label)}'";
             Host.Log($"[RynthNav] at portal entrance '{step.Label}' lb=0x{_prePortalLb:X4} — approaching");
@@ -799,53 +882,71 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
             var s = _route[_routeIdx];
             _gotoTew = (s.Ew * 10.0 + 1019.5) * 24.0;
             _gotoTns = (s.Ns * 10.0 + 1019.5) * 24.0;
+            SetLegSpot(s);   // a portal: exactly where it stands, and its height (RynthNavPlugin.Ways.cs)
         }
-        else { _gotoTew = _finalTew; _gotoTns = _finalTns; }
+        else { _gotoTew = _finalTew; _gotoTns = _finalTns; SetLegSpot(default); }
         // New leg: fresh progress watchdog, and the old leg's walkable end no longer counts.
         ResetHub();
         ResetBlocked();
+        ResetTurn();
         _coarseHoldTicks = _graph != null ? CoarseHoldMaxTicks : 0;
         _nextAvoidMs = 0;
         _walkHaveLast = false;   // a new leg starts where the last step's teleport put us
         _goalOnMesh = false; _blindTicks = 0;
         _legTicks = 0; _bestTick = 0; _bestDist = double.MaxValue;
+        _nearBest = double.MaxValue; _nearBestMs = NowMs;
         ResetCoarse();
     }
 
     private void FinishGoto(string status)
     {
         if (_recallWait) EndRecall();
-        _gotoActive = false; _route = null; _portalWait = false;
+        _gotoActive = false; _paused = false; _route = null; _portalWait = false;
+        _tripEst = double.NaN; _portalStepMs = 0;
         ResetHub();
         _avoid.Clear(); _coarseHoldTicks = 0;
         ResetBlocked();
         AutoRun.Stop();
         lock (_gate) _status = status;
-        Host.Log($"[RynthNav] goto: {status}");
-        Say(status == "arrived" && _gotoName.Length > 0 ? $"goto: arrived at {_gotoName}" : $"goto: {status}");
+        _gotoEndStatus = status; _gotoEndSeq++;   // a route maker go job reads how it ended (RynthNavPlugin.RouteMaker.cs)
+        // Someone inside a dungeon (RynthNavPlugin.Inside.cs): where in it, and the walk there handed on.
+        string inside = TakeInsideTail(status);
+        Host.Log($"[RynthNav] goto: {status}{inside}");
+        Say((status == "arrived" && _gotoName.Length > 0 ? $"goto: arrived at {_gotoName}" : $"goto: {status}") + inside);
         _goNote = status == "arrived" && _gotoName.Length > 0 ? $"arrived at {_gotoName}" : status;
+        if (status == "arrived") _wayChosenMs = 0;   // there: the next trip there is planned afresh (RynthNavPlugin.Ways.cs)
         _enterName = ""; _enterType = "";
         HideMarkers(status == "arrived" ? "arrived" : "the goto ended");
     }
 
-    // At a portal entrance, waiting for the teleport. A portal ALWAYS changes the
-    // landblock, so a landblock change is the reliable trigger signal (the old
-    // distance check missed teleports). To avoid orbiting the entrance at run speed
-    // we approach to a small radius then settle and let the collision fire.
+    // At a portal entrance, waiting for the teleport: portal space ending, or a jump (TeleportJump: too far
+    // and too fast between two ticks to be running). A landblock change alone is not one: 15% of the
+    // portals stand within 14 u of a landblock line, and backing off to try again crossed it (11-18).
+    // To avoid orbiting the entrance at run speed we approach to a small radius then settle and let
+    // the collision fire.
     private void StepPortalWait()
     {
         bool portaling = Host.HasIsPortaling && Host.IsPortaling();
         if (portaling) _wasPortaling = true;
         bool lbChanged = CurrentLandblock != _prePortalLb;
         double moved = Math.Sqrt((_wx - _prePortalWx) * (_wx - _prePortalWx) + (_wy - _prePortalWy) * (_wy - _prePortalWy));
-        bool teleported = lbChanged || (_wasPortaling && !portaling) || moved > PortalJumpUnits;
+        bool jumped = TeleportJump(out double jump);
+        bool teleported = (_wasPortaling && !portaling) || moved > PortalJumpUnits || jumped;
+        if (!teleported && lbChanged && !_lbCrossSaid)
+        {
+            _lbCrossSaid = true;
+            Host.Log($"[RynthNav] at the portal: crossed into landblock 0x{CurrentLandblock:X4} ({moved:F0}u from where the try began): not a teleport");
+        }
 
         if (teleported)
         {
             AutoRun.Stop();
             _portalWait = false;
             _lastLandMs = NowMs;
-            Host.Log($"[RynthNav] teleport detected (lb 0x{_prePortalLb:X4}->0x{CurrentLandblock:X4}, moved {moved:F0}u) — next leg");
+            _lbCrossSaid = false;
+            ClockPortal();
+            Host.Log($"[RynthNav] teleport detected (lb 0x{_prePortalLb:X4}->0x{CurrentLandblock:X4}, moved {moved:F0}u{(jumped ? $", a {jump:F0}u jump" : "")}"
+                   + $"{(_wasPortaling ? ", portal space" : "")}) — next leg");
             RefreshTiles(CurrentLandblock); // stream the area we landed in
             if (_enterName.Length > 0 && _route != null && _routeIdx >= _route.Count - 1)
             {
@@ -881,14 +982,18 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
         }
         _cooldownSaid = false;
 
+        // Right over (or under) a portal on another level with no way to its floor: not for ever.
+        if (GiveUpOnOtherLevel(d)) return;
+
         _portalWaitTicks++;
         DriveIntoPortal(dew, dns, d);
     }
 
     private void EnsurePortalsLoaded()
     {
-        if (_portals != null) return;
+        if (_tsvPortals != null) return;
         var list = new List<PortalLink>();
+        int withRules = 0;
         try
         {
             string path = Path.Combine(NavDataDir, "portals.tsv");
@@ -896,23 +1001,23 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
             {
                 foreach (var line in File.ReadAllLines(path))
                 {
-                    if (string.IsNullOrWhiteSpace(line)) continue;
-                    var f = line.Split('\t');
-                    if (f.Length < 4) continue;
-                    if (!double.TryParse(f[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double sns)) continue;
-                    if (!double.TryParse(f[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double sew)) continue;
-                    if (!double.TryParse(f[2], NumberStyles.Float, CultureInfo.InvariantCulture, out double dns)) continue;
-                    if (!double.TryParse(f[3], NumberStyles.Float, CultureInfo.InvariantCulture, out double dew)) continue;
-                    string pname = f.Length > 4 ? f[4] : "";
-                    if (Entrance.IsDestroyed(pname)) continue;   // wrecks take you nowhere
-                    list.Add(new PortalLink(sns, sew, dns, dew, pname));
+                    // Who may use it (NavData from 11-19 on): minLevel, maxLevel, PortalBitmask. An older
+                    // portals.tsv has none: every portal is then planned as open to anyone, as before.
+                    if (!PortalLink.TryParseTsv(line, out PortalLink link, out bool rules)) continue;
+                    if (Entrance.IsDestroyed(link.Name)) continue;   // wrecks take you nowhere
+                    if (rules) withRules++;
+                    list.Add(link);
                 }
-                Host.Log($"[RynthNav] loaded {list.Count} portals from portals.tsv");
+                Host.Log($"[RynthNav] loaded {list.Count} portals from portals.tsv "
+                       + (withRules > 0 ? $"({list.Count(p => p.HasRules)} with use rules)"
+                                        : "(no use rules in it: an older NavData; a refusal is learned instead)"));
             }
             else Host.Log("[RynthNav] portals.tsv not found — portal routing off");
         }
         catch (Exception ex) { Host.Log($"[RynthNav] portals load failed: {ex.Message}"); }
-        _portals = list;
+        // The route planner's list: these, then this server's custom portals (RynthNavPlugin.CustomPortals.cs).
+        _tsvPortals = list; _routeLinksKey = "";
+        RefreshRoutePortals();
     }
 
     // Returns the leg list if portals or recalls beat walking, else null (pure navmesh goto).
@@ -920,19 +1025,30 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
     /// <summary>
     /// Plans a trip from where you stand (TravelPlan: the switches, a dungeon start, the land) and
     /// logs what it considered. Steps null = walk straight there; a refusal = there's no way, and why.
-    /// Tick thread.
+    /// <paramref name="portals"/>: use portals and recalls or not this once (null: the switch; the
+    /// route maker's plan op). Tick thread.
     /// </summary>
-    private TravelPlan.Result PlanRoute(string name, double goalNs, double goalEw, out List<RecallOption> recalls)
+    private TravelPlan.Result PlanRoute(string name, double goalNs, double goalEw, out List<RecallOption> recalls, bool? portals = null,
+        bool ignoreChoice = false)
     {
+        // The way chosen for this place (RynthNavPlugin.Ways.cs), unless asked for every way.
+        if (!ignoreChoice) ForgetWayChoice(goalNs, goalEw);
+        bool chosen = !ignoreChoice && SameWayTarget(goalNs, goalEw) && (_wayBans.Count > 0 || _wayWalk);
+        bool portalsOn = (portals ?? _portalsEnabled) && !(chosen && _wayWalk);
         double startNs = NavCoords.NsFromWorld(_wy), startEw = NavCoords.EwFromWorld(_wx);
         bool startOnMap = IsOnMap(_cellId);
         var recallNotes = new List<string>();
+        TripTimes times = PlanTimes();   // teleports costed by how long they take (RynthNavPlugin.TripTime.cs)
         recalls = _charKey.Length == 0 ? new List<RecallOption>() : RecallPlanner.Build(_atlas, _known, _memory, _charKey, recallNotes);
         if (_charKey.Length == 0) recallNotes.Add("not logged in yet");
         var hubNotes = new List<string>();
-        HubLinks? hub = _portalsEnabled ? CurrentHubLinks(hubNotes) : null;
+        Traveller who = ReadTraveller();
+        HubLinks? hub = portalsOn ? CurrentHubLinks(hubNotes, who) : null;
         if (hub != null && _preferAphus && _recallsEnabled) hub = ViaAphus(hub, recalls, hubNotes);
-        if (_portalsEnabled) EnsurePortalsLoaded();
+        if (portalsOn) EnsurePortalsLoaded();
+        var banNotes = new List<string>();
+        HashSet<string> bans = portalsOn ? PlanBans(who, banNotes) : new HashSet<string>(StringComparer.Ordinal);
+        if (chosen) bans.UnionWith(_wayBans);
         // Walks that can't be done over land (another landmass) are left out, so an island or the
         // far side of water is only reached by a portal, a recall or the Town Network.
         NavGraph? g = UsableGraph();
@@ -940,17 +1056,36 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
             : (ans, aew, bns, bew) => g.SameLand(NavGraph.LandblockAt(NavCoords.WorldX(aew), NavCoords.WorldY(ans)),
                                                  NavGraph.LandblockAt(NavCoords.WorldX(bew), NavCoords.WorldY(bns))) != false;
         bool? land = startOnMap && g != null ? g.SameLand(CurrentLandblock, NavGraph.LandblockAt(NavCoords.WorldX(goalEw), NavCoords.WorldY(goalNs))) : null;
+        // Walks costed on the route graph, not as straight lines (RealWalk.cs): a portal landing on the far
+        // side of a ridge isn't a short walk from the goal (11-19, Mountain Shortcut and the Olthoi tents).
+        RealWalk? real = g != null && portalsOn ? new RealWalk(g, NavDataDir, startNs, startEw, _wz) : null;
 
-        TravelPlan.Result r = TravelPlan.Plan(_portalsEnabled ? _portals : null, RecallPlanner.Links(recalls), hub,
-            _portalsEnabled, _recallsEnabled, startOnMap, startNs, startEw, goalNs, goalEw, canWalk, land, name);
+        TravelPlan.Result r = TravelPlan.Plan(portalsOn ? _portals : null, RecallPlanner.Links(recalls, times), hub,
+            portalsOn, _recallsEnabled, startOnMap, startNs, startEw, goalNs, goalEw, canWalk, land, name, bans, MaxWays,
+            real == null ? null : real.Cost, times, real == null ? null : real.BestPlanned);
+        if (chosen && (r.Refusal.Length > 0 || r.Options.Count == 0))
+        {
+            // The way chosen goes nowhere from here: the best way, and the choice forgotten.
+            Host.Log($"[RynthNav] plan {name}: {WayText()} has no way from here; planning the best way");
+            _wayBans = new HashSet<string>(StringComparer.Ordinal); _wayAvoids = new List<string>(); _wayWalk = false; _wayIdx = 0;
+            return PlanRoute(name, goalNs, goalEw, out recalls, portals);
+        }
+        if (!ignoreChoice) KeepWays(r, name, goalNs, goalEw, chosen);
 
-        Host.Log($"[RynthNav] plan {name}: {r.Basis}; {(_portalsEnabled ? $"{_portals?.Count ?? 0} portals" : "no portals")}, "
+        Host.Log($"[RynthNav] plan {name}: {r.Basis}; {(portalsOn ? $"{_portals?.Count ?? 0} portals" : "no portals")}, "
                + $"{recalls.Count} recall(s) ready" + (recalls.Count > 0 ? " (" + string.Join(", ", recalls.ConvertAll(o => o.Name)) + ")" : "")
-               + $", Town Network {(hub == null ? (_portalsEnabled ? "not loaded" : "unused") : $"{hub.Entries.Count} entries / {hub.Exits.Count} exits")}"
+               + $", Town Network {(hub == null ? (portalsOn ? "not loaded" : "unused") : $"{hub.Entries.Count} entries / {hub.Exits.Count} exits")}"
                + $", land check {(canWalk == null ? "off (no route graph)" : "on")}"
+               + (real == null ? "" : $", walks costed on the route graph {real.Costed} of {real.Asked} ({real.Ms:F0} ms{(double.IsNaN(real.BestMs) ? "" : $", {real.BestMs:F0} for the best way")})")
+               + $", a portal {times.PortalSeconds + times.SpaceSeconds:F1} s, running {times.RunSpeed:F1} u/s"
                + (startOnMap ? "" : $" (in landblock 0x{CurrentLandblock:X4})"));
         foreach (string n in recallNotes) Host.Log($"[RynthNav] plan: recall left out: {n}");
         foreach (string n in hubNotes) Host.Log($"[RynthNav] plan: {n}");
+        foreach (string n in banNotes) Host.Log($"[RynthNav] plan: {n}");
+        if (chosen) Host.Log($"[RynthNav] plan: the way chosen: {WayText()}");
+        if (r.Options.Count > 1)
+            Host.Log($"[RynthNav] plan: {r.Options.Count} ways: " + string.Join("; ", r.Options.Select((o, i) =>
+                $"{i + 1}. ~{o.Est:F0}u, {o.Teleports} teleport(s){(o.Avoids.Count > 0 ? " avoiding " + string.Join(", ", o.Avoids) : "")}")));
         Host.Log(r.Refusal.Length > 0
             ? $"[RynthNav] route to {name}: none: {r.Refusal}"
             : $"[RynthNav] route to {name}: {RouteLine(r.Steps, startNs, startEw, goalNs, goalEw, r.Est, land)}");
@@ -974,8 +1109,7 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
         // The ground we stand on first: the mesh keeps the agent radius (2 m) from walls, so close
         // up it's within that, at our height. Only then the wide search, which can pick ground on
         // the far side of a thin wall or a roof overhead, and the walk then runs into that wall.
-        _query.FindNearestPoly(startP, new RcVec3f(2.5f, 4, 2.5f), filter, out long sRef, out RcVec3f sPt, out _);
-        if (sRef == 0) _query.FindNearestPoly(startP, new RcVec3f(8, 64, 8), filter, out sRef, out sPt, out _);
+        long sRef = NavPathQuery.SnapStart(_query, startP, filter, out RcVec3f sPt);
         // A failed plan drops the old one: StepGoto must not keep following a stale path.
         if (sRef == 0) { lock (_gate) _status = "off navmesh"; lock (_gotoGate) _gotoPath = null; return; }
 
@@ -983,33 +1117,41 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
         bool loadedMore = false;
         var steer = CoarseSteer(sRef, sPt, ref loadedMore);
         if (loadedMore) _query = new DtNavMeshQuery(_navMesh!);
+        // The trip's own path (RynthNavPlugin.Follow.cs): a few yards along the walk the markers draw, so the
+        // walk keeps to it instead of finding its own way to the route graph's next crossing.
+        if (FollowSteer() is { } along) steer = along;
 
         // Prefer a DIRECT path to the actual target when its tile is loaded — one stable
         // corridor we follow steadily. Only fall back to the 500u line-probe leapfrog when
         // the target is too far to be loaded yet (that probe jitters and must stay a last resort).
         double aimEw = steer?.Ew ?? _gotoTew, aimNs = steer?.Ns ?? _gotoTns;
         _aimEw = aimEw; _aimNs = aimNs;
-        var targetP = steer is { } st ? new RcVec3f(st.Ew, st.Up, st.Ns) : new RcVec3f((float)_gotoTew, (float)_wz, (float)_gotoTns);
+        // The route's last stretch ends on the ground its search ended on: the spot itself, or the
+        // nearest ground a walk can end on when the spot is fenced in (NavCoarse.ProbeReachable).
+        // Planned to the spot itself, the nearest polygon is the fenced-in one again.
+        var targetP = steer is { } st ? new RcVec3f(st.Ew, st.Up, st.Ns)
+            : _coarse != null && !double.IsNaN(_coarse.GoalUp) ? new RcVec3f((float)_coarse.GoalEw, (float)_coarse.GoalUp, (float)_coarse.GoalNs)
+            : new RcVec3f((float)_gotoTew, (float)_wz, (float)_gotoTns);
         AvoidFilter avoid = WalkFilter();
         avoid.AllowA = sRef; avoid.AllowB = 0;
         // The goal is looked up WITHOUT the portal circles: the goal's polygon is always allowed
         // (AllowB below). Through the avoid filter, a big open-ground polygon that also reaches
         // another portal's circle hid the goal: 10-02 16:05, Lucy at the Lady Maila Estates Portal
         // in a cluster of housing portals: "no tile ahead", 74u short, on the collision-built tiles.
-        _query.FindNearestPoly(targetP, steer != null ? new RcVec3f(8, 32, 8) : new RcVec3f(12, 256, 12), filter, out long gRef, out RcVec3f gPt, out _);
+        long gRef; RcVec3f gPt;
+        // A portal in a cellar or a tunnel below the street: its own floor, when the walk reaches it (RynthNavPlugin.Ways.cs).
+        if (steer != null || !PortalFloorGoal(sRef, sPt, filter, out gRef, out gPt))
+            _query.FindNearestPoly(targetP, steer != null ? new RcVec3f(8, 32, 8) : new RcVec3f(12, 256, 12), filter, out gRef, out gPt, out _);
         bool direct = gRef != 0 && steer == null;
         if (gRef == 0) gRef = FindGoalToward(aimEw, aimNs, out gPt);
         if (gRef == 0) { lock (_gate) _status = "no tile ahead — bake the route"; lock (_gotoGate) _gotoPath = null; return; }
 
-        Span<long> p = new long[512];
+        Span<long> p = new long[NavPathQuery.MaxPolys];
         avoid.AllowB = gRef;
-        _query.FindPath(sRef, gRef, sPt, gPt, avoid, p, out int pc, 512);
-        if ((pc == 0 || p[pc - 1] != gRef) && _avoid.Count > 0)
-        {
-            // No way round the portals to there: plan as before; steering still keeps out of them.
-            _query.FindPath(sRef, gRef, sPt, gPt, filter, p, out pc, 512);
-            if (!_avoidFallbackSaid) { _avoidFallbackSaid = true; Host.Log("[RynthNav] avoid: no path round the portals here; steering round them instead"); }
-        }
+        // No way round the portals to there: planned as before; steering still keeps out of them.
+        int pc = NavPathQuery.Corridor(_query, sRef, gRef, sPt, gPt, avoid, filter, _avoid.Count > 0, p, out bool fellBack, out _, out bool plainTaken);
+        if (fellBack && !_avoidFallbackSaid) { _avoidFallbackSaid = true; Host.Log("[RynthNav] avoid: no path round the portals here; steering round them instead"); }
+        if (plainTaken && !_avoidPlainSaid) { _avoidPlainSaid = true; Host.Log("[RynthNav] avoid: the way round the portals went far round; the plain path, clear of them all, is taken"); }
         Span<DtStraightPath> sp = new DtStraightPath[512];
         _query.FindStraightPath(sPt, gPt, p[..pc], pc, sp, out int spc, 512, 0);
         if (spc < 2) { lock (_gate) _status = "no path"; lock (_gotoGate) _gotoPath = null; return; }
@@ -1021,49 +1163,17 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
         var wps = new List<(double, double)>(spc);
         for (int i = 0; i < spc; i++) wps.Add((sp[i].pos.X, sp[i].pos.Z));
         // Round any portal the path still crosses (big open-ground polygons let it cut straight over one).
+        // Every mesh test at our own height (the walker plans from where it stands).
+        float wz = (float)_wz;
         if (_avoid.Count > 0)
         {
-            var q = _query;
-            float wz = (float)_wz;
             int before = wps.Count;
-            // On the mesh = inside a polygon (the nearest point on the mesh is the point itself),
-            // not merely near one; a leg is on the mesh when every metre of it is.
-            bool OnMesh(double x, double y)
-            {
-                q.FindNearestPoly(new RcVec3f((float)x, wz, (float)y), new RcVec3f(0.5f, 24, 0.5f), filter, out long r, out RcVec3f np, out _);
-                return r != 0 && Math.Abs(np.X - x) < 0.05 && Math.Abs(np.Z - y) < 0.05;
-            }
-            bool LegOnMesh(double ax, double ay, double bx, double by)
-            {
-                double len = Math.Sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay));
-                int n = Math.Max(1, (int)Math.Ceiling(len));
-                for (int k = 1; k < n; k++)
-                    if (!OnMesh(ax + (bx - ax) * k / n, ay + (by - ay) * k / n)) return false;
-                return true;
-            }
-            wps = _avoid.Bend(wps, OnMesh, 12, LegOnMesh);
+            wps = NavPathQuery.BendRoundPortals(_query, _avoid, wps, filter, (_, _) => wz);
             if (wps.Count != before) Host.Log($"[RynthNav] avoid: path bent round {wps.Count - before} portal(s)");
         }
         // Walls: each corner the path turns round sits on the mesh's edge (the agent radius from a
         // building); push it out along the turn's outside bisector where the ground is walkable.
-        if (_avoidWalls && _wallClearance > 0 && wps.Count > 2)
-        {
-            var q2 = _query;
-            for (int i = 1; i < wps.Count - 1; i++)
-            {
-                var (px, py) = wps[i]; var (ax, ay) = wps[i - 1]; var (bx, by) = wps[i + 1];
-                double ux = ax - px, uy = ay - py, ul = Math.Sqrt(ux * ux + uy * uy);
-                double vx = bx - px, vy = by - py, vl = Math.Sqrt(vx * vx + vy * vy);
-                if (ul < 0.5 || vl < 0.5) continue;
-                double ox = -(ux / ul + vx / vl), oy = -(uy / ul + vy / vl), ol = Math.Sqrt(ox * ox + oy * oy);
-                if (ol < 0.05) continue;                   // straight on: no corner to clear
-                double nx = px + ox / ol * _wallClearance, ny = py + oy / ol * _wallClearance;
-                // Only onto walkable ground itself (inside a polygon), not merely near it: near it,
-                // the moved corner could sit closer to the wall than the body is wide.
-                q2.FindNearestPoly(new RcVec3f((float)nx, (float)_wz, (float)ny), new RcVec3f(0.3f, 24, 0.3f), filter, out long rr, out RcVec3f rp, out _);
-                if (rr != 0 && Math.Abs(rp.X - nx) < 0.05 && Math.Abs(rp.Z - ny) < 0.05) wps[i] = (nx, ny);
-            }
-        }
+        if (_avoidWalls) NavPathQuery.PushFromWalls(_query, wps, _wallClearance, filter, (_, _) => wz);
         lock (_gotoGate) { _gotoPath = wps; _gotoIdx = 0; }
         int rem = (int)Math.Sqrt((_gotoTew - _wx) * (_gotoTew - _wx) + (_gotoTns - _wy) * (_gotoTns - _wy));
         string via = _coarse != null && _coarse.Count > 0 ? $", route {_coarse.Crossed}/{_coarse.Count}" : "";
@@ -1074,8 +1184,7 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
     // Called by another plugin from its OnTick: the same pump thread as our OnTick, so
     // the navmesh is touched on the tick thread only. Loads the tiles covering start and
     // goal (plus a one-tile margin) and plans on the same query object goto uses.
-    private const int InterfaceMaxTiles = 25;          // at most a 5x5 block of tiles per call
-    private const double InterfaceGoalSlackUnits = 6.0; // a path ending farther than this from the goal is partial
+    // Version 2 (FindPathEx, Raycast): RynthNavPlugin.PathApi.cs.
 
     internal unsafe int InterfaceFindPath(double sx, double sy, double sz, double gx, double gy, double gz,
                                           double* points, int maxPoints, int* count)
@@ -1087,18 +1196,7 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
             return Shared.RynthNavPathApiV1.ResultNoPath;
 
         // Tiles for both ends and everything between (plus a margin), capped.
-        EnsureNavMesh();
-        int sLbX = (int)(sx / 192.0), sLbY = (int)(sy / 192.0);
-        int gLbX = (int)(gx / 192.0), gLbY = (int)(gy / 192.0);
-        int minX = Math.Max(0, Math.Min(sLbX, gLbX) - 1), maxX = Math.Min(255, Math.Max(sLbX, gLbX) + 1);
-        int minY = Math.Max(0, Math.Min(sLbY, gLbY) - 1), maxY = Math.Min(255, Math.Max(sLbY, gLbY) + 1);
-        if ((maxX - minX + 1) * (maxY - minY + 1) > InterfaceMaxTiles) return Shared.RynthNavPathApiV1.ResultNoPath;
-        bool changed = false;
-        for (int x = minX; x <= maxX; x++)
-            for (int y = minY; y <= maxY; y++)
-                changed |= !_loadedTiles.Contains((uint)((x << 8) | y)) && EnsureTile((uint)((x << 8) | y));
-        if (changed || _query == null) _query = new DtNavMeshQuery(_navMesh!);
-        _tileCount = _loadedTiles.Count;
+        if (!LoadPathBox(sx, sy, gx, gy, NavPathQuery.DefaultMaxTiles, shrinkMargin: false)) return Shared.RynthNavPathApiV1.ResultNoPath;
 
         var filter = new DtQueryDefaultFilter();
         var startP = new RcVec3f((float)sx, (float)sz, (float)sy);
@@ -1119,7 +1217,7 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
 
         var last = sp[spc - 1].pos;
         double slackE = last.X - gPt.X, slackN = last.Z - gPt.Z;
-        if (Math.Sqrt(slackE * slackE + slackN * slackN) > InterfaceGoalSlackUnits) return Shared.RynthNavPathApiV1.ResultNoPath;
+        if (Math.Sqrt(slackE * slackE + slackN * slackN) > NavPathQuery.GoalSlackUnits) return Shared.RynthNavPathApiV1.ResultNoPath;
 
         for (int i = 0; i < spc; i++)
         {
@@ -1234,6 +1332,7 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
         sb.Append("\"runState\":").Append(_appliedRun).Append(',');
         sb.Append("\"turnState\":").Append(_appliedTurn).Append(',');
         sb.Append("\"goto\":").Append(_gotoActive ? 1 : 0).Append(',');
+        sb.Append("\"paused\":").Append(_gotoActive && _paused ? 1 : 0).Append(',');
         sb.Append("\"status\":\"").Append(Esc(status)).Append("\",");
         sb.Append("\"lastPath\":\"").Append(Esc(lastPath)).Append('"');
         string travel;

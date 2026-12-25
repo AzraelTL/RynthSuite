@@ -46,7 +46,7 @@ internal sealed class VoidDot
 internal sealed class VoidTracker
 {
     private static readonly Regex YouCast = new(@"^You cast (.+?) on (.+?)(?:,.*)?$", RegexOptions.CultureInvariant);
-    private static readonly Regex PeriodicNether = new(@"^You scar (.+?) for (\d+) points of periodic nether damage", RegexOptions.CultureInvariant);
+    private static readonly Regex PeriodicNether = new(@"^You scar (.+?) for (\d[\d,.]*[KMBT]?) points of periodic nether damage", RegexOptions.CultureInvariant);
 
     private readonly List<VoidDot> _dots = new();
     private Dictionary<string, (uint Id, VoidFamily Family)>? _byName;

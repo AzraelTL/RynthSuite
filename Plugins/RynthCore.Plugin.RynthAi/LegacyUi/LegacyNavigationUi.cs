@@ -14,6 +14,11 @@ internal sealed class LegacyNavigationUi
 
     public Action? OnSettingsChanged;
 
+    /// <summary>Starts the Dungeon Patrol here (set by the plugin; run on the plugin tick).</summary>
+    public Action? StartPatrol;
+    /// <summary>The Stop Navigation button was pressed (the player's own nav off: it ends the outdoor hunt too).</summary>
+    public Action? PlayerTurnedNavOff;
+
     private readonly string[] _routeTypes = { "Once", "Circular", "Linear", "Follow" };
     private readonly string[] _addModes = { "End", "Above", "Below" };
     private int _addModeIdx = 0;
@@ -45,6 +50,15 @@ internal sealed class LegacyNavigationUi
             SafeImGui.TextColored(statusColor, _settings.NavStatusLine);
         }
 
+        // Held in a dungeon by a route with nothing here (a landscape route, another dungeon's):
+        // the way to run here is the Dungeon Patrol, offered right under the status (2026-11-01).
+        if (_settings.NavAreaHoldOffersPatrol && StartPatrol != null)
+        {
+            if (ImGui.Button("Patrol this dungeon##navAreaPatrol", new Vector2(-1, 24)))
+                StartPatrol();
+            SafeImGui.SetItemTooltip("The loaded route has no waypoint in this dungeon. Builds the Dungeon Patrol here and runs it (the same as the Patrol button).");
+        }
+
         ImGui.Spacing();
         bool navActive = _settings.IsMacroRunning && _settings.EnableNavigation;
         if (navActive)
@@ -53,7 +67,10 @@ internal sealed class LegacyNavigationUi
             ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.70f, 0.15f, 0.15f, 1f));
             ImGui.PushStyleColor(ImGuiCol.ButtonActive,  new Vector4(0.35f, 0.08f, 0.08f, 1f));
             if (ImGui.Button("Stop Navigation", new Vector2(-1, 28)))
+            {
                 _settings.EnableNavigation = false;
+                PlayerTurnedNavOff?.Invoke();
+            }
             ImGui.PopStyleColor(3);
         }
         else
@@ -63,7 +80,8 @@ internal sealed class LegacyNavigationUi
             ImGui.PushStyleColor(ImGuiCol.ButtonActive,  new Vector4(0.08f, 0.28f, 0.08f, 1f));
             if (ImGui.Button("Start Navigation", new Vector2(-1, 28)))
             {
-                _settings.IsMacroRunning  = true;
+                _settings.RearmFinishedNavRoute();   // a finished Once route runs again
+                _settings.SetMacroRunning(true, "the Start Navigation button");
                 _settings.EnableNavigation = true;
                 if (_settings.BotAction != "Navigating")
                     _settings.BotAction = "Default";

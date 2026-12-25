@@ -17,6 +17,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
 using RynthCore.Plugin.RynthNet.Transport;
+using RynthCore.Plugin.Shared;
 using RynthCore.PluginCore;
 
 namespace RynthCore.Plugin.RynthNet;
@@ -58,6 +59,7 @@ public sealed partial class RynthNetPlugin : RynthPluginBase
 
     public override int Initialize()
     {
+        _ = Reply;
         // The Characters window draws with ImGui.NET bound to the engine's cimgui, in the engine's look.
         RynthCore.Plugin.Shared.ImGuiNativeBinding.Ensure(msg => Host.Log("[RynthNet] " + msg));
         RynthCore.Plugin.Shared.RynthUi.RynthUi.Init(Host);
@@ -153,6 +155,7 @@ public sealed partial class RynthNetPlugin : RynthPluginBase
 
     public override void OnTick()
     {
+        Reply.Flush();
         NetNode? node = _node;
         if (node == null) return;
         long now = NetNode.NowMs;
@@ -178,13 +181,14 @@ public sealed partial class RynthNetPlugin : RynthPluginBase
 
         for (int i = 0; i < 64 && node.TryDequeueEvent(out NetEvent e); i++)
             HandleEvent(node, e, now);
+        FlushJoins(now);
 
         for (int i = 0; i < 16 && _localCommands.TryDequeue(out var queued); i++)
         {
             // A typed /ub bc: RynthAi, when loaded, saw the same line and forwards its own copy.
             if (queued.TypedUb && RynthAiLoaded()) continue;
             try { HandleLocal(node, queued.Line); }
-            catch (Exception ex) { ChatLine($"'{queued.Line}' failed: {ex.Message}"); }
+            catch (Exception ex) { ChatFail($"'{queued.Line}' failed: {ex.Message}"); }
         }
 
         RunScheduled(now);
@@ -227,6 +231,7 @@ public sealed partial class RynthNetPlugin : RynthPluginBase
         bool wasLoggedIn = _loggedIn;
         _loggedIn = true;
         PushIdentity();
+        SyncCharactersView();
         if (!wasLoggedIn) _nextStatusMs = 0;
     }
 
@@ -250,18 +255,29 @@ public sealed partial class RynthNetPlugin : RynthPluginBase
         });
     }
 
-    private void ChatLine(string text)
+    // Chat lines wait in the shared reply queue (Plugins/Shared/CommandReply.cs): the host drops a line
+    // within 100 ms of another plugin's, so /rn help's and /rn list's later lines used to go missing.
+    private CommandReply? _reply;
+    private CommandReply Reply => _reply ??= new CommandReply("[RynthNet]",
+        (t, c) => Host.HasWriteToChat ? Host.WriteToChat(t, c) : LogInstead(t), t => Host.Log(t));
+
+    private bool LogInstead(string line)
     {
-        if (Host.HasWriteToChat) Host.WriteToChat("[RynthNet] " + text, 1);
-        else Host.Log("[RynthNet] " + text);
+        Host.Log(line);
+        return true;
     }
+
+    private void ChatLine(string text) => Reply.Ok(text);
+
+    /// <summary>A command that didn't work: why, and the usage (the failure colour).</summary>
+    private void ChatFail(string text) => Reply.Fail(text);
 
     /// <summary>Applies one change to the shared settings file (merged with the other clients'), then pushes tags.</summary>
     private bool UpdateSettings(Action<RynthNetSettings> change)
     {
         if (!RynthNetSettings.Update(change, out RynthNetSettings current, out string? error))
         {
-            ChatLine("couldn't save settings: " + error);
+            ChatFail("couldn't save settings: " + error);
             return false;
         }
         _settings = current;
@@ -279,9 +295,33 @@ public sealed partial class RynthNetPlugin : RynthPluginBase
         _settings = RynthNetSettings.Load(out string? error);
         if (error != null) Host.Log("[RynthNet] " + error);
         PushIdentity();
+        SyncCharactersView();   // the file edited by hand: its view too
     }
 
     // ── Network events ──────────────────────────────────────────────────────
+
+    /// <summary>A client's "connected" line waits this long, so a link that drops at once says nothing.</summary>
+    internal const long JoinSayDelayMs = 3000;
+    private readonly Dictionary<string, long> _joinsToSay = new();   // node id -> when it joined (not said yet)
+    private readonly HashSet<string> _saidJoined = new();             // node ids whose "connected" was said
+
+    /// <summary>Every tick: says "X connected." for each client whose link has held JoinSayDelayMs.</summary>
+    private void FlushJoins(long now)
+    {
+        if (_joinsToSay.Count == 0) return;
+        List<string>? done = null;
+        foreach (var kv in _joinsToSay)
+        {
+            if (now - kv.Value < JoinSayDelayMs) continue;
+            (done ??= new List<string>()).Add(kv.Key);
+            if (_loggedIn && _peerNames.TryGetValue(kv.Key, out string? name) && name.Length > 0)
+            {
+                ChatLine($"{name} connected.");
+                _saidJoined.Add(kv.Key);
+            }
+        }
+        if (done != null) foreach (string id in done) _joinsToSay.Remove(id);
+    }
 
     private void HandleEvent(NetNode node, NetEvent e, long now)
     {
@@ -289,7 +329,7 @@ public sealed partial class RynthNetPlugin : RynthPluginBase
         {
             case NetEventKind.PeerJoined:
                 _peerNames[e.NodeId] = e.From;
-                if (_loggedIn && e.From.Length > 0) ChatLine($"{e.From} connected.");
+                if (_loggedIn && e.From.Length > 0) _joinsToSay[e.NodeId] = now;   // said once it has held (FlushJoins)
                 break;
             case NetEventKind.PeerUpdated:
             {
@@ -299,13 +339,18 @@ public sealed partial class RynthNetPlugin : RynthPluginBase
                 if (before == e.From) break;
                 _peerNames[e.NodeId] = e.From;
                 if (!_loggedIn) break;
-                if (before.Length == 0) ChatLine($"{e.From} connected.");
-                else if (e.From.Length == 0) ChatLine($"{before} logged out.");
+                if (before.Length == 0) _joinsToSay[e.NodeId] = now;
+                else if (!_saidJoined.Contains(e.NodeId)) _joinsToSay[e.NodeId] = now;   // not said yet: said under the new name
+                else if (e.From.Length == 0) { ChatLine($"{before} logged out."); _saidJoined.Remove(e.NodeId); }
                 else ChatLine($"{before} is now {e.From}.");
                 break;
             }
             case NetEventKind.PeerLeft:
-                if (_loggedIn && e.From.Length > 0) ChatLine($"{e.From} disconnected ({e.Text}).");
+                // Only a client whose "connected" was said is said to go: a link that dropped within
+                // JoinSayDelayMs said nothing either way (R-20261122-193027-b795: a connect and a disconnect
+                // line every second while muling).
+                _joinsToSay.Remove(e.NodeId);
+                if (_saidJoined.Remove(e.NodeId) && _loggedIn && e.From.Length > 0) ChatLine($"{e.From} disconnected ({e.Text}).");
                 _peerNames.Remove(e.NodeId);
                 _rate.Remove(e.NodeId);
                 break;
@@ -316,7 +361,7 @@ public sealed partial class RynthNetPlugin : RynthPluginBase
                 if (!e.Ok)
                 {
                     string what = _sent.TryGetValue(e.Id, out string? t) ? $"'{t}'" : "the command";
-                    ChatLine($"{e.From} didn't run {what}: {e.Text}");
+                    ChatFail($"{e.From} didn't run {what}: {e.Text}");
                 }
                 break;
             case NetEventKind.Data:
@@ -373,7 +418,7 @@ public sealed partial class RynthNetPlugin : RynthPluginBase
         }
         if (!Host.HasInvokeChatParser)
         {
-            ChatLine("this engine can't run chat commands for plugins (no InvokeChatParser).");
+            ChatFail("this engine can't run chat commands for plugins (no InvokeChatParser).");
             return;
         }
         // Same as typing it: plugins (/ra, /ub, /lua...) get it first, then AC.
@@ -391,11 +436,11 @@ public sealed partial class RynthNetPlugin : RynthPluginBase
     {
         NetNode? node = _node;
         command = (command ?? "").Trim();
-        if (command.Length == 0) { if (!quiet) ChatLine("no command given."); return null; }
-        if (command.Length > Wire.MaxText) { if (!quiet) ChatLine($"command too long (max {Wire.MaxText})."); return null; }
+        if (command.Length == 0) { if (!quiet) ChatFail("no command given."); return null; }
+        if (command.Length > Wire.MaxText) { if (!quiet) ChatFail($"command too long (max {Wire.MaxText})."); return null; }
         if (CommandPolicy.Rebroadcasts(command))
         {
-            if (!quiet) ChatLine("a broadcast can't contain another broadcast (/rn, /ub bc, /ub bct).");
+            if (!quiet) ChatFail("a broadcast can't contain another broadcast (/rn, /ub bc, /ub bct).");
             return null;
         }
         delayMs = Math.Clamp(delayMs, 0, 600_000);

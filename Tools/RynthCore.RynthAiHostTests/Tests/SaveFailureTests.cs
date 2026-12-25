@@ -91,6 +91,7 @@ internal static class SaveFailureTests
         finally { File.SetAttributes(ro, FileAttributes.Normal); }
         Check.Eq(DataWriteGuard.Classify(Io(unchecked((int)0x80070020)), null), WriteFailureKind.InUse, "sharing violation");
         Check.Eq(DataWriteGuard.Classify(Io(unchecked((int)0x80070021)), null), WriteFailureKind.InUse, "lock violation");
+        Check.Eq(DataWriteGuard.Classify(Io(unchecked((int)0x80070497)), null), WriteFailureKind.InUse, "File.Replace: unable to remove the file to be replaced");
         Check.Eq(DataWriteGuard.Classify(Io(unchecked((int)0x80070070)), null), WriteFailureKind.DiskFull, "disk full");
         Check.Eq(DataWriteGuard.Classify(Io(unchecked((int)0x8007016A)), null), WriteFailureKind.CloudProvider, "OneDrive not running");
         Check.Eq(DataWriteGuard.Classify(Io(unchecked((int)0x80070005)), null), WriteFailureKind.AccessDenied, "E_ACCESSDENIED as IOException");

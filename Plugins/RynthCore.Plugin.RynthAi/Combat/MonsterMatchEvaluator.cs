@@ -7,7 +7,7 @@ namespace RynthCore.Plugin.RynthAi.Combat;
 /// Evaluates vTank-compatible monster match expressions against a target.
 /// Syntax: range>5 && species==drudge
 /// Variables: true, false, name, species, typeid, maxhp, range, hasshield, metastate
-/// Operators (by precedence low→high): || && == != &lt; > &lt;= >= # + - * / %
+/// Operators (by precedence low→high): || && == != &lt; > &lt;= >= # + - * / % (a single = is ==)
 /// Grouping with ( ).
 /// </summary>
 internal sealed class MonsterMatchEvaluator
@@ -19,10 +19,14 @@ internal sealed class MonsterMatchEvaluator
     private WorldObject? _target;
     private string _metaState = "Default";
 
-    public MonsterMatchEvaluator(WorldObjectCache cache, uint playerId)
+    // The monster's creature type (CombatManager.CreatureTypeOf: wcid table, creature profile, appraisal).
+    private readonly Func<WorldObject, int>? _creatureTypeOf;
+
+    public MonsterMatchEvaluator(WorldObjectCache cache, uint playerId, Func<WorldObject, int>? creatureTypeOf = null)
     {
         _cache = cache;
         _playerId = playerId;
+        _creatureTypeOf = creatureTypeOf;
     }
 
     public bool Evaluate(string expression, WorldObject target, string metaState)
@@ -79,6 +83,9 @@ internal sealed class MonsterMatchEvaluator
         else if (TryConsumeOp(s, ref pos, "#"))  op = "#";
         else if (TryConsumeChar(s, ref pos, '>')) op = ">";
         else if (TryConsumeChar(s, ref pos, '<')) op = "<";
+        // A single = means == (R-20261221-173558-a041, "species=drudge"): it was no operator, so the rest was
+        // dropped and the rule was true for every monster with a known species.
+        else if (TryConsumeChar(s, ref pos, '=')) op = "==";
 
         if (op == null) return left;
 
@@ -86,7 +93,7 @@ internal sealed class MonsterMatchEvaluator
 
         if (op == "#")
         {
-            try { return Regex.IsMatch(left, right, RegexOptions.IgnoreCase) ? "1" : "0"; }
+            try { return Meta.RegexCache.IsMatch(left, right, RegexOptions.IgnoreCase) ? "1" : "0"; }
             catch { return "0"; }
         }
 
@@ -236,10 +243,13 @@ internal sealed class MonsterMatchEvaluator
             case "species":
             {
                 if (_target == null) return "";
-                // CreatureType (STypeInt 62) maps to AC creature-type IDs; return as string int.
-                // Use 'typeid' for exact type matching; 'species' returns the creature type int.
-                int ct = _target.Values(LongValueKey.CreatureType, 0);
-                return ct.ToString();
+                // The creature type's name, so species==Drudge (or species=="Phyntos Wasp") matches
+                // (R-20261215-195738-c76a). It returned the number from STypeInt 62, which isn't the
+                // creature type (that is 2, 'typeid'), so species==drudge never matched. Use typeid for
+                // the number. Unknown yet (no appraisal, no table entry): empty, so the rule doesn't match.
+                int ct = _creatureTypeOf?.Invoke(_target) ?? 0;
+                if (ct <= 0) ct = _target.Values(LongValueKey.TemplateType, 0);
+                return ct > 0 ? RynthCore.Plugin.RynthAi.CreatureData.CreatureTypeNames.Name(ct) : "";
             }
             case "hasshield":
             {

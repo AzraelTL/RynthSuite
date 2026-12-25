@@ -23,11 +23,14 @@
     <ProjectReference Include="..\..\..\RynthCore\src\RynthCore.PluginSdk\RynthCore.PluginSdk.csproj" />
     <!-- The engine parser's whitelists use ImGui.NET's enums. -->
     <PackageReference Include="ImGui.NET" Version="1.91.6.1" />
+    <!-- The Ask tab's key store (as in the plugin's csproj). -->
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.15" />
   </ItemGroup>
 
   <ItemGroup>
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthOracle\**\*.cs" Exclude="..\..\Plugins\RynthCore.Plugin.RynthOracle\obj\**;..\..\Plugins\RynthCore.Plugin.RynthOracle\bin\**" Link="RynthOracle\%(RecursiveDir)%(Filename)%(Extension)" />
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Combat\FellowshipTracker.cs" Link="RynthOracle\Shared\FellowshipTracker.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\RynthClock.cs" Link="RynthOracle\Shared\RynthClock.cs" />
     <Compile Include="..\..\Plugins\Shared\RynthAiHubApi.cs" Link="RynthOracle\Shared\RynthAiHubApi.cs" />
     <Compile Include="..\..\Plugins\Shared\RynthAiSessionClient.cs" Link="RynthOracle\Shared\RynthAiSessionClient.cs" />
     <!-- RynthCore's server list and the owner plugin's profile (as in the plugin's csproj). -->
@@ -37,6 +40,13 @@
     <!-- "RynthServer.QuestPack": the active server plugin's quest pack (as in the plugin's csproj). -->
     <Compile Include="..\..\Plugins\Shared\RynthServerQuestPackApi.cs" Link="RynthOracle\Shared\RynthServerQuestPackApi.cs" />
     <Compile Include="..\..\Plugins\Shared\ServerQuestPackClient.cs" Link="RynthOracle\Shared\ServerQuestPackClient.cs" />
+    <!-- "RynthServer.QuestGuide": the reader (as in the plugin's csproj) and a server plugin's side (the tests serve a guide). -->
+    <Compile Include="..\..\Plugins\Shared\RynthServerQuestGuideApi.cs" Link="RynthOracle\Shared\RynthServerQuestGuideApi.cs" />
+    <Compile Include="..\..\Plugins\Shared\QuestGuideData.cs" Link="RynthOracle\Shared\QuestGuideData.cs" />
+    <Compile Include="..\..\Plugins\Shared\ServerQuestGuideClient.cs" Link="RynthOracle\Shared\ServerQuestGuideClient.cs" />
+    <Compile Include="..\..\Plugins\Shared\ServerQuestGuideHost.cs" Link="RynthOracle\Shared\ServerQuestGuideHost.cs" />
+    <Compile Include="..\..\Plugins\Shared\QuestWikiText.cs" Link="RynthOracle\Shared\QuestWikiText.cs" />
+    <Compile Include="..\..\Plugins\Shared\CommandReply.cs" Link="RynthOracle\Shared\CommandReply.cs" />
     <Compile Include="..\..\..\RynthCore\src\RynthCore.Engine\UI\ScriptWindows\DisplayListParser.cs" Link="Engine\DisplayListParser.cs" />
   </ItemGroup>
 

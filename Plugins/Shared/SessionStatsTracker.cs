@@ -1,13 +1,31 @@
 // ============================================================================
 //  RynthSuite - Plugins/Shared/SessionStatsTracker.cs
 //  Feeds a SessionStats from the game: the player's properties every 0.5 s,
-//  kill notices, chat, corpses and the player's health, and keeps the session
-//  across plugin reloads (TrackerSessionStore). RynthTracker and RynthAi's
-//  Mini Remote each own one, so both show the same numbers (2026-10-11).
+//  kill notices, chat, corpses, and the player's health and death counter
+//  every tick, and keeps the session across plugin reloads
+//  (TrackerSessionStore). RynthTracker and RynthAi's Mini Remote each own one,
+//  so both show the same numbers (2026-10-11).
 //
 //  Threading: every call except RequestReset and View runs on the pump
 //  thread. RequestReset only sets a flag (any thread); View is an immutable
 //  record swapped in after each poll (any thread).
+//
+//  The bank's luminance where the client has no bank property (2026-11-02):
+//  a server that keeps earned luminance in its bank out of the client's sight
+//  has its server plugin read the bank and publish it in its profile
+//  ("RynthServer.Profile" values, RynthServerProfile.ValueBankLuminance;
+//  RynthDreamWeave's every-minute /b). Read every few seconds from the active
+//  server's owner (ServerStateClient) and only while ACECustom's 9005 isn't
+//  readable, it goes in as that bank's reading: the same baseline (the
+//  session file's "bank"), so rises are earned luminance and drops aren't.
+//  The profile wins (2026-12-12): once the active server's profile has a bank
+//  value, it is the bank, and 9005 is not read for it. A 9005 that never rises
+//  (Conquest, R-20261212-034835-5e08) would otherwise hide the profile. Once the
+//  profile has given a value this session it stays the source, held over a
+//  poll where it reads empty, so the bank never flips back to 9005. Each reading
+//  carries its source, and SessionStats re-baselines when the source changes.
+//  Needs, linked into the plugin: ServerStateClient.cs, EngineServerState.cs,
+//  RynthServerProfileApi.cs.
 // ============================================================================
 using System;
 using System.Collections.Generic;
@@ -24,6 +42,10 @@ internal sealed class SessionStatsTracker
     private const uint Int64RadianceEarned = 9101;     // Aelrynth Bank mod session totals
     private const uint Int64LuminanceBanked = 9102;
     private const uint Int64LuminanceDrawn = 9103;
+    // The server's death counter (PropertyInt). The engine serves the player's own record to any thread.
+    private const uint IntNumDeaths = 43;
+    // PropertyInt.Level, read with the total XP for the Mini Remote's next-level ETA.
+    private const uint IntLevel = 25;
 
     private const long PollIntervalMs = 500;
     private static readonly TimeSpan SaveInterval = TimeSpan.FromSeconds(30);
@@ -37,6 +59,10 @@ internal sealed class SessionStatsTracker
     private readonly string _saveDirectory;
     private readonly SessionStats _stats = new();
     private readonly List<(uint Id, DateTime Seen)> _pendingCorpses = new();
+    private readonly ServerStateClient _server = new();
+    private long? _profileBankLum;  // the active server profile's bank luminance (null = none)
+    private long? _profileHeld;     // the last value the profile gave this session; held over an empty read
+    private long _nextProfileMs;
 
     private uint _playerId;
     private bool _loggedIn;         // between OnLoginComplete and OnLogout
@@ -47,6 +73,9 @@ internal sealed class SessionStatsTracker
     private DateTime _nextSaveUtc;
     private bool _saveFailedLogged;
     private int _corpseLogCount;
+    // The latest level and total XP, for the next-level ETA (any thread reads them).
+    private volatile int _level;
+    private long _characterXp;
 
     /// <param name="tag">Log prefix, e.g. "[RynthTracker]".</param>
     /// <param name="saveDirectory">This plugin's own session folder (TrackerSessionStore.DirectoryFor).</param>
@@ -60,8 +89,20 @@ internal sealed class SessionStatsTracker
     /// <summary>The latest numbers (any thread). Zeros before login and after logout.</summary>
     public SessionStatsView View => _view;
 
+    /// <summary>The character's level as last read (0 before the first read and after logout). Any thread.</summary>
+    public int Level => _level;
+
+    /// <summary>The character's total experience as last read (0 before the first read and after logout). Any thread.</summary>
+    public long CharacterXp => System.Threading.Interlocked.Read(ref _characterXp);
+
     /// <summary>True while a session is running (pump thread).</summary>
     public bool Active => _active;
+
+    /// <summary>
+    /// How often the active server profile's bank luminance is re-read (a server plugin reads its bank
+    /// once a minute at most). Tests set it lower.
+    /// </summary>
+    internal long ProfileIntervalMs { get; init; } = 5000;
 
     /// <summary>Starts a fresh session on the next tick (any thread).</summary>
     public void RequestReset() => _pendingReset = true;
@@ -88,7 +129,13 @@ internal sealed class SessionStatsTracker
         _loggedIn = false;
         _active = false;
         _pendingCorpses.Clear();
+        _server.Clear();
+        _profileBankLum = null;
+        _profileHeld = null;
+        _nextProfileMs = 0;
         _view = SessionStatsView.Empty;
+        _level = 0;
+        System.Threading.Interlocked.Exchange(ref _characterXp, 0);
         _host.Log($"{_tag} Session ended.");
     }
 
@@ -149,12 +196,9 @@ internal sealed class SessionStatsTracker
             if (_pendingCorpses[i].Id == objectId) _pendingCorpses.RemoveAt(i);
     }
 
-    /// <summary>The player's health reaching 0 is a death (maxHealth &gt; 0 skips spurious 0/0 packets at login).</summary>
-    public void OnUpdateHealth(uint targetId, uint currentHealth, uint maxHealth)
-    {
-        if (_active && targetId == _playerId && currentHealth == 0 && maxHealth > 0)
-            _stats.OnPlayerDied();
-    }
+    // Deaths are read every tick (CheckDeaths), not from OnUpdateHealth: the engine never sends the
+    // player's own health through it (that is a target's health: 0x01C0 and creature vitals), so the
+    // death count stayed 0 (2026-10-30).
 
     // ── Tick (pump thread) ───────────────────────────────────────────────────
 
@@ -180,12 +224,13 @@ internal sealed class SessionStatsTracker
         }
         if (!_active) return;
 
+        CheckDeaths();
         CheckPendingCorpses(now);
 
         long nowMs = Environment.TickCount64;
         if (nowMs < _nextPollMs) return;
         _nextPollMs = nowMs + PollIntervalMs;
-        Poll(now);
+        Poll(now, nowMs);
         _view = _stats.View(now);
 
         // Saved right after a poll, so totals and baselines in the file always match.
@@ -196,20 +241,71 @@ internal sealed class SessionStatsTracker
         }
     }
 
-    private void Poll(DateTime now)
+    private void Poll(DateTime now, long nowMs)
     {
         if (_playerId == 0 || !_host.HasGetObjectQuadProperty) return;
+        // Level and total XP for the next-level ETA (an unreadable value leaves the last one).
+        if (_host.HasGetObjectIntProperty && _host.TryGetObjectIntProperty(_playerId, IntLevel, out int level) && level > 0)
+            _level = level;
+        long? totalXp = Read(Int64TotalExperience);
+        if (totalXp is long xp && xp > 0) System.Threading.Interlocked.Exchange(ref _characterXp, xp);
+        long? bank;
+        int source;
+        if (ProfileBankLum(nowMs) is long profile) { bank = profile; source = SessionBankSource.Profile; }
+        else { bank = Read(Int64BankedLuminance); source = bank.HasValue ? SessionBankSource.Property : 0; }
         _stats.Sample(new SessionSample(
-            Read(Int64TotalExperience),
+            totalXp,
             Read(Int64AvailableLuminance),
-            Read(Int64BankedLuminance),
+            bank,
             Read(Int64LuminanceBanked),
             Read(Int64LuminanceDrawn),
-            Read(Int64RadianceEarned)), now);
+            Read(Int64RadianceEarned),
+            source), now);
     }
 
     private long? Read(uint stype)
         => _host.TryGetObjectQuadProperty(_playerId, stype, out long value) ? value : null;
+
+    /// <summary>
+    /// The active server profile's bank luminance (RynthServerProfile.ValueBankLuminance), re-read every
+    /// few seconds and held in between; null until the profile has given one (or the engine is older than
+    /// v86). After that the last value is held when a read comes back empty (2026-12-12).
+    /// </summary>
+    private long? ProfileBankLum(long nowMs)
+    {
+        if (nowMs < _nextProfileMs) return _profileHeld;
+        _nextProfileMs = nowMs + ProfileIntervalMs;
+        try
+        {
+            _server.Poll(_host, nowMs, force: true);   // throttled here, not by the client's own 2 s
+            double v = ServerProfileView.Value(_server.ProfileJson, RynthServerProfile.ValueBankLuminance, double.NaN);
+            _profileBankLum = v >= 0 && v < long.MaxValue ? (long)v : null;
+        }
+        catch { _profileBankLum = null; }
+        if (_profileBankLum is long v2) _profileHeld = v2;
+        return _profileHeld;
+    }
+
+    /// <summary>
+    /// The player's health from the engine's vitals (the same reading RynthAi's death hold uses),
+    /// then the server's death counter, in the order the server sends them (SessionStats counts
+    /// each death once). Every tick: the health reads 0 for a few seconds only.
+    /// </summary>
+    private void CheckDeaths()
+    {
+        int before = _stats.Deaths;
+        if (_host.HasGetPlayerVitals
+            && _host.TryGetPlayerVitals(out uint health, out uint maxHealth, out _, out _, out _, out _))
+            _stats.OnPlayerHealth(health, maxHealth);
+        if (_host.HasGetObjectIntProperty
+            && _host.TryGetObjectIntProperty(_playerId, IntNumDeaths, out int numDeaths))
+            _stats.OnDeathCount(numDeaths);
+        if (_stats.Deaths != before)
+        {
+            _view = _stats.View(DateTime.UtcNow);   // shown at once, not at the next poll
+            _host.Log($"{_tag} Death counted ({_stats.Deaths} this session).");
+        }
+    }
 
     /// <summary>Reads the names of newly created objects; a "Corpse of X" goes to the kill counter.</summary>
     private void CheckPendingCorpses(DateTime now)

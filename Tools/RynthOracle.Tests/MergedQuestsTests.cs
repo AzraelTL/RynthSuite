@@ -258,7 +258,7 @@ namespace RynthOracle.Tests
 
             // Sorts do not throw and keep every row.
             view.ShowTrackers(null);
-            foreach (int sort in new[] { 1, 2, 3, 4, 5, 0 })
+            foreach (int sort in new[] { 1, 2, 3, 4, 5, 6, 0 })
             {
                 Apply(host, Event(3, ++_seq, main.Hash, main.KeyOf("q.sort"), BitConverter.GetBytes(sort)));
                 body = Frame(host, main, view, "Trackers, sort " + sort);

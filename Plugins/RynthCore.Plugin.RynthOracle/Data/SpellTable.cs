@@ -25,6 +25,12 @@ internal static class SpellTable
 
     public static string Name(uint id) => TryGet(id, out SpellInfo s) ? s.Name : $"Spell {id}";
 
+    /// <summary>Every spell in the table, by id.</summary>
+    public static IReadOnlyDictionary<uint, SpellInfo> All
+    {
+        get { EnsureLoaded(); return _spells!; }
+    }
+
     public static int Count
     {
         get { EnsureLoaded(); return _spells!.Count; }

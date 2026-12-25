@@ -47,7 +47,7 @@ public sealed partial class RynthAiPlugin
         uint me = Host.GetPlayerId();
         if (me == 0)
         {
-            ChatLine("[RynthAi] Not logged in.");
+            ReplyFail("[RynthAi] Not logged in.");
             return;
         }
         uint target = me;
@@ -169,7 +169,7 @@ public sealed partial class RynthAiPlugin
         try
         {
             string folder = PropertyDump.Folder;
-            string path = Path.Combine(folder, PropertyDump.FileName(data.Name.Length > 0 ? data.Name : $"0x{data.Id:X8}", DateTime.Now));
+            string path = Path.Combine(folder, PropertyDump.FileName(data.Name.Length > 0 ? data.Name : $"0x{data.Id:X8}", RynthClock.Now));
             if (DataWriteGuard.TrySave("Property dump", path, () =>
                 {
                     Directory.CreateDirectory(folder);
@@ -191,6 +191,18 @@ public sealed partial class RynthAiPlugin
         }
     }
 
+    /// <summary>The object's sub-palettes, read the way the loot evaluator reads them (Host.GetObjectPalettes).</summary>
+    private void CollectPalettes(uint id, PropertyDumpData d)
+    {
+        d.PalettesReadable = Host.HasGetObjectPalettes;
+        if (!d.PalettesReadable) return;
+        var subIds = new uint[16];
+        var offsets = new uint[16];
+        int n;
+        try { n = Host.GetObjectPalettes(id, subIds, offsets, 16); } catch { return; }
+        for (int i = 0; i < Math.Min(n, 16); i++) d.Palettes.Add((subIds[i], offsets[i]));
+    }
+
     /// <summary>
     /// Every property of <paramref name="id"/>: the engine's whole set (API v84), else per-key reads
     /// of every named key and the old fixed ranges. Null when the client knows nothing about it.
@@ -209,6 +221,7 @@ public sealed partial class RynthAiPlugin
             d.ObjectClass = wo.ObjectClass.ToString();
             d.ObjectClassValue = (int)wo.ObjectClass;
         }
+        CollectPalettes(id, d);
         d.HasIdData = Host.HasHasAppraisalData && Host.HasAppraisalData(id);
         if (Host.HasGetLastIdTime) d.LastIdTime = Host.GetLastIdTime(id);
 

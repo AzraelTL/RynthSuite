@@ -46,7 +46,7 @@ namespace RynthOracle.Tests
             {
                 c.Server.Force(tag, world);
                 string[] tabs = view.VisibleTabs();
-                Check(Array.IndexOf(tabs, "Pet Breeding") < 0 && tabs.Length == 11, $"ilt: {world}: the same eleven tabs: " + string.Join(",", tabs));
+                Check(Array.IndexOf(tabs, "Pet Breeding") < 0 && tabs.Length == 14, $"ilt: {world}: the same fourteen tabs (Ask and Cantrips since 2026-12-11): " + string.Join(",", tabs));
             }
         }
 

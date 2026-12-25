@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text.RegularExpressions;
 using RynthCore.Plugin.RynthAi;
 using RynthCore.Plugin.RynthAi.LegacyUi;
+using RynthCore.Plugin.RynthAi.Raycasting;
 using RynthCore.RynthAiHostTests.Fakes;
 using RynthCore.RynthAiTests.Harness;
 using T = RynthCore.Plugin.RynthAi.LegacyUi.NavPointType;
@@ -29,7 +31,7 @@ internal static class NavEngineTests
         r.Add("nav engine: walks to each waypoint, a Circular route wraps", CircularWraps);
         r.Add("nav engine: a Linear route turns round at both ends", LinearBounces);
         r.Add("nav engine: a Linear route keeps its direction through a pause", LinearDirectionSurvivesStop);
-        r.Add("nav engine: a Once route ends, turns nav off, and re-runs from [0]", OnceCompletes);
+        r.Add("nav engine: a Once route ends, turns nav off, stays finished, and the player can re-run it from [0]", OnceCompletes);
         r.Add("nav engine: closest approach counts as arriving; a pause forgets it", SweepPass);
         r.Add("nav engine: a pause point waits its time on the clock", PausePoint);
         r.Add("nav engine: standing still through a pause, the stop is sent once and then once a second (not every tick)", PauseStopsOnce);
@@ -39,10 +41,21 @@ internal static class NavEngineTests
         r.Add("nav engine: a recall that never fires, next waypoint close: moves on after 60 s", RecallTimeoutNear);
         r.Add("nav engine: macro start picks the nearest plain waypoint", ResumeNearest);
         r.Add("nav engine: indoors, macro start picks the nearest waypoint on foot, not through a wall", ResumeNearestByWalk);
+        r.Add("nav engine (11-27): indoors, macro start keeps the waypoint in your own room (no plan, a clear walk) over one a floor below", ResumeNearestOwnRoom);
         r.Add("nav engine: macro start skips a nearest waypoint already walked past, not one still ahead", ResumeNearestPassed);
         r.Add("nav engine: back from a pause that moved 10+ yd, nav heads for the closest waypoint", ResumeAfterPauseMoved);
         r.Add("nav engine: back from a pause that moved under 10 yd, nav keeps its waypoint", ResumeAfterPauseStill);
         r.Add("nav engine: the dungeon patrol keeps its waypoint after a pause that moved it (no closest-waypoint pick)", ResumeAfterPausePatrol);
+        r.Add("nav engine (11-28): back from a fight in a side room, the patrol's waypoint behind a wall: walks to the route in sight first, then on to it", InSightSideRoom);
+        r.Add("nav engine (11-28): back from a fight, a clear walk to the waypoint (or a map that can't say): nothing changes", InSightClearOrUnknown);
+        r.Add("nav engine (11-28): back from a fight, only the leg out of the waypoint in sight: goes on from there, passing over it", InSightAhead);
+        r.Add("nav engine (11-28): back from a fight, nothing of the route near in sight: the map's way to the waypoint", InSightNoneFallsBack);
+        r.Add("nav engine (12-15): no straight walk to the next waypoint on the same level: the map's way there at once", NoStraightWalkSameLevel);
+        r.Add("nav engine (11-28): a fight during the walk to the route in sight: looked at again from where it ends", InSightInterrupted);
+        r.Add("nav engine (11-28): Lugian Excavations 0x02E7 on the real dats: the patrol's legs are clear walks, the 18:56 wall stuck isn't, and the route in sight is found from there and from the rooms off the route (if the dats are here)", InSightLugianRealDats);
+        r.Add("use when passing (12-09): Lugian Excavations 0x02E7 on the real dats: an object along a patrol leg is in sight, one behind the 18:56 stuck's wall isn't (if the dats are here)", UseWhenPassingSightLugianRealDats);
+        r.Add("nav engine (11-29): the map's long way back through fight after fight: planned again after each while it gets nearer; three that bring it no nearer end it", LongWalkThroughFights);
+        r.Add("nav engine (11-29): the nearest waypoint on foot (the patrol's start with nothing in sight): the shortest walk of the nearest few and the old start", NearestOnFootPick);
         r.Add("nav engine: Go To Closest Waypoint off keeps the last waypoint (hazard/corpse still rejoin)", ResumeNearestOff);
         r.Add("nav engine: a loaded route starts at [0] for Once/Follow, or for any route with the option off", StartsAtFirstPoint);
         r.Add("nav engine: nearest waypoint lookup", FindNearest);
@@ -51,19 +64,36 @@ internal static class NavEngineTests
         r.Add("nav engine: a stuck detour rejoins the nearest waypoint ahead", RejoinAhead);
         r.Add("nav engine: a rejoin never goes back, past a chat point, beyond 20 yd or 8 points", RejoinLimits);
         r.Add("nav engine: a rejoin on a Linear route heading back follows the route backwards", RejoinLinearReverse);
+        r.Add("nav engine: stuck for good belongs to the route it was found on: a route put in since is not stuck yet", StuckForGoodBelongsToItsRoute);
         r.Add("nav engine: a waypoint in a different area holds nav with one chat line", AreaHold);
         r.Add("nav engine: an undecided area check walks on and asks again every 2 s", AreaUnknownRetry);
         r.Add("nav engine: the hold ends when the areas match again", AreaResumes);
         r.Add("nav engine: a hold is checked again every 3 s, so a wrong answer doesn't hold for good", AreaRecheck);
         r.Add("nav engine: at the last waypoint before the area change it walks on through for 6 s", AreaGraceWalk);
         r.Add("nav engine: with recovery off the area is never checked", AreaRecoveryOff);
+        r.Add("nav area after a portal: a later waypoint in this area (a recall cast here, the loop's start) is carried on from", AreaCarryOnRecallHere);
+        r.Add("nav area after a portal: a route that walks into the dungeon carries on at its first waypoint inside", AreaCarryOnIntoDungeon);
+        r.Add("nav area after a portal: a Linear route looks to its end and back, and turns round for a point behind", AreaCarryOnLinearBack);
+        r.Add("nav area: at the route's own way out it still walks through, it doesn't go back to an earlier point here", AreaBoundaryNotCarried);
+        r.Add("nav area: nothing of the route here, in a dungeon: says once to load a route or press Patrol, offers Patrol", AreaNoneHereDungeon);
+        r.Add("nav area: nothing of the route here, on the landscape: says to load a route for here, no Patrol", AreaNoneHereLandscape);
+        r.Add("nav area: loading the route again over a hold says so again; a route for here (the Patrol) runs at once", AreaReloadAndPatrol);
         r.Add("nav area: the decision (same dungeon, other dungeon, landscape, off the map)", ClassifyArea);
         r.Add("nav recovery: a waypoint behind a wall is in the room whose floor holds it, not the nearest centre", ContainingCellByFloor);
 
         r.Add("nav point reach: values under 1.5 yd work (it used to be floored at 1.5)", ReachBelowOneAndAHalf);
         r.Add("nav point reach: a doorway point is reached within 1 yd, its sweep pass within 1.5 yd", DoorwayPointTight);
         r.Add("nav point reach: no lookahead corner cut at a doorway point (or at a small reach)", DoorwayNoLookahead);
-        r.Add("nav point reach: Follow stops within it and moves again 3 yd farther out", FollowUsesReach);
+        r.Add("nav point reach: Follow stops within it + 1.5 yd of a standing leader, goes again 3 yd farther out, never stops behind a moving one", FollowUsesReach);
+        r.Add("follow: the leader jumps away beside a portal: walked to and used", () => FollowPortal(known: true));
+        r.Add("follow: the portal comes into view only after they are gone: on to where they were, then used", () => FollowPortal(known: false));
+        r.Add("follow: two portals close together: the one on the way they were running, and the choice stands", FollowPortalChoice);
+        r.Add("follow: a sharp turn into the portal beside: the one that leads where they came out", FollowPortalByPlace);
+        r.Add("follow: the portal they clicked is the one, also for no town; called off by their own step, or by landing elsewhere", FollowClickedPortal);
+        r.Add("follow: they let go of the run key: stops at once, not 1.5 s later past them", FollowStopsWithThem);
+        r.Add("follow: brakes short of a portal the leader only runs past, goes on when the way is clear", FollowBrakesForPortal);
+        r.Add("follow: out of sight beside a portal (a logout) isn't through it; far away a moment later is", FollowOutOfSight);
+        r.Add("follow: a leader who recalled (no portal there) isn't run after; back in sight: followed again", FollowRecalled);
         r.Add("nav point reach: metas set it as FollowNavMin (yd) or VTank's NavCloseStopRange (x240)", ReachFromMetas);
 
         r.Add("nav engine: a one-point Circular camp route holds on the spot", CampCircularHolds);   // was a known failure; fixed by 91178c1
@@ -74,6 +104,15 @@ internal static class NavEngineTests
         r.Add("nav engine: a chat point that loads another route hands over to it", ChatLoadsRoute);   // was a known failure; fixed by a8e5de0
         r.Add("nav engine: a recall that never fires, next waypoint far: stops instead of walking off", RecallTimeoutFar);   // was a known failure; fixed by 5cfbcea
         r.Add("nav engine: a portal/NPC use the engine did not send is not logged as sent and is asked again", PortalNpcUseNotSent);
+        r.Add("nav engine (12-21): a portal use that gets nothing: steps back up the route and uses it again, twice at most", PortalUnansweredRetried);
+        r.Add("nav engine (12-21): a use of something that isn't a portal is never retried", PortalRetryNotForNpc);
+        r.Add("nav engine: an NPC point (VTank type 7) uses its NPC on arrival, once, waits for the answer, then goes on", NpcPointUsesTheNpc);
+        r.Add("nav engine: an NPC point waits while the client is busy with the use, 20 s at most", NpcPointWaitsWhileBusy);
+        r.Add("nav engine: an NPC point whose NPC can't be found says so once and goes on after 15 s", NpcPointNotFound);
+        r.Add("nav engine (11-29): a Vendor point (VTank type 5) opens its vendor on arrival, once, waits for the window, then goes on", VendorPointOpensTheVendor);
+        r.Add("nav engine (11-29): a Vendor point whose window never opens says so once and goes on after 20 s", VendorPointNeverOpens);
+        r.Add("nav engine (11-29): a Vendor point whose vendor can't be found says so once and goes on after 15 s", VendorPointNotFound);
+        r.Add("nav engine (11-29): a vendor opened by hand away from a Vendor point changes nothing", VendorOpenedElsewhere);
     }
 
     // ── Rig ───────────────────────────────────────────────────────────────────
@@ -87,7 +126,7 @@ internal static class NavEngineTests
         public readonly FakePlanner? P;
 
         /// <summary>Call FakeHost.Reset() and At(...) first.</summary>
-        public Nav(NavRouteParser route, int idx = 0, FakePlanner? planner = null)
+        public Nav(NavRouteParser route, int idx = 0, FakePlanner? planner = null, INavRecoveryPlanner? other = null)
         {
             _now = 1_000_000;
             NavigationEngine.Clock = static () => _now;
@@ -96,6 +135,7 @@ internal static class NavEngineTests
             E = new NavigationEngine(host, S);
             P = planner;
             if (planner != null) E.SetRecoveryPlanner(planner);
+            else if (other != null) E.SetRecoveryPlanner(other);
         }
 
         public void Tick(int ms = 40) { _now += ms; E.Tick(); }
@@ -114,11 +154,32 @@ internal static class NavEngineTests
     private sealed class FakePlanner : INavRecoveryPlanner
     {
         public NavAreaCheck Area = NavAreaCheck.Match;
+        /// <summary>Per-point answer (nav coordinates); used instead of <see cref="Area"/> when set.</summary>
+        public Func<double, double, NavAreaCheck>? AreaAt;
+        public string RouteArea = "dungeon 0x01D9", PlayerArea = "on the landscape";
         public int AreaCalls;
         public bool GivePlan;
         /// <summary>Per-target walk length (yd); null = no path. Used instead of GivePlan when set.</summary>
         public Func<NavPoint, double?>? WalkYd;
         public readonly List<NavPoint> PlanTargets = new();
+        /// <summary>
+        /// Per-target walk for a waypoint in your own room with a clear walk (TryPlan has no plan for it): what the real
+        /// planner's WalkLengthYd answers there. Null = not in your room.
+        /// </summary>
+        public Func<NavPoint, double?>? InRoomYd;
+        /// <summary>The dungeon map's straight walk from where the fake character stands (null: the map can't say).</summary>
+        public Func<NavPoint, bool?>? InSight;
+        /// <summary>Every StraightWalkInSight asked, with its answer.</summary>
+        public readonly List<(NavPoint Target, bool? Answer)> SightAsks = new();
+
+        public double? WalkLengthYd(NavPoint target) => TryPlan(target, out _)?.LengthYd ?? InRoomYd?.Invoke(target);
+
+        public bool? StraightWalkInSight(NavPoint target)
+        {
+            bool? a = InSight?.Invoke(target);
+            SightAsks.Add((target, a));
+            return a;
+        }
 
         public NavRecoveryPlan? TryPlan(NavPoint target, out string why)
         {
@@ -134,10 +195,11 @@ internal static class NavEngineTests
         public NavAreaCheck CheckArea(uint playerCell, double tNs, double tEw, out string routeArea, out string playerArea)
         {
             AreaCalls++;
-            bool mis = Area == NavAreaCheck.Mismatch;
-            routeArea = mis ? "dungeon 0x01D9" : string.Empty;
-            playerArea = mis ? "on the landscape" : string.Empty;
-            return Area;
+            var a = AreaAt != null ? AreaAt(tNs, tEw) : Area;
+            bool mis = a == NavAreaCheck.Mismatch;
+            routeArea = mis ? RouteArea : string.Empty;
+            playerArea = mis ? PlayerArea : string.Empty;
+            return a;
         }
     }
 
@@ -223,10 +285,21 @@ internal static class NavEngineTests
         Check.Eq(nav.Idx, 2, "the index is left past the end");
         Check.False(FakeHost.AutoRun, "stopped");
 
-        nav.S.EnableNavigation = true;   // re-run
+        // A meta or expression switching nav on (a macro start replays "/vt opt set enablenav true"):
+        // the route stays finished, as a finished VTank Once route does (2026-10-28; it re-ran from [0]).
+        nav.S.EnableNavigation = true;
         nav.Tick();
-        Check.Eq(nav.Idx, 0, "re-enabled: the route restarts from [0]");
-        Check.Eq(LogCount("Once route re-armed"), 1, "logged");
+        Check.Eq(nav.Idx, 2, "nav switched on: still finished");
+        Check.False(nav.S.EnableNavigation, "and nav off again");
+        Check.Eq(LogCount("the Once route is finished"), 1, "logged");
+
+        // The player's Nav switch / Start Navigation (RearmFinishedNavRoute) re-runs it from [0].
+        Check.True(nav.S.RearmFinishedNavRoute(), "the player re-runs it");
+        nav.S.EnableNavigation = true;
+        nav.Tick();
+        Check.Eq(nav.Idx, 0, "re-run from [0]");
+        Check.True(nav.S.EnableNavigation, "nav on");
+        Check.False(nav.S.RearmFinishedNavRoute(), "a route that isn't finished is left alone");
     }
 
     private static void SweepPass()
@@ -384,13 +457,228 @@ internal static class NavEngineTests
         var point = new NavPoint { Type = T.PortalNPC, TargetName = "Gateway" };
 
         FakeHost.UseObjectAccepts = false;
-        Check.False((bool)fire.Invoke(nav.E, new object[] { point })!, "the engine did not send the use: not fired, the caller asks again");
+        Check.False((bool)fire.Invoke(nav.E, new object[] { point, "portal" })!, "the engine did not send the use: not fired, the caller asks again");
         Check.Eq(LogCount("UseObject portal 'Gateway' (dist="), 0, "and no 'used' line is logged");
         Check.Eq(LogCount("was not sent - will retry"), 1, "the refusal is logged");
 
         FakeHost.UseObjectAccepts = true;
-        Check.True((bool)fire.Invoke(nav.E, new object[] { point })!, "once the engine sends it the portal counts as fired");
+        Check.True((bool)fire.Invoke(nav.E, new object[] { point, "portal" })!, "once the engine sends it the portal counts as fired");
         Check.Eq(LogCount("UseObject portal 'Gateway' (dist="), 1, "and the 'used' line is logged");
+    }
+
+    private static Nav PortalRig(bool isPortal)
+    {
+        FakeHost.Reset(); At(16, 0); Face(20, 0);
+        FakeHost.WeaponCalls = true;   // UseObject
+        var me = FakeHost.PlayerPose;
+        FakeHost.Names[NpcMe] = "Tester";
+        FakeHost.Positions[NpcMe] = me;
+        var cache = FakeHost.MakeCache(FakeHost.Create(NpcMe), NpcMe, new List<uint>());
+        uint cell = FakeHost.NavCell(NS0 + 20 / 240.0, EW0, out float x, out float y);
+        FakeHost.Names[FlPortal] = "Portal to Holtburg";
+        FakeHost.ItemTypes[FlPortal] = isPortal ? 0x10000u : 0x10u;
+        FakeHost.Positions[FlPortal] = (cell, x, y, 0f);
+        cache.OnCreateObject(FlPortal);
+        for (int i = 0; i < 5; i++) cache.Tick();
+        var portal = Pt(16, 0, T.PortalNPC); portal.TargetName = "Portal to Holtburg";
+        var nav = new Nav(Route(RT.Once, Pt(0, 0), Pt(8, 0), Pt(16, 0), portal), idx: 3);
+        nav.E.SetWorldObjectCache(cache);
+        nav.E.SetPlayerId(NpcMe);
+        return nav;
+    }
+
+    private static int PortalUses() => FakeHost.Uses.Count(u => u == FlPortal);
+
+    private static void PortalUnansweredRetried()
+    {
+        var nav = PortalRig(isPortal: true);
+        nav.Run(5);
+        Check.Eq(PortalUses(), 1, "used once, waiting for it");
+        Check.False(FakeHost.AutoRun, "standing while it waits");
+        nav.Run(6);
+        Check.Eq(LogCount("use it again (retry 1/2)"), 1, "8 s with nothing: a retry");
+        Check.True(FakeHost.AutoRun && FakeHost.HeadingDeg > 160 && FakeHost.HeadingDeg < 200, $"walks back south to [1] ({FakeHost.HeadingDeg:F0})");
+        At(8.5, 0); nav.Run(3);
+        Check.False(FakeHost.AutoRun, "there: stops");
+        Check.Eq(PortalUses(), 2, "and uses the portal again");
+        nav.Run(12);
+        At(8.5, 0); nav.Run(3);
+        Check.Eq(LogCount("use it again (retry 2/2)"), 1, "a second retry");
+        nav.Run(12);
+        Check.Eq(PortalUses(), 3, "no more than two retries");
+    }
+
+    private static void PortalRetryNotForNpc()
+    {
+        var nav = PortalRig(isPortal: false);
+        nav.Run(30);
+        Check.Eq(PortalUses(), 1, "used once");
+        Check.Eq(LogCount("use it again"), 0, "no retry");
+    }
+
+    // ── NPC points (VTank type 7, #rynth-meta-and-expression-issues 11-23: "NPC 'talk' nav nodes do nothing") ──
+
+    private const uint NpcId = 0x7A000002, NpcMe = 0x50000F01;
+
+    private static Nav NpcRoute(bool npcThere, bool busyCalls = false)
+    {
+        FakeHost.Reset(); At(0, 0);
+        FakeHost.WeaponCalls = true;   // UseObject
+        FakeHost.BusyCalls = busyCalls;
+        var pose = FakeHost.PlayerPose;
+        FakeHost.Names[NpcMe] = "Tester";
+        FakeHost.Positions[NpcMe] = pose;
+        if (npcThere)
+        {
+            FakeHost.Names[NpcId] = "Royal Guard";
+            FakeHost.Positions[NpcId] = (pose.Cell, pose.X + 2f, pose.Y, pose.Z);
+        }
+        var host = FakeHost.Create(NpcMe);
+        var cache = FakeHost.MakeCache(host, NpcMe, npcThere ? new[] { NpcId } : Array.Empty<uint>());
+        var npc = Pt(0, 0, T.Npc); npc.TargetName = "Royal Guard";
+        var nav = new Nav(Route(RT.Once, npc, Pt(20, 0), Pt(40, 0)));
+        nav.E.SetWorldObjectCache(cache);
+        nav.E.SetPlayerId(NpcMe);
+        return nav;
+    }
+
+    private static void NpcPointUsesTheNpc()
+    {
+        var nav = NpcRoute(npcThere: true);
+        nav.Tick();
+        Check.Eq(nav.Idx, 0, "arrived at the NPC point: it doesn't go on yet (it used to advance at once)");
+        Check.False(FakeHost.AutoRun, "it stops there");
+        nav.Run(1.0);
+        Check.Eq(FakeHost.Uses.Count(u => u == NpcId), 1, $"the NPC is used, once (uses: {string.Join(",", FakeHost.Uses.Select(u => u.ToString("X8")))})");
+        Check.Eq(LogCount("UseObject NPC 'Royal Guard'"), 1, "logged as an NPC use");
+        nav.Run(2.0);
+        Check.Eq(nav.Idx, 0, "under 3 s after the use: still waiting for the NPC's answer");
+        nav.Run(1.5);
+        Check.Eq(nav.Idx, 1, "then on to [1]");
+        Check.Eq(FakeHost.Uses.Count(u => u == NpcId), 1, "never used twice");
+        At(19.5, 0); nav.Tick();
+        Check.Eq(nav.Idx, 2, "the next plain waypoint is walked as before");
+    }
+
+    private static void NpcPointWaitsWhileBusy()
+    {
+        var nav = NpcRoute(npcThere: true, busyCalls: true);
+        nav.Tick();
+        nav.Run(1.0);
+        Check.Eq(FakeHost.Uses.Count(u => u == NpcId), 1, "used");
+        FakeHost.BusyStateValue = 1;   // the walk over and the use still running
+        nav.Run(8.0);
+        Check.Eq(nav.Idx, 0, "busy 8 s after the use: still waiting");
+        FakeHost.BusyStateValue = 0;
+        nav.Run(0.3);
+        Check.Eq(nav.Idx, 1, "the use done: on to [1]");
+
+        var stuck = NpcRoute(npcThere: true, busyCalls: true);
+        stuck.Tick();
+        stuck.Run(1.0);
+        FakeHost.BusyStateValue = 1;
+        stuck.Run(18.0);
+        Check.Eq(stuck.Idx, 0, "busy 18 s: still waiting");
+        stuck.Run(2.5);
+        Check.Eq(stuck.Idx, 1, "busy past 20 s: goes on anyway");
+    }
+
+    private static void NpcPointNotFound()
+    {
+        var nav = NpcRoute(npcThere: false);
+        nav.Tick();
+        nav.Run(14.0);
+        Check.Eq(nav.Idx, 0, "14 s looking for the NPC: still there");
+        Check.Eq(FakeHost.Uses.Count, 0, "nothing used");
+        nav.Run(1.5);
+        Check.Eq(nav.Idx, 1, "15 s: goes on without it");
+        Check.Eq(FakeHost.Chat.Count(l => l.Contains("NPC 'Royal Guard'") && l.Contains("wasn't found")), 1, "one chat line says so");
+        Check.True(nav.S.EnableNavigation, "nav stays on");
+    }
+
+    // ── Vendor points (OpenVendor, type 5) ────────────────────────────────────
+
+    private const uint VendorId = 0x7A000003;
+
+    private static Nav VendorRoute(bool vendorThere)
+    {
+        FakeHost.Reset(); At(0, 0);
+        FakeHost.WeaponCalls = true;   // UseObject
+        var pose = FakeHost.PlayerPose;
+        FakeHost.Names[NpcMe] = "Tester";
+        FakeHost.Positions[NpcMe] = pose;
+        if (vendorThere)
+        {
+            FakeHost.Names[VendorId] = "Renald the Grocer";
+            FakeHost.Positions[VendorId] = (pose.Cell, pose.X + 2f, pose.Y, pose.Z);
+        }
+        var host = FakeHost.Create(NpcMe);
+        var cache = FakeHost.MakeCache(host, NpcMe, vendorThere ? new[] { VendorId } : Array.Empty<uint>());
+        var vendor = Pt(0, 0, T.OpenVendor); vendor.TargetName = "Renald the Grocer"; vendor.VendorId = VendorId;
+        var nav = new Nav(Route(RT.Once, vendor, Pt(20, 0), Pt(40, 0)));
+        nav.E.SetWorldObjectCache(cache);
+        nav.E.SetPlayerId(NpcMe);
+        return nav;
+    }
+
+    private static void VendorPointOpensTheVendor()
+    {
+        var nav = VendorRoute(vendorThere: true);
+        nav.Tick();
+        Check.Eq(nav.Idx, 0, "arrived at the Vendor point: it doesn't go on yet (it used to walk straight past)");
+        Check.False(FakeHost.AutoRun, "it stops there");
+        nav.Run(1.0);
+        Check.Eq(FakeHost.Uses.Count(u => u == VendorId), 1, $"the vendor is used, once (uses: {string.Join(",", FakeHost.Uses.Select(u => u.ToString("X8")))})");
+        Check.Eq(LogCount("UseObject vendor 'Renald the Grocer'"), 1, "logged as a vendor use");
+        nav.Run(10.0);
+        Check.Eq(nav.Idx, 0, "10 s after the use and no window yet: still waiting for it");
+        Check.Eq(FakeHost.Uses.Count(u => u == VendorId), 1, "and not used again while it waits");
+        nav.E.NoteVendorOpened(VendorId);   // AutoVendor would hold the bot here; the fake doesn't
+        nav.Run(1.5);
+        Check.Eq(nav.Idx, 0, "under 2 s after the window opened: still at the vendor");
+        nav.Run(1.0);
+        Check.Eq(nav.Idx, 1, "then on to [1]");
+        Check.Eq(FakeHost.Uses.Count(u => u == VendorId), 1, "never used twice");
+        Check.Eq(FakeHost.Chat.Count(l => l.Contains("vendor 'Renald the Grocer'")), 0, "nothing said in chat when it worked");
+        At(19.5, 0); nav.Tick();
+        Check.Eq(nav.Idx, 2, "the next plain waypoint is walked as before");
+    }
+
+    private static void VendorPointNeverOpens()
+    {
+        var nav = VendorRoute(vendorThere: true);
+        nav.Tick();
+        nav.Run(1.0);
+        Check.Eq(FakeHost.Uses.Count(u => u == VendorId), 1, "used");
+        nav.Run(18.0);
+        Check.Eq(nav.Idx, 0, "18 s after the use, no window: still waiting");
+        nav.Run(2.5);
+        Check.Eq(nav.Idx, 1, "past 20 s: goes on without it");
+        Check.Eq(FakeHost.Chat.Count(l => l.Contains("vendor 'Renald the Grocer'") && l.Contains("didn't open")), 1, "one chat line says so");
+        Check.True(nav.S.EnableNavigation, "nav stays on");
+    }
+
+    private static void VendorPointNotFound()
+    {
+        var nav = VendorRoute(vendorThere: false);
+        nav.Tick();
+        nav.Run(14.0);
+        Check.Eq(nav.Idx, 0, "14 s looking for the vendor: still there");
+        Check.Eq(FakeHost.Uses.Count, 0, "nothing used");
+        nav.Run(1.5);
+        Check.Eq(nav.Idx, 1, "15 s: goes on without it");
+        Check.Eq(FakeHost.Chat.Count(l => l.Contains("vendor 'Renald the Grocer'") && l.Contains("wasn't found")), 1, "one chat line says so");
+        Check.True(nav.S.EnableNavigation, "nav stays on");
+    }
+
+    private static void VendorOpenedElsewhere()
+    {
+        FakeHost.Reset(); At(0, 0);
+        var nav = new Nav(Line(RT.Once, 3, 20));
+        nav.E.NoteVendorOpened(VendorId);
+        nav.Tick();
+        Check.Eq(nav.Idx, 1, "a plain route arrives at [0] and goes on as before");
+        Check.Eq(LogCount("opened for Vendor point"), 0, "the open isn't taken for a Vendor point's");
     }
 
     private static void RecallTimeoutNear()
@@ -451,6 +739,36 @@ internal static class NavEngineTests
         var blind = new Nav(Route(RT.Circular, Pt(0, 0), Pt(50, 0)), idx: 1);
         blind.E.ResumeFromNearestWaypoint();
         Check.Eq(blind.Idx, 1, "no position: untouched");
+    }
+
+    private static void ResumeNearestOwnRoom()
+    {
+        // Desert Mine 0x0182, 2026-11-27: [0] is beside you in your own room, where the planner has no plan (nothing
+        // to walk round); [2] is nearer on the map but a floor below, a 99 yd walk. The walk pick left [0] out and took
+        // [2] (reached at once from above, the bot then ran at the wall toward [3]).
+        FakeHost.Reset(); At(0, 0);
+        var pose = FakeHost.PlayerPose;
+        FakeHost.PlayerPose = ((pose.Cell & 0xFFFF0000) | 0x017B, pose.X, pose.Y, pose.Z);
+        var route = Route(RT.Circular, Pt(3, 0), Pt(200, 0), Pt(1, 0), Pt(8, 0), Pt(300, 0));
+        Func<NavPoint, double?> walk = t => t.NS == route.Points[2].NS ? 99 : t.NS == route.Points[3].NS ? 110 : null;
+        Func<NavPoint, double?> room = t => t.NS == route.Points[0].NS ? 3 : null;
+        var nav = new Nav(route, idx: 0, planner: new FakePlanner { WalkYd = walk, InRoomYd = room });
+        nav.E.ResumeFromNearestWaypoint();
+        Check.Eq(nav.Idx, 0, "loaded at [0]: the waypoint in your own room (3 yd) stays over [2] a floor below (99 yd walk)");
+
+        // Old Mine 0x0190, 2026-11-26: the load's map pick put it a floor below ([2]); the macro start takes [0].
+        FakeHost.Reset(); At(0, 0);
+        FakeHost.PlayerPose = ((pose.Cell & 0xFFFF0000) | 0x017B, pose.X, pose.Y, pose.Z);
+        var nav2 = new Nav(route, idx: 2, planner: new FakePlanner { WalkYd = walk, InRoomYd = room });
+        nav2.E.ResumeFromNearestWaypoint();
+        Check.Eq(nav2.Idx, 0, "loaded at [2] a floor below: the macro start moves it to [0] in your room");
+
+        // With nothing in your room the walks decide, as before.
+        FakeHost.Reset(); At(0, 0);
+        FakeHost.PlayerPose = ((pose.Cell & 0xFFFF0000) | 0x017B, pose.X, pose.Y, pose.Z);
+        var nav3 = new Nav(route, idx: 0, planner: new FakePlanner { WalkYd = walk });
+        nav3.E.ResumeFromNearestWaypoint();
+        Check.Eq(nav3.Idx, 2, "no waypoint in your room: the shortest walk ([2], 99 yd)");
     }
 
     private static void ResumeNearestByWalk()
@@ -541,6 +859,457 @@ internal static class NavEngineTests
         nav.Run(1.0);
         Check.Eq(nav.Idx, 2, "kept: moved under 10 yd");
         Check.Eq(LogCount("back from a pause"), 0, "nothing re-picked");
+    }
+
+    // ── Back to the route in sight (11-28) ───────────────────────────────────
+    // Lugian Excavations, a melee patrol with Monster Range 20 m: after the fights nav steered straight at the patrol's
+    // waypoint behind a wall and ran into it. The dungeon map's straight-walk answer is faked here by walls on the plan.
+
+    /// <summary>A fake dungeon map: the straight walk from the fake character to a point is clear unless it crosses one of
+    /// these walls ((north, east) yd, end to end).</summary>
+    private static Func<NavPoint, bool?> Walls(params (double N0, double E0, double N1, double E1)[] walls)
+        => t =>
+        {
+            var (tn, te) = NE(t);
+            foreach (var w in walls)
+                if (Crosses(_n, _e, tn, te, w.N0, w.E0, w.N1, w.E1)) return false;
+            return true;
+        };
+
+    private static bool Crosses(double ax, double ay, double bx, double by, double cx, double cy, double dx, double dy)
+    {
+        static double O(double ax, double ay, double bx, double by, double px, double py) => (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+        return O(cx, cy, dx, dy, ax, ay) * O(cx, cy, dx, dy, bx, by) < 0 && O(ax, ay, bx, by, cx, cy) * O(ax, ay, bx, by, dx, dy) < 0;
+    }
+
+    private static (double N, double E) NE(NavPoint p) => ((p.NS - NS0) * 240.0, (p.EW - EW0) * 240.0);
+
+    /// <summary>A side room east of the Square's leg [1]→[2] (east 40, north 0..40): its west wall at east 44 with an
+    /// opening from north 18 to 22, its other walls at north 10, north 30 and east 60.</summary>
+    private static readonly (double, double, double, double)[] SideRoom =
+        { (10, 44, 18, 44), (22, 44, 30, 44), (30, 44, 30, 60), (10, 44, 10, 60), (10, 60, 30, 60) };
+
+    private static void InSightSideRoom()
+    {
+        FakeHost.Reset(); At(14, 40);                   // on the leg [1]->[2], heading for [2]
+        var p = new FakePlanner { InSight = Walls(SideRoom) };
+        var nav = new Nav(Square(), idx: 2, planner: p);
+        nav.E.KeepWaypointAfterPause = () => true;      // the dungeon patrol
+        nav.Tick();
+        nav.E.Stop();                                   // a rock thrower in the side room
+        At(14, 52);                                     // the fight ends in there: [2] is behind its north wall
+        nav.Run(1.0);
+        Check.Eq(LogCount("walking to the route in sight first"), 1, "one walk to the route in sight, said once");
+        Check.True(nav.Recovery.Contains("via the route in sight") && nav.Recovery.Contains("-> [2]"), $"walking it, then [2] ({nav.Recovery})");
+        Check.Eq(nav.Idx, 2, "the patrol's waypoint is kept meanwhile");
+        Check.False(nav.S.NavIsStuck, "not shown as stuck");
+        var spot = p.SightAsks.Last(a => a.Answer == true).Target;
+        var (sn, se) = NE(spot);
+        Check.True(Math.Abs(se - 40) < 0.01 && sn > 20 && sn < 26, $"the spot is on the leg into [2], seen through the opening ({sn:F1}, {se:F1})");
+        Check.True(p.SightAsks.Count <= 41, $"at most 40 spots tried after the waypoint ({p.SightAsks.Count - 1})");
+
+        At(sn, se);                                     // walked out through the opening
+        nav.Tick();
+        Check.Eq(LogCount("rejoined the route at [2]"), 1, "back on the route, going on to [2]");
+        Check.Eq(nav.Idx, 2, "on to [2]");
+        Check.Eq(nav.Recovery, "none", "no recovery counted against [2]");
+    }
+
+    private static void InSightClearOrUnknown()
+    {
+        foreach (bool? answer in new bool?[] { true, null })
+        {
+            FakeHost.Reset(); At(14, 40);
+            var p = new FakePlanner { InSight = _ => answer };
+            var nav = new Nav(Square(), idx: 2, planner: p);
+            nav.E.KeepWaypointAfterPause = () => true;
+            nav.Tick();
+            p.SightAsks.Clear();   // the walk to [2] from the start, asked once on its first tick (12-15)
+            nav.E.Stop();
+            At(14, 52);
+            nav.Run(1.0);
+            string what = answer == true ? "a clear walk" : "the map can't say";
+            Check.Eq(p.SightAsks.Count, 1, $"{what}: only the waypoint asked about");
+            Check.Eq(LogCount("back from a pause"), 0, $"{what}: nothing said");
+            Check.Eq(nav.Recovery, "none", $"{what}: no walk");
+            Check.Eq(nav.Idx, 2, $"{what}: on to [2] as before");
+        }
+
+        // A pause that hardly moved the character (half a yard): nothing between, nothing asked.
+        FakeHost.Reset(); At(14, 40);
+        var q = new FakePlanner { InSight = ClearFromStart };
+        var still = new Nav(Square(), idx: 2, planner: q);
+        still.Tick();
+        q.SightAsks.Clear();
+        still.E.Stop();
+        At(14.5, 40);
+        still.Run(1.0);
+        Check.True(q.SightAsks.TrueForAll(a => ReferenceEquals(a.Target, still.S.CurrentRoute.Points[2])), "a pause that moved under 1 yd: no other spot of the route asked about");
+    }
+
+    // The walk to the waypoint is clear from where the character starts (14, 40), behind a wall from anywhere else.
+    private static bool? ClearFromStart(NavPoint _) => _n == 14 && _e == 40;
+
+    // 2026-12-15 (Tusker Cave, the sunken ramp at the portal-in spot): no straight walk to the next waypoint, on the
+    // same level: the map's way there at once (it ran at the ramp's side wall, turning); a clear walk: nothing asked again.
+    private static void NoStraightWalkSameLevel()
+    {
+        FakeHost.Reset(); At(14, 40);
+        var p = new FakePlanner { InSight = _ => false, GivePlan = true };
+        var nav = new Nav(Square(), idx: 2, planner: p);
+        nav.Tick();
+        Check.Eq(LogCount("(no straight walk to [2])"), 1, "the map's way to [2] at once");
+        Check.True(nav.Recovery.Contains("via fake planner"), $"walking it ({nav.Recovery})");
+
+        FakeHost.Reset(); At(14, 40);
+        var q = new FakePlanner { InSight = _ => true, GivePlan = true };
+        var nav2 = new Nav(Square(), idx: 2, planner: q);
+        nav2.Run(1.0);
+        Check.True(q.SightAsks.Count >= 1, "a clear walk: looked at on the way to [2]");
+        Check.Eq(nav2.Recovery, "none", "a clear walk: straight on");
+    }
+
+    private static void InSightAhead()
+    {
+        // The chase went on past [2] to the north-west: only the leg [2]->[3] (north 40, east 40 down to 0) is in sight.
+        FakeHost.Reset(); At(30, 40);
+        var p = new FakePlanner { InSight = t => { var (n, e) = NE(t); return Math.Abs(n - 40) < 0.01 && e < 39.99; } };
+        var nav = new Nav(Square(), idx: 2, planner: p);
+        nav.E.KeepWaypointAfterPause = () => true;
+        nav.Tick();
+        nav.E.Stop();
+        At(46, 20);
+        nav.Run(1.0);
+        Check.Eq(LogCount("passing over [2]"), 1, "said: it passes over [2]");
+        Check.True(nav.Recovery.Contains("-> [3]"), $"then [3] ({nav.Recovery})");
+        var (sn, se) = NE(p.SightAsks.Last(a => a.Answer == true).Target);
+        // Nearest is (40, 20), 6 yd; (40, 25) is 7.8 yd but passes over 5 yd less of the route (half of it counts).
+        Check.True(Math.Abs(sn - 40) < 0.01 && se >= 20 && se <= 30, $"a spot on that leg near the character, passing over little ({sn:F1}, {se:F1})");
+        At(sn, se);
+        nav.Tick();
+        Check.Eq(nav.Idx, 3, "goes on from [3]");
+    }
+
+    private static void InSightNoneFallsBack()
+    {
+        FakeHost.Reset(); At(14, 40);
+        var p = new FakePlanner { InSight = ClearFromStart, GivePlan = true };
+        var nav = new Nav(Square(), idx: 2, planner: p);
+        nav.E.KeepWaypointAfterPause = () => true;
+        nav.Tick();
+        nav.E.Stop();
+        At(14, 52);
+        nav.Run(1.0);
+        Check.Eq(LogCount("no spot of the route near it in sight"), 1, "said: nothing in sight");
+        Check.Eq(LogCount("started (back from a pause, [2] is behind a wall"), 1, "the map's way to [2] instead");
+        Check.True(nav.Recovery.Contains("via fake planner"), $"walking it ({nav.Recovery})");
+
+        // And no way on the map either: as before (straight on, the stuck escapes if it sticks).
+        FakeHost.Reset(); At(14, 40);
+        var q = new FakePlanner { InSight = ClearFromStart };
+        var nav2 = new Nav(Square(), idx: 2, planner: q);
+        nav2.E.KeepWaypointAfterPause = () => true;
+        nav2.Tick();
+        nav2.E.Stop();
+        At(14, 52);
+        nav2.Run(1.0);
+        Check.Eq(LogCount("result: no plan"), 1, "no plan: said so");
+        Check.Eq(nav2.Idx, 2, "still on to [2]");
+    }
+
+    private static void InSightInterrupted()
+    {
+        FakeHost.Reset(); At(14, 40);
+        var p = new FakePlanner { InSight = Walls(SideRoom) };
+        var nav = new Nav(Square(), idx: 2, planner: p);
+        nav.E.KeepWaypointAfterPause = () => true;
+        nav.Tick();
+        nav.E.Stop();
+        At(14, 52);
+        nav.Run(1.0);
+        Check.Eq(LogCount("walking to the route in sight first"), 1, "the walk started");
+
+        // Another rock thrower before it gets out, fought where it stands: looked at again (still in the side room).
+        nav.E.Stop();
+        nav.Run(1.0);
+        Check.Eq(LogCount("cancelled, another pause"), 1, "the walk was dropped for the fight");
+        Check.Eq(LogCount("walking to the route in sight first"), 2, "and laid again from where the fight ended");
+
+        // A third fight that ends out on the leg: [2] is in sight from there, so no walk at all.
+        nav.E.Stop();
+        At(30, 40);
+        nav.Run(1.0);
+        Check.Eq(LogCount("cancelled, another pause"), 2, "dropped again");
+        Check.Eq(LogCount("walking to the route in sight first"), 2, "nothing new laid: [2] is in sight");
+        Check.Eq(nav.Recovery, "none", "straight on to [2]");
+        Check.Eq(nav.Idx, 2, "on to [2]");
+    }
+
+    // ── Long walks through fights, and the start on foot (11-29) ─────────────
+    // Lugian Excavations again: the patrol laid again mid-dungeon started at [0] 425 yd off, and the map's way there was
+    // broken into by a fight every 10-30 s. Every re-plan was nearer, but the third ended the walk ("out of re-plans") and
+    // nav steered straight at [0] through the cave walls until the next fight.
+
+    private static void LongWalkThroughFights()
+    {
+        FakeHost.Reset(); At(14, 40);
+        double walk = 530;
+        var p = new FakePlanner { InSight = ClearFromStart, WalkYd = _ => walk };
+        var nav = new Nav(Square(), idx: 2, planner: p);
+        nav.E.KeepWaypointAfterPause = () => true;
+        nav.Tick();
+        nav.E.Stop();
+        At(14, 52);
+        nav.Run(1.0);
+        Check.Eq(LogCount("started (back from a pause, [2] is behind a wall"), 1, "the map's way to [2]");
+
+        // Five fights on the way, each ending 10 yd from where it began, the walk 40 yd shorter each time.
+        for (int k = 0; k < 5; k++)
+        {
+            nav.E.Stop();
+            At(14, k % 2 == 0 ? 62 : 52);
+            walk -= 40;
+            nav.Run(1.0);
+        }
+        Check.Eq(LogCount("re-planned after a pause"), 5, "planned again after each fight");
+        Check.Eq(LogCount("out of re-plans"), 0, "never out of re-plans while each is nearer");
+        Check.Eq(LogCount("(no nearer"), 0, "none said to be no nearer");
+        Check.True(nav.Recovery.Contains("via fake planner"), $"still walking it ({nav.Recovery})");
+        Check.Eq(LogCount("attempt 2/"), 0, "no second recovery counted against [2]");
+        Check.Eq(LogCount("FAILED"), 0, "nothing failed");
+
+        // Fights that pull it back as far each time: three bring it no nearer, the fourth ends the walk as before.
+        for (int k = 0; k < 4; k++)
+        {
+            nav.E.Stop();
+            At(14, k % 2 == 0 ? 52 : 62);
+            nav.Run(1.0);
+        }
+        Check.Eq(LogCount("(no nearer: 1/3)") + LogCount("(no nearer: 2/3)") + LogCount("(no nearer: 3/3)"), 3, "three said to be no nearer");
+        Check.Eq(LogCount("out of re-plans (3 brought it no nearer than 330yd)"), 1, "then out of re-plans, saying why");
+        Check.False(nav.Recovery.Contains("via fake planner"), $"that walk is over ({nav.Recovery})");
+    }
+
+    private static void NearestOnFootPick()
+    {
+        // The lap's [0] across the dungeon; the lap crosses the character's cave later. [7] is nearest but behind a wall,
+        // [8] has no way there on the map, [9] is a short walk.
+        var route = Route(RT.Circular,
+            Pt(425, 0), Pt(300, 0), Pt(200, 0), Pt(120, 0), Pt(80, 0), Pt(60, 0), Pt(40, 0),
+            Pt(20, 0), Pt(0, 25), Pt(0, 30), Pt(-60, 0), Pt(-140, 0));
+        var walks = new Dictionary<int, double?> { [0] = 520, [7] = 300, [8] = null, [9] = 35 };
+        var asked = new List<int>();
+        double? Walk(NavPoint p)
+        {
+            int i = route.Points.IndexOf(p);
+            asked.Add(i);
+            if (walks.TryGetValue(i, out var w)) return w;
+            var (n, e) = NE(p);
+            return Math.Sqrt(n * n + e * e) * 1.2;
+        }
+        int best = NavigationEngine.NearestOnFoot(route, 0, false, 0, NS0, EW0, Walk, out double yd, candidatesNearest: 6);
+        Check.Eq(best, 9, "the short walk, not the nearer one behind the wall, the one with no way, or [0]");
+        Check.True(Math.Abs(yd - 35) < 1e-9, $"its walk ({yd:F1} yd)");
+        Check.Eq(string.Join(",", asked.OrderBy(i => i)), "0,5,6,7,8,9,10", "the six nearest and the old start asked, no more");
+
+        Check.Eq(NavigationEngine.NearestOnFoot(route, 0, false, 0, NS0, EW0, _ => null, out _, candidatesNearest: 6), -1,
+                 "no walk to any: -1 (the patrol keeps its start)");
+        walks[0] = 10;
+        Check.Eq(NavigationEngine.NearestOnFoot(route, 0, false, 0, NS0, EW0, Walk, out _, candidatesNearest: 6), 0,
+                 "the old start the shortest walk: kept");
+
+        // Steps are never picked (a portal or a chat point between).
+        var steps = Route(RT.Circular, Pt(300, 0), Pt(5, 0, T.Chat), Pt(20, 0));
+        Check.Eq(NavigationEngine.NearestOnFoot(steps, 0, false, 0, NS0, EW0, p => 1.0, out _), 2, "a tie goes to the nearer; never the chat point");
+    }
+
+    // ── The same on the real map: Lugian Excavations (0x02E7) ───────────────
+
+    /// <summary>The dungeon patrol laid 2026-11-28 18:50:47 from cell 02E70285 (71 points; world x, y, z).</summary>
+    private static readonly (double X, double Y, double Z)[] LugianPatrol =
+    {
+        (401.5, 43802.0, 18.0), (404.0, 43804.5, 18.0), (404.0, 43849.5, 18.0), (406.5, 43852.0, 18.0), (513.0, 43852.0, 18.0), (524.0, 43863.0, 18.0),
+        (524.0, 43899.5, 18.0), (526.5, 43902.0, 18.0), (631.5, 43902.0, 12.0), (634.0, 43904.5, 12.0), (634.0, 43922.0, 12.0), (634.0, 43904.5, 12.0),
+        (636.5, 43902.0, 12.0), (703.0, 43902.0, 0.0), (724.0, 43907.0, 0.0), (744.0, 43927.0, 0.0), (734.0, 43957.0, 0.0), (739.0, 44012.0, 0.0),
+        (754.0, 44017.0, 0.0), (774.0, 44047.0, 0.0), (784.0, 44057.0, 0.0), (774.0, 44087.0, 0.0), (784.0, 44117.0, 0.0), (774.0, 44147.0, 0.0),
+        (784.0, 44177.0, 0.0), (814.0, 44187.0, 0.0), (824.0, 44197.0, 0.0), (824.0, 44217.0, 0.0), (844.0, 44237.0, 0.0), (834.0, 44267.0, 0.0),
+        (845.0, 44312.0, 0.0), (854.0, 44312.0, 0.0), (845.0, 44312.0, 0.0), (834.0, 44267.0, 0.0), (844.0, 44237.0, 0.0), (824.0, 44217.0, 0.0),
+        (824.0, 44197.0, 0.0), (784.0, 44167.0, 0.0), (774.0, 44157.0, 0.0), (774.0, 44137.0, 0.0), (784.0, 44127.0, 0.0), (784.0, 44107.0, 0.0),
+        (774.0, 44097.0, 0.0), (774.0, 44077.0, 0.0), (784.0, 44067.0, 0.0), (779.0, 44052.0, 0.0), (749.0, 44012.0, 0.0), (734.0, 43997.0, 0.0),
+        (734.0, 43947.0, 0.0), (744.0, 43937.0, 0.0), (739.0, 43922.0, 0.0), (719.0, 43902.0, 0.0), (656.5, 43902.0, 12.0), (654.0, 43899.5, 12.0),
+        (654.0, 43872.0, 12.0), (654.0, 43899.5, 12.0), (651.5, 43902.0, 12.0), (616.5, 43902.0, 12.0), (614.0, 43899.5, 12.0), (614.0, 43872.0, 12.0),
+        (614.0, 43899.5, 12.0), (611.5, 43902.0, 12.0), (526.5, 43902.0, 18.0), (524.0, 43899.5, 18.0), (524.0, 43863.0, 18.0), (513.0, 43852.0, 18.0),
+        (406.5, 43852.0, 18.0), (404.0, 43849.5, 18.0), (404.0, 43804.5, 18.0), (401.5, 43802.0, 18.0), (394.0, 43802.0, 18.0),
+    };
+
+    private static NavPoint World(double x, double y, double z)
+        => new() { Type = T.Point, NS = DungeonGeometry.WorldToNav(y), EW = DungeonGeometry.WorldToNav(x), Z = z / 240.0 };
+
+    /// <summary>Puts the fake character at a route point's nav coordinates.</summary>
+    private static void AtNav(NavPoint p)
+    {
+        _n = (p.NS - NS0) * 240.0; _e = (p.EW - EW0) * 240.0;
+        FakeHost.SetNavPosition(p.NS, p.EW);
+    }
+
+    /// <summary>The real planner's straight-walk answer (NavRecoveryPlanner.WalkInSightOn) on a real dungeon map, from the
+    /// fake character at height Z. No plans: a fallback shows as "no plan".</summary>
+    private sealed class GeoPlanner : INavRecoveryPlanner
+    {
+        public DungeonGeometry Geo = null!;
+        public double Z;
+        public NavPoint? LastClear;
+        public NavRecoveryPlan? TryPlan(NavPoint target, out string why) { why = "test planner: no plans"; return null; }
+        public NavAreaCheck CheckArea(uint playerCell, double tNs, double tEw, out string routeArea, out string playerArea)
+        { routeArea = playerArea = string.Empty; return NavAreaCheck.Match; }
+        public bool? StraightWalkInSight(NavPoint target)
+        {
+            bool? a = NavRecoveryPlanner.WalkInSightOn(Geo, NS0 + _n / 240.0, EW0 + _e / 240.0, Z, target);
+            if (a == true) LastClear = target;
+            return a;
+        }
+    }
+
+    private static void UseWhenPassingSightLugianRealDats()
+    {
+        string acDir = DunRouteTests.AcDir;
+        if (!Directory.Exists(acDir)) { Console.WriteLine("    (no dats on this PC: skipped)"); return; }
+        var loader = new GeometryLoader();
+        if (!loader.Initialize(acDir)) { Console.WriteLine("    (geometry loader failed: " + loader.StatusMessage + ")"); return; }
+        try
+        {
+            var geo = DungeonPathfinder.GetGeometry(0x02E7, loader.CellDat, loader.DungeonLOS);
+            Check.True(geo != null, "Lugian Excavations loaded");
+            if (geo == null) return;
+            var pts = LugianPatrol.Select(p => World(p.X, p.Y, p.Z)).ToList();
+            int n = pts.Count, seen = 0;
+            for (int i = 0; i < n; i++)
+            {
+                var a = pts[i];
+                var b = pts[(i + 1) % n];
+                if (NavRecoveryPlanner.WalkInSightOn(geo, a.NS, a.EW, a.Z * 240.0, b) != true) continue;
+                // A clear walk: an object at the leg's end is in sight from its start.
+                if (RynthAiPlugin.UseWhenPassingInSightOn(geo, a.NS, a.EW, a.Z * 240.0, b.NS, b.EW, b.Z * 240.0)) seen++;
+                else Console.WriteLine($"    [{i}]->[{(i + 1) % n}] a clear walk but the object not in sight");
+            }
+            Check.True(seen >= n - 4, $"objects at the ends of the clear patrol legs are in sight ({seen}/{n})");
+
+            var stuck = World(2 * 192 + 332.13, 0xE7 * 192 - 397.02, 0);
+            var behind = pts[15];
+            Check.False(RynthAiPlugin.UseWhenPassingInSightOn(geo, stuck.NS, stuck.EW, 0, behind.NS, behind.EW, behind.Z * 240.0),
+                "from the 18:56 stuck, an object at [15] (behind the wall) is not in sight");
+            Check.True(RynthAiPlugin.UseWhenPassingInSightOn(geo, stuck.NS, stuck.EW, 0, stuck.NS, stuck.EW, 0),
+                "an object where the character stands is in sight");
+        }
+        finally { DungeonPathfinder.InvalidateCache(); }
+    }
+
+    private static void InSightLugianRealDats()
+    {
+        string acDir = DunRouteTests.AcDir;
+        if (!Directory.Exists(acDir)) { Console.WriteLine("    (no dats on this PC: skipped)"); return; }
+        var loader = new GeometryLoader();
+        if (!loader.Initialize(acDir)) { Console.WriteLine("    (geometry loader failed: " + loader.StatusMessage + ")"); return; }
+        try
+        {
+            const uint lb = 0x02E7;
+            var graph = DungeonPathfinder.GetGraph(lb, loader.CellDat);
+            var geo = DungeonPathfinder.GetGeometry(lb, loader.CellDat, loader.DungeonLOS);
+            Check.True(geo != null && graph.Count > 250, $"Lugian Excavations loaded ({graph.Count} cells)");
+            if (geo == null) return;
+            var pts = LugianPatrol.Select(p => World(p.X, p.Y, p.Z)).ToList();
+            int n = pts.Count;
+
+            // The patrol's own legs: walked straight, so the map should call (nearly) all of them clear.
+            int clear = 0;
+            var notClear = new List<string>();
+            for (int i = 0; i < n; i++)
+            {
+                var a = pts[i];
+                bool? w = NavRecoveryPlanner.WalkInSightOn(geo, a.NS, a.EW, a.Z * 240.0, pts[(i + 1) % n]);
+                if (w == true) clear++; else notClear.Add($"[{i}]->[{(i + 1) % n}]={(w == null ? "?" : "no")}");
+            }
+            Console.WriteLine($"    patrol legs: {clear}/{n} clear walks{(notClear.Count > 0 ? "; not: " + string.Join(" ", notClear) : "")}");
+            Check.True(clear >= n - 3, $"the patrol's legs are clear walks on the map ({clear}/{n})");
+
+            // The 18:56:31 stuck: cell 02E70125 at local (332.13, -397.02, 0), heading for [15] 39.5 m off, standing at a wall.
+            var stuck = World(2 * 192 + 332.13, 0xE7 * 192 - 397.02, 0);
+            Check.Eq(NavRecoveryPlanner.WalkInSightOn(geo, stuck.NS, stuck.EW, 0, pts[15]), (bool?)false, "from where it stuck, no clear walk to [15]");
+
+            var route = new NavRouteParser { RouteType = RT.Circular };
+            route.Points.AddRange(pts);
+            FakeHost.Reset();
+            AtNav(World(734, 43917, 0));                 // on the leg [14]->[15] when the fight began
+            var gp = new GeoPlanner { Geo = geo, Z = 0 };
+            var nav = new Nav(route, idx: 15, other: gp);
+            nav.E.KeepWaypointAfterPause = () => true;
+            nav.Tick();
+            gp.LastClear = null;   // the walk to [15] from the leg, asked on its first tick (12-15)
+            nav.E.Stop();
+            AtNav(stuck);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            nav.Run(0.3);
+            sw.Stop();
+            // The route in sight from here ([16]->[17]) is outside the narrow window (12-14: the legs next to the
+            // waypoint only), so it takes the map's way to [15].
+            string line = FakeHost.Logs.FirstOrDefault(l => l.Contains("no spot of the route near it in sight")) ?? "(none)";
+            if (line == "(none)") foreach (var l in FakeHost.Logs.Where(l => l.Contains("Nav:"))) Console.WriteLine("      " + l);
+            Check.True(line.Contains("[15]") && line.Contains("the map's way there"), "from there the map's way to [15]: " + line);
+            Console.WriteLine($"    from the 18:56 stuck: {line.Replace("Nav: ", "")} [{sw.ElapsedMilliseconds} ms for the ticks]");
+
+            // Every room off the route on the patrol's levels: the patrol heading for the waypoint nearest it, but no clear walk
+            // there. How often is a route spot in sight found (the rest go to the map's way, through the doorways)?
+            int rooms = 0, blocked = 0, found = 0, none = 0;
+            long worstMs = 0;
+            foreach (uint cell in graph.Keys)
+            {
+                if (!geo.TryCellFloorCentre(cell, out double cx, out double cy, out double cz)) continue;
+                var c = World(cx, cy, cz);
+                int best = -1;
+                double bestD = double.MaxValue, onRoute = double.MaxValue;
+                for (int i = 0; i < n; i++)
+                {
+                    var p = pts[i];
+                    if (Math.Abs(p.Z * 240.0 - cz) > 3.0) continue;
+                    double d = Math.Sqrt(Math.Pow(DungeonGeometry.NavToWorld(p.EW) - cx, 2) + Math.Pow(DungeonGeometry.NavToWorld(p.NS) - cy, 2));
+                    if (d < bestD) { bestD = d; best = i; }
+                    var q = pts[(i + 1) % n];
+                    onRoute = Math.Min(onRoute, SegmentDistance(DungeonGeometry.NavToWorld(p.EW), DungeonGeometry.NavToWorld(p.NS),
+                                                                DungeonGeometry.NavToWorld(q.EW), DungeonGeometry.NavToWorld(q.NS), cx, cy));
+                }
+                if (best < 0 || bestD > 50 || onRoute < 3.0) continue;
+                rooms++;
+                if (NavRecoveryPlanner.WalkInSightOn(geo, c.NS, c.EW, cz, pts[best]) != false) continue;
+                blocked++;
+
+                FakeHost.Reset();
+                AtNav(World(cx + 2, cy, cz));
+                var g = new GeoPlanner { Geo = geo, Z = cz };
+                var nv = new Nav(route, idx: best, other: g);
+                nv.E.KeepWaypointAfterPause = () => true;
+                nv.Tick();
+                nv.E.Stop();
+                AtNav(c);
+                var t0 = System.Diagnostics.Stopwatch.StartNew();
+                nv.Tick();
+                worstMs = Math.Max(worstMs, t0.ElapsedMilliseconds);
+                if (FakeHost.Logs.Any(l => l.Contains("walking to the route in sight first"))) found++;
+                else if (FakeHost.Logs.Any(l => l.Contains("no spot of the route near it in sight"))) none++;
+            }
+            Console.WriteLine($"    rooms off the route: {rooms}; no clear walk to the nearest waypoint from {blocked}; the route in sight found from {found}, "
+                              + $"nothing in sight (the map's way) from {none}; slowest resume {worstMs} ms");
+            Check.Eq(found + none, blocked, "every blocked case ends in a walk to the route in sight or the map's way");
+            Check.True(blocked == 0 || found * 2 >= blocked, $"the route in sight is found from most of them ({found}/{blocked})");
+            Check.True(worstMs < 100, $"a resume's search takes under 100 ms ({worstMs} ms)");
+        }
+        finally { DungeonPathfinder.InvalidateCache(); }
+    }
+
+    private static double SegmentDistance(double ax, double ay, double bx, double by, double x, double y)
+    {
+        double dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+        double t = l2 < 1e-12 ? 0 : Math.Clamp(((x - ax) * dx + (y - ay) * dy) / l2, 0, 1);
+        return Math.Sqrt(Math.Pow(ax + dx * t - x, 2) + Math.Pow(ay + dy * t - y, 2));
     }
 
     private static void ResumeNearestOff()
@@ -720,6 +1489,24 @@ internal static class NavEngineTests
         Check.Eq(IndexOf(nav, p.PlanTargets.FirstOrDefault()), 12, "heading back, it rejoins at [12] (the route backwards), not [11] or [14]");
     }
 
+    // 2026-11-17, a DreamWeave Thread in 0x0278: stuck for good, the explore laid its walk again round that way, but a
+    // rebuff had started (navigation doesn't run then) and the engine still said stuck for good: the explore laid it
+    // again five times in 2.4 s, closing a real opening each time, until the walk reached nothing and it ended.
+    private static void StuckForGoodBelongsToItsRoute()
+    {
+        FakeHost.Reset(); At(10.5, 2);
+        var p = new FakePlanner();   // no plans: each detour attempt fails at once
+        var nav = new Nav(Line(RT.Circular, 16, 3), idx: 1, planner: p);
+        var tgt = nav.S.CurrentRoute.Points[nav.Idx];
+        Face((tgt.NS - NS0) * 240.0, (tgt.EW - EW0) * 240.0);
+        for (int i = 0; i < 3000 && !nav.E.DetoursUsedUpAndStuck; i++) nav.Tick(100);
+        Check.True(nav.E.DetoursUsedUpAndStuck, $"standing still: every detour tried, stuck for good ({p.PlanTargets.Count} tried)");
+        nav.S.CurrentRoute = Line(RT.Circular, 16, 3);   // laid again; no tick (a rebuff)
+        Check.False(nav.E.DetoursUsedUpAndStuck, "a route put in since: not stuck on it before navigation has walked it");
+        nav.Tick(100);
+        Check.False(nav.E.DetoursUsedUpAndStuck, "and navigation running it starts the count again");
+    }
+
     // ── Different area ────────────────────────────────────────────────────────
 
     private static void AreaHold()
@@ -737,7 +1524,8 @@ internal static class NavEngineTests
 
         nav.Run(12);
         Check.Eq(FakeHost.Chat.Count(c => c.Contains("different area")), 1, "still one chat line after 12 s");
-        Check.True(p.AreaCalls >= 4 && p.AreaCalls <= 5, $"asked again every 3 s while held ({p.AreaCalls} calls in 12 s)");
+        // 1 for the waypoint, 1 for the one look along the route for a waypoint here (not repeated), 4 rechecks.
+        Check.True(p.AreaCalls >= 5 && p.AreaCalls <= 6, $"asked again every 3 s while held ({p.AreaCalls} calls in 12 s)");
         Check.Eq(p.PlanTargets.Count, 0, "no detour is tried");
         Check.Eq(FakeHost.Jumps, 0, "no escape jumps");
         Check.Eq(nav.Idx, 1, "the waypoint is kept");
@@ -821,6 +1609,129 @@ internal static class NavEngineTests
         nav.Run(1);
         Check.Eq(p.AreaCalls, 0, "never asked");
         Check.True(FakeHost.AutoRun, "walks toward the waypoint");
+    }
+
+    // ── Different area after a portal / a load (2026-11-01) ──────────────────
+
+    /// <summary>A planner that says Match where <paramref name="here"/> holds (yards north, east of the origin), Mismatch elsewhere.</summary>
+    private static FakePlanner AreaWhere(Func<double, double, bool> here, string routeArea = "the landscape", string playerArea = "in dungeon 0x5756")
+        => new() { AreaAt = (ns, ew) => here((ns - NS0) * 240.0, (ew - EW0) * 240.0) ? NavAreaCheck.Match : NavAreaCheck.Mismatch,
+                   RouteArea = routeArea, PlayerArea = playerArea };
+
+    /// <summary>Puts the fake character in an indoor cell of the landblock it stands in.</summary>
+    private static void Indoors() => FakeHost.PlayerPose = ((FakeHost.PlayerPose.Cell & 0xFFFF0000u) | 0x0124, FakeHost.PlayerPose.X, FakeHost.PlayerPose.Y, FakeHost.PlayerPose.Z);
+
+    private static void AreaCarryOnRecallHere()
+    {
+        // The logged case: a Circular route that starts with a recall cast in the home dungeon, then walks
+        // the landscape to a portal. Loaded (or the macro started) in the dungeon, nav was on [2] out on the
+        // landscape (the "nearest" point by map distance) and held for good.
+        FakeHost.Reset(); At(-500, -500); Indoors();
+        var recall = Pt(-500, -500, T.Recall); recall.SpellId = 4198;
+        var route = Route(RT.Circular, recall, Pt(100, 0), Pt(110, 0), Pt(120, 0));
+        var p = AreaWhere((n, e) => n < -400);
+        var nav = new Nav(route, idx: 2, planner: p);
+        nav.Tick();
+        Check.Eq(nav.Idx, 0, "carries on from [0], the recall cast here (the loop goes on to it)");
+        Check.True(FakeHost.Chat.Exists(c => c.Contains("carrying on from [0]") && c.Contains("Recall")), "says so in chat, naming the step");
+        Check.Eq(FakeHost.Chat.Count(c => c.Contains("different area")), 0, "no hold line");
+        Check.False(nav.S.NavIsStuck, "not flagged stuck");
+        Check.Eq(nav.Recovery, "none", "no area hold");
+        nav.Run(1.0);
+        Check.Eq(nav.E.GetStateSnapshot().PortalState, "FiringAction", "and casts the recall");
+    }
+
+    private static void AreaCarryOnIntoDungeon()
+    {
+        // A Once route: landscape [0]-[1], the portal at [2] (used out there), then the dungeon [3]-[4].
+        // The character went through (or was put) inside with nav still on [1]: on to [3], not a hold.
+        FakeHost.Reset(); At(-300, 0); Indoors();
+        var portal = Pt(20, 0, T.PortalNPC); portal.TargetName = "Abandoned Experiment";
+        var route = Route(RT.Once, Pt(0, 0), Pt(10, 0), portal, Pt(-290, 0), Pt(-280, 0));
+        var nav = new Nav(route, idx: 1, planner: AreaWhere((n, e) => n < -200));
+        nav.Tick();
+        Check.Eq(nav.Idx, 3, "carries on from [3], the first waypoint inside (the portal step out there is passed)");
+        nav.Run(0.5);
+        Check.True(FakeHost.AutoRun, "walks toward [3]");
+        Check.Eq(FakeHost.Chat.Count(c => c.Contains("different area")), 0, "never held");
+
+        // Nothing is walked out of order on a Once route: points before the current one are never picked.
+        FakeHost.Reset(); At(-330, 0); Indoors();   // 40 yd from [0]: not standing at the way out
+        var back = new Nav(Route(RT.Once, Pt(-290, 0), Pt(10, 0), Pt(20, 0)), idx: 1, planner: AreaWhere((n, e) => n < -200));
+        back.Tick();
+        Check.Eq(back.Idx, 1, "a Once route never goes back to [0]");
+        Check.Eq(FakeHost.Chat.Count(c => c.Contains("nothing ahead on it is here")), 1, "it holds and says nothing ahead is here");
+    }
+
+    private static void AreaCarryOnLinearBack()
+    {
+        FakeHost.Reset(); At(-330, 0); Indoors();   // 40 yd from [0]: not standing at the way out
+        var nav = new Nav(Route(RT.Linear, Pt(-290, 0), Pt(10, 0), Pt(20, 0)), idx: 1, planner: AreaWhere((n, e) => n < -200));
+        nav.Tick();
+        Check.Eq(nav.Idx, 0, "nothing ahead to the end: back from it to [0]");
+        Check.Eq(nav.E.GetStateSnapshot().LinearDir, -1, "reached heading back");
+    }
+
+    private static void AreaBoundaryNotCarried()
+    {
+        // The route walks into a portal at [1]; [0] is in this area too. Standing at [1] (the way out), it
+        // walks on through as before rather than turning back to [0].
+        FakeHost.Reset(); At(0.5, 0);
+        var nav = new Nav(Route(RT.Circular, Pt(-20, 0), Pt(0, 0), Pt(900, 0)), idx: 2, planner: AreaWhere((n, e) => n < 100, "dungeon 0x01D9", "on the landscape"));
+        nav.Tick();
+        Check.Eq(nav.Idx, 2, "keeps the waypoint past the portal");
+        Check.True(nav.S.NavStatusLine.Contains("walking on through"), "the grace walk");
+        Check.False(FakeHost.Chat.Exists(c => c.Contains("carrying on")), "no carry-on");
+    }
+
+    private static void AreaNoneHereDungeon()
+    {
+        FakeHost.Reset(); At(-500, -500); Indoors();
+        var nav = new Nav(Route(RT.Circular, Pt(100, 0), Pt(110, 0), Pt(120, 0)), idx: 1, planner: AreaWhere((n, e) => false));
+        nav.Tick();
+        Check.False(FakeHost.AutoRun, "held");
+        var lines = FakeHost.Chat.Where(c => c.Contains("different area")).ToList();
+        Check.Eq(lines.Count, 1, "one chat line");
+        Check.True(lines.Count == 1 && lines[0].Contains("nothing ahead on it is here") && lines[0].Contains("press Patrol"),
+            $"it says what to do ({(lines.Count > 0 ? lines[0] : "")})");
+        Check.True(nav.S.NavStatusLine.Contains("press Patrol") && nav.S.NavStatusLine.Contains("the landscape"), $"status says it too ({nav.S.NavStatusLine})");
+        Check.True(nav.S.NavAreaHoldOffersPatrol, "the nav window offers the Patrol button");
+        nav.Run(12);
+        Check.Eq(FakeHost.Chat.Count(c => c.Contains("different area")), 1, "still one line after 12 s of rechecks");
+        Check.Eq(nav.Idx, 1, "the waypoint is kept");
+    }
+
+    private static void AreaNoneHereLandscape()
+    {
+        FakeHost.Reset(); At(30, 0);
+        var nav = new Nav(Route(RT.Circular, Pt(0, 0), Pt(50, 0)), idx: 1, planner: new FakePlanner { Area = NavAreaCheck.Mismatch });
+        nav.Tick();
+        var line = FakeHost.Chat.FirstOrDefault(c => c.Contains("different area")) ?? "";
+        Check.True(line.Contains("load a route for here") && !line.Contains("Patrol"), $"load a route, no Patrol on the landscape ({line})");
+        Check.False(nav.S.NavAreaHoldOffersPatrol, "no Patrol button");
+    }
+
+    private static void AreaReloadAndPatrol()
+    {
+        FakeHost.Reset(); At(-500, -500); Indoors();
+        var p = AreaWhere((n, e) => n < -400);
+        var landscape = Route(RT.Circular, Pt(100, 0), Pt(110, 0));
+        var nav = new Nav(landscape, idx: 1, planner: p);
+        nav.Tick();
+        Check.Eq(FakeHost.Chat.Count(c => c.Contains("different area")), 1, "held, said once");
+
+        // The player loads the same nav file again: a new route object, the same hold - and it says so again.
+        nav.S.CurrentRoute = Route(RT.Circular, Pt(100, 0), Pt(110, 0));
+        nav.Run(0.3);
+        Check.Eq(FakeHost.Chat.Count(c => c.Contains("different area")), 2, "the load is answered: still nothing here, said again");
+
+        // Patrol (or a route for this dungeon) replaces it: walks at once, the hold and its button are gone.
+        nav.S.CurrentRoute = Route(RT.Circular, Pt(-490, -500), Pt(-480, -500));
+        nav.S.ActiveNavIndex = 0;
+        nav.Run(0.5);
+        Check.True(FakeHost.AutoRun, "walking the route for here");
+        Check.Eq(nav.Recovery, "none", "no hold");
+        Check.False(nav.S.NavAreaHoldOffersPatrol, "no Patrol button any more");
     }
 
     private static void ContainingCellByFloor()
@@ -925,14 +1836,245 @@ internal static class NavEngineTests
         var nav = new Nav(Route(RT.Circular, Pt(50, 0)));
         nav.S.FollowMode = true;
         nav.S.FollowTargetId = leader;
-        LeaderAt(4, 0); nav.Tick();
-        Check.False(FakeHost.AutoRun, "4 yd: inside reach + 3 (4.5), stays put");
-        LeaderAt(6, 0); nav.Tick();
-        Check.True(FakeHost.AutoRun, "6 yd: follows");
-        LeaderAt(2, 0); nav.Tick();
-        Check.True(FakeHost.AutoRun, "2 yd: still closing in (it used to stop at 5)");
-        LeaderAt(1.2, 0); nav.Tick();
-        Check.False(FakeHost.AutoRun, "1.2 yd: within the 1.5 yd reach, stops");
+        LeaderAt(2.5, 0); nav.Tick();
+        Check.False(FakeHost.AutoRun, "a standing leader 2.5 yd off: inside reach + 1.5 (3), stays put");
+        LeaderAt(5.5, 0); nav.Tick();
+        Check.True(FakeHost.AutoRun, "they move off: follows at once");
+        At(3, 0); LeaderAt(5.6, 0); nav.Tick();
+        Check.True(FakeHost.AutoRun, "2.6 yd behind one still moving: keeps going (their spot only updates about once a second)");
+        nav.Run(2.0);
+        Check.False(FakeHost.AutoRun, "they stand: stops");
+
+        // Standing, from a stop: 5 yd is inside stop + 3 (6), 8 yd is past it.
+        FakeHost.Reset(); At(0, 0); Face(10, 0);
+        var rest = new Nav(Route(RT.Circular, Pt(50, 0)));
+        rest.S.FollowMode = true;
+        rest.S.FollowTargetId = leader;
+        LeaderAt(2.5, 0); rest.Tick();
+        LeaderAt(5, 0); rest.Run(2.0);
+        Check.True(FakeHost.AutoRun, "5 yd, after they moved: closing in");
+        At(2.5, 0); rest.Run(0.3);
+        Check.False(FakeHost.AutoRun, "2.5 yd: stops");
+        At(0, 0); rest.Run(0.3);
+        Check.False(FakeHost.AutoRun, "5 yd from a standing leader after a stop: stays put");
+        At(-3, 0); rest.Run(0.3);
+        Check.True(FakeHost.AutoRun, "8 yd: goes again");
+    }
+
+    private const uint FlLeader = 0x50000077, FlPortal = 0x7018A07F, FlMe = 0x50000001;
+
+    private static void FlLeaderAt(double north, double east)
+    {
+        uint cell = FakeHost.NavCell(NS0 + north / 240.0, EW0 + east / 240.0, out float x, out float y);
+        FakeHost.Positions[FlLeader] = (cell, x, y, 0f);
+    }
+
+    /// <summary>Following a leader who runs 24 yd north, the character 5 yd behind.</summary>
+    private static Nav FollowRig(out WorldObjectCache cache)
+    {
+        FakeHost.Reset(); At(0, 0); Face(10, 0);
+        FakeHost.WeaponCalls = true;   // UseObject
+        cache = FakeHost.MakeCache(FakeHost.Create(), FlMe, new List<uint>());
+        var nav = new Nav(Route(RT.Circular, Pt(50, 0)));
+        nav.E.SetWorldObjectCache(cache);
+        nav.S.FollowMode = true;
+        nav.S.FollowTargetId = FlLeader;
+        for (int n = 3; n <= 24; n += 3) { FlLeaderAt(n, 0); At(Math.Max(0, n - 5), 0); nav.Run(0.5); }
+        Check.True(FakeHost.AutoRun, "rig: following");
+        return nav;
+    }
+
+    private static void PortalAppears(WorldObjectCache cache, double north)
+    {
+        uint cell = FakeHost.NavCell(NS0 + north / 240.0, EW0, out float x, out float y);
+        FakeHost.Names[FlPortal] = "Portal to Holtburg";
+        FakeHost.ItemTypes[FlPortal] = 0x10000;
+        FakeHost.Positions[FlPortal] = (cell, x, y, 0f);
+        cache.OnCreateObject(FlPortal);
+        for (int i = 0; i < 5; i++) cache.Tick();
+        Check.True(cache.GetLandscapeObjects().Any(o => (uint)o.Id == FlPortal && o.ObjectClass == RynthCore.Loot.AcObjectClass.Portal), "rig: the portal is known as one");
+    }
+
+    private static void FollowPortal(bool known)
+    {
+        var nav = FollowRig(out var cache);
+        if (known) PortalAppears(cache, 27);
+        nav.Run(0.3);
+        FlLeaderAt(33000, 4000);   // gone: the server's next spot for them is the far side
+        nav.Run(0.5);
+        Check.Eq(FakeHost.Uses.Count, 0, "not used from 8 yd off");
+        Check.True(FakeHost.AutoRun && (FakeHost.HeadingDeg < 20 || FakeHost.HeadingDeg > 340), $"walks on north to where they were, not after them ({FakeHost.HeadingDeg:F0})");
+        if (!known) PortalAppears(cache, 27);
+        At(23, 0); nav.Run(0.6);
+        At(25, 0); nav.Run(0.6);
+        Check.True(FakeHost.Uses.Contains(FlPortal), "the portal is used once it is near");
+        Check.True(FakeHost.Logs.Any(l => l.Contains(known ? "the leader jumped by portal" : "came into view")), "and the log says which way it was found");
+    }
+
+    private static void FollowPortalChoice()
+    {
+        const uint Beside = 0x7018A07E;
+        var nav = FollowRig(out var cache);       // they run north at 6 yd/s, last seen at 24
+        PortalAppears(cache, 29);                 // ahead on their way
+        uint cell = FakeHost.NavCell(NS0 + 22 / 240.0, EW0 + 4 / 240.0, out float x, out float y);
+        FakeHost.Names[Beside] = "Portal to Kryst"; FakeHost.ItemTypes[Beside] = 0x10000; FakeHost.Positions[Beside] = (cell, x, y, 0f);
+        cache.OnCreateObject(Beside);             // nearer their last spot, off their way
+        for (int i = 0; i < 5; i++) cache.Tick();
+        nav.Run(0.4);
+        FlLeaderAt(33000, 4000);
+        nav.Run(1.0);
+        At(26, 0); nav.Run(0.6);
+        Check.True(FakeHost.Uses.Contains(FlPortal) && !FakeHost.Uses.Contains(Beside), $"the one ahead is used ({string.Join(", ", FakeHost.Uses.Select(u => u.ToString("X8")))})");
+        Check.Eq(FakeHost.Logs.Count(l => l.Contains("the leader jumped by portal")), 1, "chosen once");
+    }
+
+    private static void FollowPortalByPlace()
+    {
+        Check.Eq(string.Join("|", new[] { "Portal to Holtburg", "Lin Portal", "Facility Hub" }.Select(NavigationEngine.PortalPlace)), "Holtburg|Lin|Facility Hub", "the place in a portal's name");
+        const string Atlas = "{\"id\":1,\"op\":\"atlas\",\"state\":\"done\",\"detail\":\"\",\"result\":{\"places\":[{\"name\":\"Holtburg\",\"kind\":\"Portal\",\"ns\":45.0,\"ew\":32.3},"
+            + "{\"name\":\"Holtburg South\",\"kind\":\"Town\",\"ns\":1.0,\"ew\":2.0},{\"name\":\"Holtburg\",\"kind\":\"Town\",\"ns\":42.1,\"ew\":33.6}]}}";
+        Check.True(RynthAiPlugin.TryReadPlace(Atlas, "holtburg", out var at) && at == (42.1, 33.6), $"the town of that name from the Atlas ({at})");
+        Check.False(RynthAiPlugin.TryReadPlace("{\"id\":1,\"state\":\"queued\",\"result\":null}", "Holtburg", out _), "not done yet: asked again");
+
+        // They run north for Kara's portal and turn off into Holtburg's beside it.
+        const uint Beside = 0x7018A07E;
+        foreach (bool known in new[] { true, false })
+        {
+            var nav = FollowRig(out var cache);
+            nav.E.PlaceOf = n => !known ? null : n switch
+            {
+                "Holtburg" => (NS0 + 6000 / 240.0, EW0 + 3000 / 240.0),
+                "Kara" => (NS0 - 6000 / 240.0, EW0),
+                _ => null,
+            };
+            PortalAppears(cache, 29);
+            FakeHost.Names[FlPortal] = "Portal to Kara";
+            uint cell = FakeHost.NavCell(NS0 + 27 / 240.0, EW0 + 5 / 240.0, out float x, out float y);
+            FakeHost.Names[Beside] = "Portal to Holtburg"; FakeHost.ItemTypes[Beside] = 0x10000; FakeHost.Positions[Beside] = (cell, x, y, 0f);
+            cache = FakeHost.MakeCache(FakeHost.Create(), FlMe, new[] { FlPortal, Beside });
+            nav.E.SetWorldObjectCache(cache);
+            nav.Run(2.2);                       // the list of portals is read again every 2 s
+            FlLeaderAt(24.5, 0); nav.Run(0.3);
+            FlLeaderAt(6000, 3100);
+            nav.Run(0.5);
+            At(26, 1); nav.Run(0.6);
+            uint want = known ? Beside : FlPortal;
+            Check.True(FakeHost.Uses.Count > 0 && FakeHost.Uses.All(u => u == want), $"{(known ? "they came out in Holtburg: its portal" : "towns not known: the one ahead, as before")} ({string.Join(", ", FakeHost.Uses.Select(u => u.ToString("X8")))})");
+        }
+    }
+
+    private static void FollowClickedPortal()
+    {
+        const uint Beside = 0x7018A07E;
+        byte[] Motion(uint who, byte type, bool own, uint target) => BitConverter.GetBytes(who).Concat(new byte[6])
+            .Concat(new byte[] { (byte)(own ? 1 : 0), 0, type, 0, 0x3D, 0 }).Concat(BitConverter.GetBytes(target)).ToArray();
+
+        foreach (var (what, type, by, then, town, want) in new[]
+        {
+            ("walking to it", (byte)6, FlLeader, false, false, Beside),
+            ("turning to it", (byte)8, FlLeader, false, false, Beside),
+            ("somebody else's click", (byte)6, 0x50000099u, false, false, FlPortal),
+            ("called off by their own step", (byte)6, FlLeader, true, false, FlPortal),
+            ("clicked, but named for another town than they are in", (byte)6, FlLeader, false, true, FlPortal),
+        })
+        {
+            var nav = FollowRig(out var cache);
+            PortalAppears(cache, 29);                  // ahead on their way
+            FakeHost.Names[FlPortal] = "Facility Hub";
+            uint cell = FakeHost.NavCell(NS0 + 23 / 240.0, EW0 + 6 / 240.0, out float x, out float y);
+            FakeHost.Names[Beside] = town ? "Portal to Kara" : "Deep Cave"; FakeHost.ItemTypes[Beside] = 0x10000; FakeHost.Positions[Beside] = (cell, x, y, 0f);
+            nav.E.SetWorldObjectCache(FakeHost.MakeCache(FakeHost.Create(), FlMe, new[] { FlPortal, Beside }));
+            nav.E.PlaceOf = n => n == "Kara" ? (NS0 - 6000 / 240.0, EW0) : null;
+            nav.Run(2.2);
+            nav.E.NoteMotion(Motion(by, type, own: false, Beside));
+            if (then) nav.E.NoteMotion(Motion(FlLeader, 0, own: true, 0));
+            FlLeaderAt(24.5, 0); nav.Run(0.3);
+            FlLeaderAt(6000, 3000);
+            nav.Run(0.5);
+            At(26, 3); nav.Run(0.8);
+            Check.True(FakeHost.Uses.Count > 0 && FakeHost.Uses.All(u => u == want), $"{what}: {(want == Beside ? "the clicked one" : "the one ahead")} ({string.Join(", ", FakeHost.Uses.Select(u => u.ToString("X8")))})");
+        }
+    }
+
+    private static void FollowStopsWithThem()
+    {
+        // id, three sequences, their own, pad, type 0, flags, stance; then flags, stance, forward command, forward speed
+        byte[] Step(ushort forward) => BitConverter.GetBytes(FlLeader).Concat(new byte[6]).Concat(new byte[] { 1, 0, 0, 0, 0x3D, 0 })
+            .Concat(BitConverter.GetBytes(forward != 0 ? 0x07u : 0x01u)).Concat(BitConverter.GetBytes((ushort)0x3D))
+            .Concat(forward != 0 ? BitConverter.GetBytes(forward).Concat(BitConverter.GetBytes(2.5f)) : Array.Empty<byte>()).ToArray();
+
+        foreach (bool told in new[] { true, false })
+        {
+            var nav = FollowRig(out _);
+            nav.E.NoteMotion(Step(0x07));
+            FlLeaderAt(25, 0); At(23.4, 0); nav.Tick(100);
+            Check.True(FakeHost.AutoRun, "1.6 yd behind one who runs: runs on");
+            if (told) nav.E.NoteMotion(Step(0));
+            nav.Tick(100);
+            Check.Eq(FakeHost.AutoRun, !told, told ? "they stopped: stops at once" : "without the word: not yet, their spot is a second old");
+        }
+
+        // They set off again: with them at once, the way they face, though their spot is still the old one.
+        var off = FollowRig(out _);
+        FlLeaderAt(24, 0); At(22.5, 0); off.E.NoteMotion(Step(0)); off.Run(0.4);
+        Check.False(FakeHost.AutoRun, "they stand, 1.5 yd off: stands");
+        FakeHost.ObjectHeadings[FlLeader] = 90f;   // they turned east
+        off.E.NoteMotion(Step(0x07)); off.Run(0.5);
+        Check.True(FakeHost.AutoRun, "they set off: so does he, before their spot changes");
+        Check.True(FakeHost.HeadingDeg is > 40 and < 100, $"the way they face, east ({FakeHost.HeadingDeg:F0})");
+        off.Run(2.0);
+        Check.False(FakeHost.AutoRun, "no new spot in 1.5 s: waits again");
+        Check.Eq(string.Join(",", new ushort[] { 0x07, 0x05, 0x06, 0 }.Select(f => NavigationEngine.StepYdPerSec(Step(f).AsSpan(16)))), "10,3,-2,0", "run, walk, back, stand");
+
+        // a motion missed: their spot keeps changing, so they run
+        var on = FollowRig(out _);
+        on.E.NoteMotion(Step(0));
+        for (int n = 25; n <= 29; n++) { FlLeaderAt(n, 0); At(n - 2.5, 0); on.Tick(100); }
+        Check.True(FakeHost.AutoRun, "spots that keep changing win over an old 'stands'");
+    }
+
+    private static void FollowBrakesForPortal()
+    {
+        var nav = FollowRig(out var cache);   // running north behind them, at 19; they are at 24
+        PortalAppears(cache, 25);
+        nav.Run(2.2);
+        At(14, 0); Face(30, 0); FlLeaderAt(25.5, 1); nav.Run(0.3);
+        Check.True(FakeHost.AutoRun, "11 yd short of it: runs");
+        At(21.5, 0); Face(30, 0); FlLeaderAt(25.6, 1); nav.Tick(100);
+        Check.False(FakeHost.AutoRun, "3.5 yd before it with the leader a yard beside it: stops");
+        Check.Eq(FakeHost.Uses.Count, 0, "and doesn't use it");
+        Check.Eq(FakeHost.Logs.Count(l => l.Contains("stops short of a portal")), 1, "said once");
+        FlLeaderAt(21.5, 8); nav.Run(0.5);
+        Check.True(FakeHost.AutoRun, "they go on to the east: after them");
+    }
+
+    private static void FollowOutOfSight()
+    {
+        foreach (bool teleported in new[] { false, true })
+        {
+            var nav = FollowRig(out var cache);
+            PortalAppears(cache, 27);
+            nav.Run(0.3);
+            FakeHost.Positions.Remove(FlLeader);   // the client has nothing on them any more
+            nav.Run(0.5);
+            At(23.5, 0); nav.Run(1.0);
+            Check.Eq(FakeHost.Uses.Count, 0, "out of sight 3 yd from a portal: not used");
+            if (teleported) FlLeaderAt(6000, 3000);
+            nav.Run(2.0);
+            Check.Eq(FakeHost.Uses.Contains(FlPortal), teleported, teleported ? "then far away: they took it, so does he" : "still nothing on them: waits there");
+        }
+    }
+
+    private static void FollowRecalled()
+    {
+        var nav = FollowRig(out _);
+        FlLeaderAt(33000, 4000);
+        nav.Run(0.5);
+        At(24, 0); nav.Run(15);
+        Check.False(FakeHost.AutoRun, "at their last spot: waits, doesn't run 33 km after them");
+        Check.Eq(FakeHost.Uses.Count, 0, "nothing used");
+        FlLeaderAt(32, 0); nav.Run(0.3);
+        Check.True(FakeHost.AutoRun, "they are back 8 yd off: followed again");
     }
 
     private static void ReachFromMetas()

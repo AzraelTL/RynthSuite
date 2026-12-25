@@ -23,6 +23,8 @@ public sealed partial class RynthAiPlugin
     // The server plugin's side of the Mini Remote (its tabs, sections, feature bits, verbs; RynthILT on ILT); lives for the plugin.
     private MiniRemote.ServerHubClient? _serverHub;
     private Huds.HudController? _huds;
+    // The "Out of components" warning (Settings > General > Show No Components Warning).
+    private Huds.CastWarningHud? _castWarning;
     private Huds.HudIconCache? _hudIcons;
     private Translate.ChatTranslator? _translator;
     private Translate.TranslateUi? _translateUi;
@@ -133,6 +135,12 @@ public sealed partial class RynthAiPlugin
             () => _combatManager?.activeTargetId ?? 0)
         {
             SessionStats = _sessionStats,
+            ToggleMonsterStats = MonsterStatsWindowWanted ? ToggleMonsterStatsWindow : null,
+            // The dashboard's Patrol and Hunt, as switches in the Mini Remote (2026-12-22).
+            StartPatrol = HandleDungeonNavPatrol,
+            PatrolActive = () => _dunPatrolActive && (_dashboard?.Settings?.EnableNavigation ?? false),
+            ToggleHunt = ToggleHunt,
+            HuntActive = () => HuntActive,
         };
         if (_translateUi != null) _huds.Translate = _translateUi;
 
@@ -140,6 +148,9 @@ public sealed partial class RynthAiPlugin
         var huds = _huds;
         _miniRemote.MiniRemoteCommand = mode => "[Mini Remote] " + huds.HandleCommand("remote", mode);
         _miniRemote.MiniRemoteTabCommand = (tab, mode) => huds.HandleTabCommand(tab, mode);
+        // Crafting > Ammo: Make ammo when low and Make ammo now (RynthAiPlugin.Ammo.cs).
+        _miniRemote.Crafting.Ammo = () => _missileCraftingManager;
+        _miniRemote.Crafting.AmmoStatus = AmmoAutoStatusText;
         EnsureItemInfoUi();
         EnsureSpellsUi();
     }
@@ -182,7 +193,7 @@ public sealed partial class RynthAiPlugin
     {
         if (_dashboard == null || _itemInfoUi != null) return;
         _itemInfoUi = new LegacyItemInfoUi(_dashboard.Settings);
-        _itemInfoUi.SetHooks(DescribeSelectedItemForPreview, PrintSelectedItemInfo, TestItemInfoChatType);
+        _itemInfoUi.SetHooks(DescribeSelectedItemForPreview, PrintSelectedItemInfo, TestItemInfoChatType, TestItemInfoPartColors);
     }
 
     /// <summary>Pump-thread work for the ported features. Safe before login (each call is null-checked).</summary>
@@ -192,6 +203,12 @@ public sealed partial class RynthAiPlugin
         catch (Exception ex) { Host.Log($"[RynthAi] diagnostics pump: {ex.Message}"); }
         try { _sessionStats?.Tick(); }
         catch (Exception ex) { RynthLog.Exception(LogCat.Huds, ex, "session stats tick"); }
+        try { TickMonsterStats(); }   // after the session's tick: follows its start (RynthAiPlugin.MonsterStats.cs)
+        catch (Exception ex) { RynthLog.Exception(LogCat.Huds, ex, "monster stats tick"); }
+        try { TickActiveGear(); }   // RynthAiPlugin.ActiveGear.cs
+        catch (Exception ex) { RynthLog.Exception(LogCat.UI, ex, "active gear tick"); }
+        try { TickAcMaps(); }   // RynthAiPlugin.AcMaps.cs (the chat line, when turned on)
+        catch (Exception ex) { RynthLog.Exception(LogCat.UI, ex, "ACMAPS tick"); }
         try { _serverHub?.Tick(); }
         catch (Exception ex) { RynthLog.Exception(LogCat.UI, ex, "server plugin hub lookup"); }
         try { _miniRemote?.Tick(); }
@@ -226,6 +243,7 @@ public sealed partial class RynthAiPlugin
         Huds.ServerCommandModel.Clear();
         _itemInfoUi = null;
         _spellsUi = null;
+        ResetActiveGear();
         ResetGroundLoot(clearCaches: true);
         Loot.T11ItemSupport.Reset();
         if (!disposeTranslator) return;
@@ -274,7 +292,13 @@ public sealed partial class RynthAiPlugin
             _spellsUi?.Render();
             _miniRemote?.Render();
             _huds?.Render();
+            _castWarning?.Render();
             RenderTranslateWindow();
+            RenderLootWhyWindow();
+            RenderFirstRunSetup();
+            RenderHuntPanel();
+            RenderDfHeightPanel();
+            ReleaseIdleAcMapTextures();
         }
         catch (Exception ex)
         {
@@ -318,10 +342,15 @@ public sealed partial class RynthAiPlugin
             try { _miniRemote?.Render(); }
             finally { ImGui.PopStyleColor(pushedColors); }
             _huds?.Render();
+            _castWarning?.Render();
             RenderTranslateWindow();
             _navOverlay?.Render();
             _itemInfoUi?.Render();
             _spellsUi?.Render();
+            RenderLootWhyWindow();
+            RenderFirstRunSetup();
+            RenderHuntPanel();
+            RenderDfHeightPanel();
         }
         catch (Exception ex)
         {
@@ -349,10 +378,10 @@ public sealed partial class RynthAiPlugin
     /// RynthPluginRenderEmbed "miniremote" / "miniremote-window": the Mini Remote inside the
     /// engine's RynthAi dashboard drawer, or (<paramref name="window"/>) inside the engine's Mini
     /// Remote window, docked or popped out, drawn into the engine's current ImGui window (and
-    /// context, see <see cref="EmbedContext"/>). False (nothing drawn) until login and the HUDs
-    /// exist. Render thread.
+    /// context, see <see cref="EmbedContext"/>). <paramref name="popped"/>: the engine tagged the
+    /// surface ":popout". False (nothing drawn) until login and the HUDs exist. Render thread.
     /// </summary>
-    public bool RenderEmbeddedMiniRemote(bool window, out System.Numerics.Vector2 want, bool tabs = true)
+    public bool RenderEmbeddedMiniRemote(bool window, out System.Numerics.Vector2 want, bool tabs = true, bool popped = false)
     {
         want = default;
         var huds = _huds;
@@ -363,7 +392,7 @@ public sealed partial class RynthAiPlugin
         ImGui.SetCurrentContext(EmbedContext());
         try
         {
-            want = huds.RenderEmbedded(window, tabs);
+            want = huds.RenderEmbedded(window, tabs, popped);
             return true;
         }
         catch (Exception ex)
@@ -480,7 +509,11 @@ public sealed partial class RynthAiPlugin
     public string? BuildSectionsJson()
     {
         if (!_initialized || !_loginComplete) return null;
-        return Huds.SectionsManifest.Build(Huds.SectionsManifest.Views(), Huds.SectionsManifest.OwnSections);
+        return Huds.SectionsManifest.Build(Huds.SectionsManifest.Views(), Huds.SectionsManifest.OwnSections,
+            dashboard: DashboardWindowWanted, monsterStats: MonsterStatsWindowWanted, timedCommands: TimedCommandsWindowWanted,
+            activeGear: ActiveGearWindowWanted, featureSearch: FeatureSearchWindowWanted, acMaps: AcMapsWindowWanted,
+            commandButtons: CommandButtonsWindowWanted, tradeShop: TradeShopWindowWanted, dayNight: DayNightWindowWanted,
+            editors: EditorWindowsWanted, commandButtonsCompact: CommandButtonsCompact);
     }
     /// <summary>Chat Translate window in the dashboard colours (no-op while hidden).</summary>
     private void RenderTranslateWindow()
@@ -495,22 +528,22 @@ public sealed partial class RynthAiPlugin
     /// <summary>"/ra huds|itemhud|remote|miniremote [show|hide|toggle]".</summary>
     private void HandleHudCommand(string which, string mode)
     {
-        if (_huds == null) { ChatLine("[RynthAi] HUDs not ready (log in first)."); return; }
+        if (_huds == null) { ReplyFail("[RynthAi] HUDs not ready (log in first)."); return; }
         ChatLine("[RynthAi] " + _huds.HandleCommand(which, mode));
     }
 
     /// <summary>"/ra itemhud add &lt;name&gt;" and the inventory panel's "Add to item count HUD". Pump thread.</summary>
     private void HandleItemHudAdd(string name)
     {
-        if (_huds == null) { ChatLine("[RynthAi] HUDs not ready (log in first)."); return; }
-        if (string.IsNullOrWhiteSpace(name)) { ChatLine("[RynthAi] Usage: /ra itemhud add <item name>"); return; }
+        if (_huds == null) { ReplyFail("[RynthAi] HUDs not ready (log in first)."); return; }
+        if (string.IsNullOrWhiteSpace(name)) { ReplyFail("[RynthAi] Usage: /ra itemhud add <item name>"); return; }
         ChatLine("[RynthAi] " + _huds.AddToItemHudAndShow(name));
     }
 
     /// <summary>/ra translate ... — forwards to the chat translator.</summary>
     private void HandleTranslateCommand(string[] parts)
     {
-        if (_translator == null) { ChatLine("[RynthAi] Chat translator not ready (log in first)."); return; }
+        if (_translator == null) { ReplyFail("[RynthAi] Chat translator not ready (log in first)."); return; }
         _translator.HandleCommand(parts.Length > 2 ? parts[2..] : Array.Empty<string>(), ChatLine);
     }
 
@@ -528,8 +561,10 @@ public sealed partial class RynthAiPlugin
         string arg = parts.Length > 2 ? parts[2] : "status";
         bool? state = arg.Equals("toggle", StringComparison.OrdinalIgnoreCase) ? !RynthLog.DebugToChat : ParseOnOff(arg);
         if (state.HasValue) RynthLog.DebugToChat = state.Value;
-        ChatLine($"[RynthAi] Debug-to-chat is {(RynthLog.DebugToChat ? "ON" : "off")}."
-                 + (RynthLog.DebugToChat && RynthLog.TracedCategories().Count == 0 ? " (no categories traced — see /ra trace list)" : ""));
+        string line = $"[RynthAi] Debug-to-chat is {(RynthLog.DebugToChat ? "ON" : "off")}."
+                      + (RynthLog.DebugToChat && RynthLog.TracedCategories().Count == 0 ? " (no categories traced — see /ra trace list)" : "");
+        if (state.HasValue) ReplyOk(line);   // a change
+        else ChatLine(line);                 // the status asked for
     }
 
     /// <summary>"/ra trace &lt;cat|all|ilt|list&gt; [on|off|status]".</summary>
@@ -559,13 +594,13 @@ public sealed partial class RynthAiPlugin
         {
             if (!state.HasValue) { foreach (string l in RynthLog.StatusLines()) ChatLine(l); return; }
             int n = RynthLog.SetTracingByPrefix(string.Empty, state.Value);
-            ChatLine($"[RynthAi] Tracing {(state.Value ? "enabled" : "disabled")} for {n} categories.");
+            ReplyOk($"[RynthAi] Tracing {(state.Value ? "enabled" : "disabled")} for {n} categories.");
             return;
         }
 
         if (!RynthLog.TryParseCategory(target, out LogCat cat))
         {
-            ChatLine($"[RynthAi] Unknown trace category '{target}'. Use /ra trace list.");
+            ReplyFail($"[RynthAi] Unknown trace category '{target}'. Use /ra trace list.");
             return;
         }
 
@@ -577,7 +612,7 @@ public sealed partial class RynthAiPlugin
 
         bool enable = state ?? !RynthLog.IsTracing(cat);
         RynthLog.SetTracing(cat, enable);
-        ChatLine($"[RynthAi] Trace {cat}: {(enable ? "ON" : "off")} → {RynthLog.TraceDirectory}");
+        ReplyOk($"[RynthAi] Trace {cat}: {(enable ? "ON" : "off")} → {RynthLog.TraceDirectory}");
     }
 
     /// <summary>"/ra logs [open|prune|flush|file on|off]".</summary>
@@ -592,20 +627,22 @@ public sealed partial class RynthAiPlugin
                     RynthLog.Flush();
                     System.IO.Directory.CreateDirectory(RynthLog.Directory);
                     System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{RynthLog.Directory}\"") { UseShellExecute = true });
+                    ReplyOk($"[RynthAi] Opened {RynthLog.Directory}.");
                 }
-                catch (Exception ex) { RynthLog.Exception(LogCat.Commands, ex, "logs open"); ChatLine($"[RynthAi] Could not open {RynthLog.Directory}: {ex.Message}"); }
+                catch (Exception ex) { RynthLog.Exception(LogCat.Commands, ex, "logs open"); ReplyFail($"[RynthAi] Could not open {RynthLog.Directory}: {ex.Message}"); }
                 break;
             case "prune":
-                ChatLine($"[RynthAi] Pruned {RynthLog.Prune()} old diagnostics file(s).");
+                ReplyOk($"[RynthAi] Pruned {RynthLog.Prune()} old diagnostics file(s).");
                 break;
             case "flush":
                 RynthLog.Flush();
-                ChatLine("[RynthAi] Diagnostics flushed to disk.");
+                ReplyOk("[RynthAi] Diagnostics flushed to disk.");
                 break;
             case "file":
                 bool? state = ParseOnOff(parts.Length > 3 ? parts[3] : null);
                 if (state.HasValue) RynthLog.FileLogAll = state.Value;
-                ChatLine($"[RynthAi] Daily RynthAi log file is {(RynthLog.FileLogAll ? "ON" : "off")}.");
+                string fileLine = $"[RynthAi] Daily RynthAi log file is {(RynthLog.FileLogAll ? "ON" : "off")}.";
+                if (state.HasValue) ReplyOk(fileLine); else ChatLine(fileLine);
                 break;
             default:
                 foreach (string l in RynthLog.StatusLines()) ChatLine(l);
@@ -616,56 +653,69 @@ public sealed partial class RynthAiPlugin
     /// <summary>/ra navrec [on|off] — toggles route recording.</summary>
     private void HandleNavRecordCommand(string[] parts)
     {
-        if (_dashboard == null) return;
+        if (_dashboard == null) { ReplyFail("[RynthAi] Settings not ready (log in first)."); return; }
         var s = _dashboard.Settings;
         string arg = parts.Length > 2 ? parts[2].ToLowerInvariant() : "";
         s.IsRecordingNav = arg switch { "on" => true, "off" => false, _ => !s.IsRecordingNav };
-        ChatLine($"[RynthAi] Nav recording {(s.IsRecordingNav ? "ON — walk the route; portals are captured" : "OFF")}.");
+        ReplyOk($"[RynthAi] Nav recording {(s.IsRecordingNav ? "ON — walk the route; portals are captured" : "OFF")}.");
     }
 
     /// <summary>/ra navhud [on|off] — shows or hides the navigation HUD window.</summary>
     private void HandleNavHudCommand(string[] parts)
     {
-        if (_dashboard == null) return;
+        if (_dashboard == null) { ReplyFail("[RynthAi] Settings not ready (log in first)."); return; }
         var o = _dashboard.Settings.NavOverlay;
         string arg = parts.Length > 2 ? parts[2].ToLowerInvariant() : "";
         o.ShowHud = arg switch { "on" => true, "off" => false, _ => !o.ShowHud };
-        ChatLine($"[RynthAi] Nav HUD {(o.ShowHud ? "shown" : "hidden")}.");
+        ReplyOk($"[RynthAi] Nav HUD {(o.ShowHud ? "shown" : "hidden")}.");
     }
 
-    /// <summary>/ra navtrail [on|off|toggle|clear] — breadcrumb tracking switch, wipe, or a status report.</summary>
+    /// <summary>
+    /// /ra navtrail [on|off|toggle|clear|route [name]|back [name]] — breadcrumb tracking switch, wipe,
+    /// the trail as the route (walked again, or back) and saved as name.nav when a name is given,
+    /// or a status report.
+    /// </summary>
     private void HandleNavTrailCommand(string[] parts)
     {
         string arg = parts.Length > 2 ? parts[2].ToLowerInvariant() : "";
+        if (arg is "route" or "back")
+        {
+            if (_dashboard == null) { ReplyFail("[RynthAi] Settings not ready (log in first)."); return; }
+            string? name = parts.Length > 3 ? string.Join(" ", parts, 3, parts.Length - 3).Trim() : null;
+            string line = _dashboard.TrailToRoute(arg == "back", name, out bool made);
+            if (made) ReplyOk("[RynthAi] " + line); else ReplyFail("[RynthAi] " + line);
+            return;
+        }
         if (arg == "clear")
         {
             _navBreadcrumbs?.RequestClear();
-            ChatLine("[RynthAi] Breadcrumb trail cleared.");
+            ReplyOk("[RynthAi] Breadcrumb trail cleared.");
             return;
         }
         if (arg is "on" or "off" or "toggle")
         {
-            if (_dashboard == null) return;
+            if (_dashboard == null) { ReplyFail("[RynthAi] Settings not ready (log in first)."); return; }
             var o = _dashboard.Settings.NavOverlay;
             o.TrackBreadcrumbs = arg switch { "on" => true, "off" => false, _ => !o.TrackBreadcrumbs };
             _dashboard.SaveSettings();
-            ChatLine($"[RynthAi] Breadcrumb tracking {(o.TrackBreadcrumbs ? "on" : "off")}.");
+            ReplyOk($"[RynthAi] Breadcrumb tracking {(o.TrackBreadcrumbs ? "on" : "off")}.");
             return;
         }
         bool tracking = _dashboard?.Settings.NavOverlay.TrackBreadcrumbs ?? false;
         int n = _navBreadcrumbs?.Trail.Length ?? 0;
         double yd = _navBreadcrumbs?.TrailYards ?? 0;
-        ChatLine($"[RynthAi] Breadcrumbs {(tracking ? "on" : "off")}: {n} points, {yd:F0} yd. Use /ra navtrail on|off|clear.");
+        ChatLine($"[RynthAi] Breadcrumbs {(tracking ? "on" : "off")}: {n} points, {yd:F0} yd. Use /ra navtrail on|off|clear, " +
+                 "or /ra navtrail route [name] (back [name] to walk it backwards) to make the trail your route.");
     }
 
     /// <summary>/ra navoverlay [on|off] — route overlay (rings / lines, waypoint labels, guide line); no argument toggles.</summary>
     private void HandleNavOverlayCommand(string[] parts)
     {
-        if (_dashboard == null) return;
+        if (_dashboard == null) { ReplyFail("[RynthAi] Settings not ready (log in first)."); return; }
         var o = _dashboard.Settings.NavOverlay;
         string arg = parts.Length > 2 ? parts[2].ToLowerInvariant() : "";
         o.ShowRouteMarkers = arg switch { "on" => true, "off" => false, _ => !o.ShowRouteMarkers };
         _dashboard.SaveSettings();
-        ChatLine($"[RynthAi] Route overlay {(o.ShowRouteMarkers ? "on" : "off")}.");
+        ReplyOk($"[RynthAi] Route overlay {(o.ShowRouteMarkers ? "on" : "off")}.");
     }
 }

@@ -69,6 +69,8 @@ internal static class UiFormat
 
     // InputText flags
     public const uint InputAutoSelectAll = 4096;
+    public const uint InputEnterReturnsTrue = 64;
+    public const uint InputPassword = 1024;
 
     // CollapsingHeader flags
     public const uint TreeDefaultOpen = 32;

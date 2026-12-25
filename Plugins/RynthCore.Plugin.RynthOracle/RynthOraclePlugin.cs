@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using RynthCore.Plugin.RynthOracle.Data;
 using RynthCore.Plugin.RynthOracle.Ui;
 using RynthCore.Plugin.RynthOracle.Views;
+using RynthCore.Plugin.Shared;
 using RynthCore.PluginCore;
 
 namespace RynthCore.Plugin.RynthOracle;
@@ -26,6 +27,15 @@ public sealed class RynthOraclePlugin : RynthPluginBase
     // The Character tab's session (RynthAi): read only while that tab is on screen.
     private const long CharacterExtrasReadMs = 2000;
     private const long BookWorldWaitMs = 15_000;  // how long the quest book waits for the world name
+    // Re-reading /myquests during a session (2026-11-13, R-20261110-155059-e947): at most one of
+    // RynthOracle's own re-reads a minute (the throttling servers' limit, and a long list is a big
+    // chat burst), and a timer alert holds this long for the fresh reading before printing anyway.
+    private const long AutoReadGapMs = 60_000;
+    private const long AlertConfirmWaitMs = 120_000;
+    // A timer alert from flags read longer ago than this is checked against a fresh read first.
+    private static readonly TimeSpan AlertConfirmAge = TimeSpan.FromMinutes(2);
+    // How far the server's "again in" wait may sit from a held flag's timer and still be that quest.
+    private static readonly TimeSpan ServerWaitTolerance = TimeSpan.FromMinutes(2);
 
     private readonly OracleContext _c = new();
     private readonly UiHost _ui = new();
@@ -42,19 +52,27 @@ public sealed class RynthOraclePlugin : RynthPluginBase
     private long _nextCharacterReadMs;
     private long _nextCharacterExtrasMs;
     private bool _voidAutoDecided;
-    private bool _dailyCheckStarted;
     private int _seenFlagRevision = -1, _seenCatalogRevision = -1, _seenVoidRevision = -1;
     // RynthCore's server list (ServerStateClient.Revision) last applied to the server identity.
     private int _seenServerStateRevision = -1;
-    private bool _noUiLogged;
     private string? _catalogKey;          // what the catalog was loaded for (QuestPackSource.Key; "" = retail only)
     private int _seenPackRevision = -1;   // the active server plugin's quest pack (ServerQuestPackClient.Revision)
+    private int _seenServerGuideRevision = -1;   // its quest guide (ServerQuestGuideClient.Revision)
     private int _titleCount = -2;
     private uint _titleCurrent;
+    private long _nextAutoReadMs;
+    private DateTime _seenReadUtc = DateTime.MinValue;
+    // The server's "again in" wait not yet checked against a read made after it (the log line).
+    private (TimeSpan Left, DateTime AtUtc)? _uncheckedServerWait;
+    // Timer alerts held for a fresh read (flags read too long ago to trust a "ready").
+    private readonly System.Collections.Generic.List<Quest> _heldAlerts = new();
+    private long _heldAlertsSinceMs;
+    private DateTime _heldAlertsReadUtc;
 
     public override int Initialize()
     {
         _c.Host = Host;
+        _c.Reply = new CommandReply("[RynthOracle]", (t, c) => Host.WriteToChat(t, c), t => Host.Log(t));
         _c.Settings.Load();
         _c.RequestQuests = RequestQuests;
         _c.RereadCharacter = RereadCharacter;
@@ -126,6 +144,11 @@ public sealed class RynthOraclePlugin : RynthPluginBase
         _c.QuestPacks.Clear();
         _c.QuestPacks.Poll(Host, Shared.ServerQuestPackClient.OwnerOf(_c.ServerState.State), Environment.TickCount64, force: true);
         _seenPackRevision = _c.QuestPacks.Revision;
+        _c.ServerGuide.Clear();
+        _c.SessionStamps.Clear();
+        _c.SessionStampRevision++;
+        _c.Kills.Clear();
+        _c.ServerGuide.Poll(Host, Shared.ServerQuestPackClient.OwnerOf(_c.ServerState.State), Environment.TickCount64, force: true);
         _catalogKey = null;
         ApplyServer();
         _titleCount = -2;
@@ -139,13 +162,21 @@ public sealed class RynthOraclePlugin : RynthPluginBase
         _nextCharacterExtrasMs = now;
         ClearCharacterExtras();
         _voidAutoDecided = false;
-        _dailyCheckStarted = false;
         if (_main != null) { _main.Visible = _c.Settings.MainWindowOpen; _main.NeedsPass = true; }
         if (_void != null) { _void.Visible = false; _void.NeedsPass = true; }
         // The quest book loads once the character's name (and world) are known (TickData).
         _c.Book.Clear();
         _c.Timers.Reset();
+        ResetRereads();
         if (_timers != null) { _timers.Visible = _c.Settings.QuestTimersOpen; _timers.NeedsPass = true; }
+    }
+
+    private void ResetRereads()
+    {
+        _nextAutoReadMs = 0;
+        _seenReadUtc = DateTime.MinValue;
+        _uncheckedServerWait = null;
+        _heldAlerts.Clear();
     }
 
     public override void OnLogout()
@@ -160,12 +191,14 @@ public sealed class RynthOraclePlugin : RynthPluginBase
         _ui.SubmitEmpty(Host);
         _c.Book.Clear();   // saved as it changed
         _c.Timers.Reset();
+        ResetRereads();
         _c.Flags.Clear();
         _c.Void.Clear();
         _c.Server.Reset();
         _c.VoidDotScale = 1.0;
         _c.ServerState.Clear();
         _c.QuestPacks.Clear();
+        _c.ServerGuide.Clear();
         _c.TitlesKnown = false;
         _c.EarnedTitles.Clear();
         ClearCharacterExtras();
@@ -241,6 +274,8 @@ public sealed class RynthOraclePlugin : RynthPluginBase
         _skills?.Shutdown();
         _ui.SubmitEmpty(Host);
         _c.Updater.Shutdown();
+        _c.Wiki.Shutdown();
+        _mainView?.AskShutdown();
         _c.Settings.Save();
     }
 
@@ -252,7 +287,17 @@ public sealed class RynthOraclePlugin : RynthPluginBase
         long now = Environment.TickCount64;
         string line = text.TrimEnd('\r', '\n');
 
-        MyQuestsLine kind = _c.Flags.OnChatLine(line, now);
+        MyQuestsLine kind = _c.Flags.OnChatLine(line, now, DateTime.UtcNow);
+        if (kind == MyQuestsLine.TooRecent)
+        {
+            // Shown as the server sent it; the store now wants a fresh read (TickData sends it).
+            if (_c.Flags.LastServerWait is { } wait && wait.AtUtc != _uncheckedServerWait?.AtUtc)
+            {
+                _uncheckedServerWait = wait;
+                Host.Log("[RynthOracle] The server turned a quest down: " + DescribeServerWait(wait, "the flags held"));
+            }
+            return;
+        }
         if (kind != MyQuestsLine.None)
         {
             // Only the reply to RynthOracle's own request, and only when the setting says so.
@@ -261,6 +306,15 @@ public sealed class RynthOraclePlugin : RynthPluginBase
             return;
         }
         if (!_c.InWorld) return;
+
+        // The Guide: a stamp ("You've stamped X!") or a kill task's kill line. Kills with the Kill Tasks list on
+        // screen ask for a fresh /myquests (RereadIfStale sends it, at most once a minute).
+        if (_c.OnGuideChatLine(line.Trim(), DateTime.UtcNow))
+        {
+            if (_mainView?.KillTasksShowing == true && _main?.Visible == true) _c.Flags.WantReread();
+            if (_main != null) _main.NeedsPass = true;
+            return;
+        }
 
         // A server's own command replies (Conquest's /b, Aelrynth's /top, ...) are its server plugin's.
         // A server's own Void DoT duration rule comes from its plugin's profile (RynthConquest's for
@@ -306,90 +360,81 @@ public sealed class RynthOraclePlugin : RynthPluginBase
 
     private void RunCommand(string arg)
     {
-        switch (arg)
+        // Every /ro answers in chat (2026-10-28, OracleCommand.cs; Plugins/Shared/CommandReply.cs). RynthOracle
+        // can't tell a typed /ro from a meta's or another plugin's menu (they all come through chat), so
+        // each one does.
+        OracleCommand c = OracleCommand.Parse(arg);
+        // A window shown: says so, or (an engine without plugin windows) why nothing shows.
+        void Shown(string text)
         {
-            case "":
-                if (_main != null) { _main.Visible = !_main.Visible; _main.NeedsPass = true; }
+            if (Host.HasUi) _c.Print(text);
+            else _c.PrintFail(OracleCommand.NoWindows);
+        }
+        switch (c.Verb)
+        {
+            case OracleVerb.Window:
+                if (_main != null) { _main.Visible = !_main.Visible; _main.NeedsPass = true; Shown(OracleCommand.Shown("Oracle window", _main.Visible)); }
                 break;
-            case "void":
-                if (_void != null) { _void.Visible = !_void.Visible; _void.NeedsPass = true; }
+            case OracleVerb.Void:
+                if (_void != null) { _void.Visible = !_void.Visible; _void.NeedsPass = true; Shown(OracleCommand.Shown("Void window", _void.Visible)); }
                 break;
-            case "timers":
-            case "timer":
-                if (_timers != null) SetQuestTimers(!_timers.Visible);
+            case OracleVerb.Timers:
+                if (_timers != null) { SetQuestTimers(!_timers.Visible); Shown(OracleCommand.Shown("Quest Timers window", _timers.Visible)); }
                 break;
-            case "quests":
-            case "refresh":
-                RequestQuests();
+            case OracleVerb.Quests:
+            {
+                bool sent = RequestQuests();
+                var (ok, text) = OracleCommand.Quests(_c.InWorld, sent, _c.Flags.ThrottleSecondsLeft(Environment.TickCount64));
+                if (ok) _c.Print(text); else _c.PrintFail(text);
                 break;
-            case "fellowship":
-            case "fellow":
-            case "fship":
-                // The main window on its Fellowship tab (RynthCore's Char menu and RynthAi's Mini Remote use this).
-                ShowTab(OracleView.TabFellowship);
+            }
+            case OracleVerb.Tab:
+                // RynthAi, the server plugins and RynthCore's menus link to these; they show, never toggle off.
+                ShowTab(c.Tab);
+                if (c.Tab == OracleView.TabGuide && c.Word.Length > 0 && _mainView != null)
+                {
+                    GuideList list = c.Word switch { "killtasks" => GuideList.KillTasks, "society" => GuideList.Society, _ => GuideList.Contracts };
+                    _mainView.ShowGuide(list);
+                    Shown(OracleCommand.OnTab(c.Tab, list == GuideList.KillTasks ? "Kill Tasks" : list.ToString()));
+                }
+                else Shown(OracleCommand.OnTab(c.Tab));
                 break;
-            case "character":
-            case "char":
-                // The Character tab: the character overview and RynthAi's session.
-                // RynthAi, the server plugins and RynthCore's menus link here; it shows, never toggles off.
-                ShowTab(OracleView.TabCharacter);
+            case OracleVerb.Trackers:
+                // A server's own trackers and tabs are its server plugin's pages (since 2026-10-21).
+                ShowTrackers(c.Trackers);
+                Shown(OracleCommand.OnTrackers(c.Trackers));
                 break;
-            case "legendary":
-            case "legend":
-            case "john":
-                // John's 30 Legendary Key quests: the Quests tab's Legendary rows.
-                ShowTrackers(QuestKind.Legendary);
-                break;
-            case "markers":
-            case "marker":
-                // The 100 exploration markers: the Quests tab's marker rows (the old Markers tab).
-                ShowTrackers(QuestKind.Marker);
-                break;
-            case "trackers":
-                // Every tracker: the Legendary Key quests and the exploration markers. A server's own
-                // trackers and tabs are its server plugin's pages (since 2026-10-21).
-                ShowTrackers(null);
-                break;
-            case "skills":
-            case "skill":
-                // The Skills tab: RynthCore's skills panel (raise and train) inside this window.
-                ShowTab(OracleView.TabSkills);
-                break;
-            case "attributes":
-            case "attrs":
-            case "attribute":
-            case "vitals":
-                ShowTab(OracleView.TabAttributes);
-                break;
-            case "progress":
-            case "progression":
-                ShowTab(OracleView.TabProgress);
-                break;
-            case "status":
+            case OracleVerb.Status:
                 string titles = _c.TitlesKnown ? $", {_c.EarnedTitles.Count} titles held" : "";
                 _c.Print($"Server: {_c.Server.DisplayName} ({_c.Server.Source}). "
                          + $"{_c.Flags.Flags.Count} quest flags read, {_c.Catalog.RetailCount} retail quests{PackText()}, {_c.Void.Dots.Count} Void spells tracked{titles}.");
                 break;
-            case "about":
+            case OracleVerb.About:
                 // The About tab (settings, the server RynthCore says this is, the quest list).
                 _c.Print("Based on Oracle of Dereth by Advis Eveldan - thank you! github.com/advis61/OracleOfDereth (MIT)");
-                ShowTab(OracleView.TabAbout);
+                ShowTab(c.Tab);
+                if (!Host.HasUi) _c.PrintFail(OracleCommand.NoWindows);
                 break;
+            case OracleVerb.Help:
+                _c.Print(OracleCommand.Usage);
+                break;
+            case OracleVerb.Wiki:
+            {
+                // The AC Community Wiki feed: off until turned on; "on" says what it reads and from where first.
+                var (ok, text) = c.Word switch
+                {
+                    "on" => _c.SetWikiFeed(true),
+                    "off" => _c.SetWikiFeed(false),
+                    "read" or "refresh" => _c.ReadWikiNow(),
+                    _ => (true, "AC Community Wiki feed: " + _c.WikiStatus() + (_c.Settings.WikiFeedOn ? "" : " /ro wiki on reads " + CommunityWikiFeed.WhatItReads)),
+                };
+                if (ok) _c.Print(text); else _c.PrintFail(text);
+                if (_main != null) _main.NeedsPass = true;
+                break;
+            }
             default:
-                _c.Print("Commands: /ro (window), /ro character (Character tab: status, session), "
-                         + "/ro skills|attributes|progress (those tabs), /ro void (Void window), "
-                         + "/ro timers (Quest Timers window), /ro fellowship (Fellowship tab), "
-                         + "/ro trackers (Quests tab, trackers only), /ro legendary (John's 30 key quests), /ro markers, "
-                         + "/ro quests (read quest flags), /ro status, "
-                         + "/ro about (About tab: settings, server, quest list). A server's own pages are its server plugin's (/rserver).");
+                _c.PrintFail(OracleCommand.Unknown(c.Word));
                 break;
-        }
-        if (arg is "" or "void" or "timers" or "timer" or "fellowship" or "fellow" or "fship" or "character" or "char"
-                or "skills" or "skill" or "attributes" or "attrs" or "attribute" or "vitals" or "progress" or "progression"
-                or "legendary" or "legend" or "john" or "markers" or "marker" or "trackers" or "about" && !Host.HasUi && !_noUiLogged)
-        {
-            _noUiLogged = true;
-            _c.Print("This RynthCore engine can't show plugin windows (it needs script windows, API v71, with ImGui on). /ro status still works.");
         }
     }
 
@@ -408,6 +453,81 @@ public sealed class RynthOraclePlugin : RynthPluginBase
         }
         if (_main != null) _main.NeedsPass = true;
         return sent;
+    }
+
+    // ── Keeping the flags current (2026-11-13, R-20261110-155059-e947) ──────
+    // The report: every daily quest showed "ready" hours early, and the server turned one down with
+    // "again in 2h 50m 42s". /myquests was read once at login (34 hours before, in that log), so a
+    // quest done since kept the stamp from before it and its old timer had long run out. Nothing in
+    // the log said when the flags were read, so reads, re-reads and the server's turn-downs log now.
+
+    /// <summary>
+    /// RynthOracle may send /myquests on its own during a session: only with the login read on and
+    /// its replies hidden (a re-read must never print the whole list into chat).
+    /// </summary>
+    private bool AutoRereads() => _c.Settings.ReadQuestsAtLogin && _c.Settings.HideOwnQuestReplies;
+
+    /// <summary>Something on screen shows quest timers: a quest page of the Oracle window, or the Quest Timers window.</summary>
+    private bool TimersOnScreen()
+    {
+        if (_timers?.Visible == true) return true;
+        if (_main?.Visible != true || _mainView == null) return false;
+        string tab = _mainView.Tab;
+        return tab == OracleView.TabQuests || tab == OracleView.TabGuide || tab == OracleView.TabAugs || tab == OracleView.TabSociety;
+    }
+
+    /// <summary>Re-reads /myquests when the flags are known stale, or old and on screen; at most once a minute.</summary>
+    private void RereadIfStale(long now)
+    {
+        if (now < _nextAutoReadMs || !AutoRereads()) return;
+        bool wanted = _c.Flags.RereadWanted;
+        if (!_c.Flags.NeedsReread(_c.UtcNow, TimersOnScreen())) return;
+        _nextAutoReadMs = now + AutoReadGapMs;
+        string why = wanted
+            ? "the server turned a quest down, or a timer alert wants a fresh reading"
+            : $"the quest timers are on screen and the flags were read {TimeText.Friendly(_c.UtcNow - _c.Flags.LastReadUtc)} ago";
+        if (RequestQuests()) Host.Log($"[RynthOracle] Re-reading /myquests: {why}.");
+    }
+
+    /// <summary>Logs each /myquests reply that landed (whoever asked) and checks the server's last "again in" against it.</summary>
+    private void NoteRead()
+    {
+        DateTime read = _c.Flags.LastReadUtc;
+        if (read == _seenReadUtc || read == DateTime.MinValue) return;
+        DateTime previous = _seenReadUtc;
+        _seenReadUtc = read;
+        Host.Log($"[RynthOracle] Read {_c.Flags.Flags.Count} quest flags"
+                 + (previous == DateTime.MinValue ? " (the first read since login)." : $" (the read before was {TimeText.Friendly(read - previous)} earlier)."));
+        if (_uncheckedServerWait is { } w && read > w.AtUtc)
+        {
+            _uncheckedServerWait = null;
+            Host.Log("[RynthOracle] After the server turned a quest down: " + DescribeServerWait(w, "the flags just read"));
+        }
+    }
+
+    /// <summary>
+    /// "again in 2h 50m 42s; the flags held (read 07:12:05 UTC, 2h 33m before it) have aaaflag at 2h 50m",
+    /// or that none has about that long to go: which quest it was, and whether Oracle's timer agrees.
+    /// </summary>
+    private string DescribeServerWait((TimeSpan Left, DateTime AtUtc) w, string which)
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.Append("again in ").Append(TimeText.Friendly(w.Left)).Append("; ").Append(which);
+        if (_c.Flags.LastReadUtc == DateTime.MinValue) return sb.Append(" (none read yet)").ToString();
+        TimeSpan gap = w.AtUtc - _c.Flags.LastReadUtc;
+        sb.Append($" (read {_c.Flags.LastReadUtc:HH:mm:ss} UTC, ")
+          .Append(gap >= TimeSpan.Zero ? TimeText.Friendly(gap) + " before it)" : TimeText.Friendly(-gap) + " after it)");
+        var near = _c.Flags.WaitingAbout(w.Left, w.AtUtc, ServerWaitTolerance);
+        if (near.Count == 0)
+            return sb.Append(" have no quest with about that long to go: out of date, or the server's timer isn't the one /myquests gives.").ToString();
+        sb.Append(" have ");
+        for (int i = 0; i < near.Count && i < 3; i++)
+        {
+            if (i > 0) sb.Append(", ");
+            TimeSpan held = near[i].Flag.NextAvailableTime(w.AtUtc);
+            sb.Append(near[i].Flag.Key).Append(" at ").Append(TimeText.Friendly(held));
+        }
+        return sb.Append('.').ToString();
     }
 
     // ── The Oracle window's Refresh buttons (the data side; Views\RefreshBar.cs has the rest) ──
@@ -462,6 +582,7 @@ public sealed class RynthOraclePlugin : RynthPluginBase
         _c.UtcNow = DateTime.UtcNow;
 
         while (_commands.TryDequeue(out string? cmd)) RunCommand(cmd);
+        _c.Reply?.Flush();
 
         _ui.Poll(Host);
         TickData(now);
@@ -496,6 +617,7 @@ public sealed class RynthOraclePlugin : RynthPluginBase
             _c.Flags.LastPartialReply = null;
             Host.Log($"[RynthOracle] /myquests reply looked cut short ({partial.Got} lines, {partial.Had} flags held): merged it instead of replacing the list.");
         }
+        NoteRead();
         if (_c.Flags.Revision != _seenFlagRevision)
         {
             _seenFlagRevision = _c.Flags.Revision;
@@ -529,6 +651,16 @@ public sealed class RynthOraclePlugin : RynthPluginBase
             if (_main != null) _main.NeedsPass = true;
         }
 
+        // The Ask tab's notes, indexed off this thread: a finished build (and the answer waiting for it) redraws.
+        if (_mainView != null && _mainView.AskTick() && _main != null) _main.NeedsPass = true;
+
+        // A finished read of the AC Community Wiki (the feed is off by default; nothing reads it then).
+        if (_c.Wiki.TakeResult())
+        {
+            Host.Log("[RynthOracle] AC Community Wiki read: " + _c.Wiki.Status);
+            if (_main != null) _main.NeedsPass = true;
+        }
+
         if (!_c.InWorld) return;
 
         ReadCharacterExtras(now);
@@ -550,6 +682,13 @@ public sealed class RynthOraclePlugin : RynthPluginBase
             ApplyServer();
             if (_main != null) _main.NeedsPass = true;
         }
+        // The active server plugin's quest guide (every 2 s; the guide is read only when it changed).
+        _c.ServerGuide.Poll(Host, Shared.ServerQuestPackClient.OwnerOf(_c.ServerState.State), now, force: serverChanged);
+        if (_c.ServerGuide.Revision != _seenServerGuideRevision)
+        {
+            _seenServerGuideRevision = _c.ServerGuide.Revision;
+            if (_main != null) _main.NeedsPass = true;
+        }
 
         if (_questReadAtMs >= 0 && now >= _questReadAtMs)
         {
@@ -557,11 +696,18 @@ public sealed class RynthOraclePlugin : RynthPluginBase
             // Another plugin (RynthAi's meta manager) or the player may already have asked.
             if (_c.Flags.LastReadUtc == DateTime.MinValue && !_c.Flags.Loading) RequestQuests();
         }
+        RereadIfStale(now);
 
-        if (!_dailyCheckStarted && _c.Settings.CheckQuestListDaily
-            && _c.UtcNow - _c.Settings.LastQuestListCheckUtc >= QuestCatalogUpdater.Interval)
+        // With the feed on (and its daily read on): once a session, after the login read's delay, when the copy is a day old.
+        if (_questReadAtMs < 0 && now - _loginMs >= QuestReadDelayMs
+            && _c.Wiki.LoginRead(_c.Settings.WikiFeedOn, _c.Settings.WikiFeedDaily, _c.UtcNow))
+            Host.Log($"[RynthOracle] Reading the AC Community Wiki ({CommunityWikiFeed.Host}): the saved copy is a day old or missing.");
+
+        // Once a day, however long the session (it ran once per login only, so a client that stayed
+        // logged in never checked again).
+        if (_c.Settings.CheckQuestListDaily && !_c.Updater.Running
+            && QuestCatalogUpdater.Due(_c.UtcNow, _c.Settings.LastQuestListCheckUtc))
         {
-            _dailyCheckStarted = true;
             _c.Settings.LastQuestListCheckUtc = _c.UtcNow;
             _c.Settings.Save();
             _c.Updater.Start();
@@ -599,10 +745,41 @@ public sealed class RynthOraclePlugin : RynthPluginBase
     /// <summary>Says in chat which watched quest timers came up: tracked quests, or every held quest if so set.</summary>
     private void AnnounceTimers()
     {
-        if (!_c.Settings.AlertTimers || !_c.Book.Loaded) { _c.Timers.Reset(); return; }
+        if (!_c.Settings.AlertTimers || !_c.Book.Loaded) { _c.Timers.Reset(); _heldAlerts.Clear(); return; }
+        long now = _c.NowMs;
         var ready = _c.Timers.Check(_c.Flags, _c.Catalog, _c.Settings.AlertAllTimers ? null : _c.Book.Tracked, _c.UtcNow);
+        // A timer that ran out on flags read a while ago may be a quest done again since (R-20261110-155059-e947):
+        // hold the alert for a fresh read rather than call it ready (2026-11-13).
+        bool confirm = ready.Count > 0 && AutoRereads() && !_c.Flags.ServerDisabled
+                       && _c.UtcNow - _c.Flags.LastReadUtc > AlertConfirmAge;
         foreach (Quest q in ready)
-            _c.Print($"Quest ready again: {q.Label}");
+        {
+            if (!confirm) { _c.Print($"Quest ready again: {q.Label}"); continue; }
+            if (_heldAlerts.Count == 0) { _heldAlertsSinceMs = now; _heldAlertsReadUtc = _c.Flags.LastReadUtc; }
+            if (!_heldAlerts.Exists(h => string.Equals(h.Flag, q.Flag, StringComparison.OrdinalIgnoreCase))) _heldAlerts.Add(q);
+        }
+        if (confirm) _c.Flags.WantReread();
+        ReleaseHeldAlerts(now);
+    }
+
+    /// <summary>
+    /// Held timer alerts once a fresh read is in: still ready, they print; on a timer again (the quest
+    /// was done since the old read) they're dropped and the watcher alerts when that timer ends. With
+    /// no read in <see cref="AlertConfirmWaitMs"/> (throttled, no reply) they print as before.
+    /// </summary>
+    private void ReleaseHeldAlerts(long now)
+    {
+        if (_heldAlerts.Count == 0) return;
+        bool fresh = _c.Flags.LastReadUtc > _heldAlertsReadUtc;
+        if (!fresh && now - _heldAlertsSinceMs < AlertConfirmWaitMs) return;
+        foreach (Quest q in _heldAlerts)
+        {
+            if (!fresh || QuestTimer.State(q, _c.Flags, _c.UtcNow, out _) == QuestTimerState.Ready)
+                _c.Print($"Quest ready again: {q.Label}");
+            else
+                Host.Log($"[RynthOracle] No \"ready again\" for {q.Flag}: the fresh read has it on a timer (done again since the last read).");
+        }
+        _heldAlerts.Clear();
     }
 
     /// <summary>

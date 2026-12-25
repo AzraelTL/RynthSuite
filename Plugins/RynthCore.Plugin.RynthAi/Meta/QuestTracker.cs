@@ -45,8 +45,10 @@ internal sealed class QuestTracker
     // Matches lines produced by the AC /myquests command.
     // Format: key - N solves (unixTimestamp)"description" maxSolves repeatSeconds
     // Example: blankaug - 1 solves (1609459200)"Blank Aug" 1 0
+    // Some servers put a space after the timestamp: (1609459200) "Blank Aug" -1 571000. Without the
+    // "\s*" there the description, max solves and repeat time went unread, so the flag had no cooldown.
     private static readonly Regex QuestLineRegex = new Regex(
-        @"(?<key>\S+) \- (?<solves>\d+) solves \((?<completedOn>\d{0,11})\)""?((?<description>.*)"" (?<maxSolves>.*) (?<repeatTime>\d{0,11}))?.*$",
+        @"(?<key>\S+) \- (?<solves>\d+) solves \((?<completedOn>\d{0,11})\)\s*""?((?<description>.*)"" (?<maxSolves>-?\d+) (?<repeatTime>\d{0,11}))?.*$",
         RegexOptions.Compiled);
 
     private readonly RynthCoreHost _host;
@@ -117,13 +119,18 @@ internal sealed class QuestTracker
     }
 
     /// <summary>
-    /// Feed every incoming chat line here. Quest lines are parsed and cached;
+    /// Feed every incoming chat line here. Quest lines are parsed and cached, whoever asked for them;
     /// terminal lines (empty list, rate limit, etc.) end the refresh early.
     /// </summary>
     public bool OnChatLine(string text)
     {
         if (!_refreshing)
+        {
+            // A /myquests the player typed, or RynthOracle's read: the server's answer is as good as
+            // ours. It was dropped, so getqueststatus kept the login's list (R-20261221-141715-c3f4).
+            if (IsQuestLine(text) && StoreLine(text)) LastRefreshUtc = DateTime.UtcNow;
             return false;
+        }
 
         if (text.Contains("Quest list is empty"))
         {
@@ -147,12 +154,31 @@ internal sealed class QuestTracker
             return quiet;
         }
 
-        var m = QuestLineRegex.Match(text);
-        if (!m.Success)
+        if (!StoreLine(text))
             return false;
 
         _gotFirstQuest = true;
         _lastLineTime = DateTime.UtcNow;
+        return _quietRefresh;
+    }
+
+    /// <summary>
+    /// A line that is a /myquests row from its first character ("key - N solves (..."): someone's chat
+    /// quoting one ("Bob says, ...") starts with other words and isn't.
+    /// </summary>
+    private static bool IsQuestLine(string text)
+    {
+        int sp = text.IndexOf(' ');
+        return sp > 0 && string.CompareOrdinal(text, sp, " - ", 0, 3) == 0
+            && text.IndexOf(" solves (", sp, StringComparison.Ordinal) > 0;
+    }
+
+    /// <summary>Reads one /myquests row into the cache; false when it isn't one.</summary>
+    private bool StoreLine(string text)
+    {
+        var m = QuestLineRegex.Match(text);
+        if (!m.Success)
+            return false;
 
         var rec = new QuestRecord();
         rec.Key = m.Groups["key"].Value.ToLowerInvariant();
@@ -173,7 +199,7 @@ internal sealed class QuestTracker
             rec.RepeatTime = TimeSpan.FromSeconds(rt);
 
         _flags[rec.Key] = rec;
-        return _quietRefresh;
+        return true;
     }
 
     /// <summary>

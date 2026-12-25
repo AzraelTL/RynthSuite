@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using RynthCore.Plugin.RynthAi.LegacyUi;
+using RynthCore.Plugin.Shared;
 
 namespace RynthCore.Plugin.RynthAi;
 
@@ -37,6 +39,19 @@ public sealed partial class RynthAiPlugin
         ? "Chest loot" : "Corpse loot";
 
     private bool IsChestLoot(int id) => id != 0 && id == _lootChestId;
+
+    /// <summary>How long an open chest may show no contents before it counts as empty. A big chest's
+    /// contents can arrive well after the open (a 120-item cache had nothing after 312 ms, then all of
+    /// it); the corpse's short wait finished it unlooted and a script moved on to the next one.</summary>
+    internal const int ChestNoContentsWaitMs = 3000;
+
+    /// <summary>The no-contents wait for the open container: <see cref="ChestNoContentsWaitMs"/> for a
+    /// chest, the corpse setting (at least 300 ms) otherwise.</summary>
+    internal int EmptyContainerWaitMs(int id, int corpseEmptyMs)
+        => IsChestLoot(id) ? Math.Max(ChestNoContentsWaitMs, corpseEmptyMs) : Math.Max(300, corpseEmptyMs);
+
+    /// <summary>The last chest looted to the end (every item judged), for the meta's ralastchestlooted[] (0 = none).</summary>
+    private uint _lastChestLootedId;
 
     internal enum ChestVerdict { Loot, Wait, Skip }
 
@@ -100,6 +115,8 @@ public sealed partial class RynthAiPlugin
     /// <summary>OnViewObjectContents for a non-corpse container: remember it as a chest to look at.</summary>
     private void NoteContainerOpened(int id)
     {
+        if (id != 0 && id == _chestReopenId)
+            ClearChestReopen();   // it is open again (the looter's use, a meta's or the player's)
         if (id == 0 || unchecked((uint)id) == _playerId || IsChestLoot(id))
             return;
         _chestCandidateId = id;
@@ -143,6 +160,37 @@ public sealed partial class RynthAiPlugin
             return;
         _chestHeldLoggedFor = id;
         LootDiag($"[RynthAi] Chest loot: chest 0x{(uint)id:X8} waits for combat (targets in range); it is looted when the fight ends if it is still open.");
+    }
+
+    // ── An open chest goes before a fight further off (2026-11-07) ──────────────────────────────
+    // Unlike a corpse, a chest closes as soon as you walk away from it. A meta opened a treasure
+    // cache with a golem 32 m off: combat had the tick, walked to the golem, the cache closed and
+    // nothing was taken. So an open chest RynthAi is to loot gets the tick ahead of combat (the
+    // loot-starvation turn, without its 8 s wait), unless a monster is within
+    // LootStarveCloseYards: that one is fought first, next to the chest.
+    private int _chestFirstLoggedFor;
+
+    /// <summary>An open chest RynthAi is to loot: the loot container, or one opened and not taken yet.</summary>
+    private bool OpenChestWaiting()
+    {
+        if (IsChestLoot(_openedContainerId)) return true;
+        return _chestCandidateId != 0 && _openedContainerId == 0 && _targetCorpseId == 0
+            && JudgeChest(_chestCandidateId, out _) == ChestVerdict.Loot;
+    }
+
+    /// <summary>The arbiter's loot-first input for an open chest (see above). Logs once per chest.</summary>
+    private bool IsOpenChestTurn(bool wantLoot, bool wantCombat)
+    {
+        if (!wantLoot || !wantCombat || !OpenChestWaiting()) return false;
+        if (_combatManager?.HasCloseThreat(LootStarveCloseYards) == true) return false;
+        int id = IsChestLoot(_openedContainerId) ? _openedContainerId : _chestCandidateId;
+        if (_chestFirstLoggedFor != id)
+        {
+            _chestFirstLoggedFor = id;
+            LootDiag($"[RynthAi] Chest loot: chest 0x{(uint)id:X8} is open, so it is looted before the fight " +
+                     $"(no monster within {LootStarveCloseYards:0} yd; a chest closes when you walk away).");
+        }
+        return true;
     }
 
     /// <summary>
@@ -195,15 +243,17 @@ public sealed partial class RynthAiPlugin
         _lootChestId = id;
         _openedContainerId = id;
         _openedContainerAt = _chestCandidateSince != 0 ? _chestCandidateSince : now;
-        _openedContainerInventoryObservedAt = _chestCandidateInvSeenAt;
+        // Not _chestCandidateInvSeenAt: the chest's contents for this open are judged by the gate, which
+        // sets the observed time itself once the open's items are in (R-20261212-181747-29b0).
+        _openedContainerInventoryObservedAt = 0;
+        _chestGate.BeginOpen(id);
         _lastLootActionAt = 0;
-        _corpseItemsEvaluated = 0;
-        _corpseItemsMatched = 0;
+        ResetLootTally();
         _corpseIdsRequested = false;
         ResetCurrentLootItem();
         _processedCorpseItems.Clear();
         _corpseItemAttempts.Clear();
-        _pendingManaStoneIds.Clear(); _pendingManaTapIds.Clear(); _pendingKeepUpTo.Clear();
+        _pendingManaStoneIds.Clear(); _pendingManaTapIds.Clear(); _pendingKeepUpTo.Clear(); _pendingPerDay.Clear();
         _targetCorpseId = id;
         _corpseTargetSince = now;
         _lastCorpseOpenAttemptAt = 0;
@@ -221,19 +271,35 @@ public sealed partial class RynthAiPlugin
     /// </summary>
     private void FinishChestLoot(int chestId, string why, bool close, bool sayNothingMatched)
     {
-        if (close)
+        NoteChestLootTally(chestId);   // the Item Tool's chest looter reads it (RynthAiPlugin.ItemTool.cs)
+        if (why == "completed")
+            _lastChestLootedId = unchecked((uint)chestId);   // ralastchestlooted[]
+        // Pickup with macro off > Leave the chest open: a chest the player opened stays open, and chat says so.
+        // So does one the pickup took nothing from (R-20261120-173459-ea5d): it was closed about 1 ms after
+        // the player opened it, before they could take what the profile leaves, and some chests lock on close.
+        bool manual = chestId == _manualChestLootId;
+        bool leaveOpen = close && manual
+            && ((_dashboard?.Settings?.LootChestsMacroOffLeaveOpen ?? false) || _corpseItemsLooted == 0);
+        if (chestId == _manualChestLootId)
+            _manualChestLootId = 0;
+        if (close && !leaveOpen)
             CloseCorpseContainer(chestId, why);
 
-        if (sayNothingMatched && _corpseItemsEvaluated > 0 && _corpseItemsMatched == 0)
+        string chestName = _objectCache?[chestId]?.Name is { Length: > 0 } cn ? cn : "the chest";
+        if (sayNothingMatched && NothingLootedLine(chestName, chest: true) is { } nothingLine)
+            LootDetailLine(nothingLine);
+        if (leaveOpen)
         {
-            string chestName = _objectCache?[chestId]?.Name ?? $"0x{(uint)chestId:X8}";
-            ChatLine($"[RynthAi] Nothing in {chestName} matches the loot profile.");
+            string done = why == "completed"
+                ? _corpseItemsLooted > 0 ? $"done with {chestName}: took {_corpseItemsLooted} item(s)." : $"done with {chestName}."
+                : $"stopped on {chestName} ({why}).";
+            ChatLine($"[RynthAi] Pickup with macro off: {done} Left it open: close it when you're done.");
         }
         LootDiag($"[RynthAi] Chest loot: done with chest 0x{(uint)chestId:X8} ({why}); not marked, so opening it again loots it again.");
 
         _processedCorpseItems.Clear();
         _corpseItemAttempts.Clear();
-        _pendingManaStoneIds.Clear(); _pendingManaTapIds.Clear(); _pendingKeepUpTo.Clear();
+        _pendingManaStoneIds.Clear(); _pendingManaTapIds.Clear(); _pendingKeepUpTo.Clear(); _pendingPerDay.Clear();
         _corpseIdsRequested = false;
         ResetCurrentLootItem();
         if (_openedContainerId == chestId)
@@ -258,18 +324,402 @@ public sealed partial class RynthAiPlugin
     /// <summary>OnStopViewingObjectContents / DeleteObject for a chest. True when it was the chest being looted.</summary>
     private bool OnChestGone(int id, string how)
     {
-        if (_chestCandidateId == id)
+        bool wasCandidate = _chestCandidateId == id;
+        if (wasCandidate)
             _chestCandidateId = 0;
         if (!IsChestLoot(id))
+        {
+            // Open and eligible, but closed before the looter took it (it was on a corpse, or in a fight).
+            if (wasCandidate && how == ChestClosedHow)
+                ConsiderChestReopen(id, taken: false);
             return false;
+        }
         bool active = _openedContainerId == id || _targetCorpseId == id;
         if (!active)
         {
             _lootChestId = 0;
             return true;
         }
-        LootDiag($"[RynthAi] Chest loot: chest 0x{(uint)id:X8} {how} before looting finished; not reopening it (open it again to loot the rest).");
+        // A chest the player opened with the macro off (Pickup with macro off) is opened again once,
+        // and only when the client closed it on its own (ConsiderManualChestReopen, below).
+        bool manual = id == _manualChestLootId;
+        string manualWhy = string.Empty;
+        bool reopens = how == ChestClosedHow
+            && (manual ? ConsiderManualChestReopen(id, out manualWhy) : ConsiderChestReopen(id, taken: true));
+        if (!reopens)
+            LootDiag($"[RynthAi] Chest loot: chest 0x{(uint)id:X8} {how} before looting finished; not reopening it" +
+                     (manualWhy.Length > 0 ? $" ({manualWhy})" : string.Empty) + " (open it again to loot the rest).");
         FinishChestLoot(id, how, close: false, sayNothingMatched: false);
         return true;
+    }
+
+    // ── A chest that closes before the looter is done is opened again (2026-11-12) ──────────────
+    // 8 of 134 chest loots in a week of logs ended "was closed before looting finished", with
+    // items still to take. What closes it is the client: while its loot window shows a container it
+    // checks once a second that the character stands within that container's use radius, and when
+    // it doesn't it hides the window, which uses the container - and a use of a container you are
+    // viewing closes it on the server (read from acclient.exe; RynthCore's LootWindowProbe logs
+    // each one). A jump-loot hop, the server's walk back for the next pickup, a step toward a
+    // monster or an open that needed a walk-up is enough. Opening a corpse closes an open chest
+    // too (the server shows one container at a time).
+    //
+    // A corpse the looter was on is opened again (OnStopViewingObjectContents); a chest was not,
+    // so the rest stayed in it until someone opened it again. Now the looter uses the chest again,
+    // at most ChestReopenMax times a minute per chest: a chest that keeps closing (locked again,
+    // a player closing it on purpose) is left after that. Only with the macro and Looting on; a
+    // chest Pickup with macro off is looting has its own, narrower rule (further down).
+
+    /// <summary>OnChestGone's "how" for the server's close (the other is "left range": the object is gone).</summary>
+    internal const string ChestClosedHow = "was closed";
+    internal const int ChestReopenMax = 2;
+    internal const long ChestReopenWindowMs = 60_000;
+    /// <summary>After the close, before the use: the close settles (the client's window, the server's viewer).</summary>
+    internal const long ChestReopenDelayMs = 600;
+    /// <summary>The use is answered within this (a walk back included) or the chest is left.</summary>
+    internal const long ChestReopenAnswerMs = 5_000;
+    /// <summary>A reopen that got no turn in this long (a fight, the macro off) is dropped.</summary>
+    internal const long ChestReopenStaleMs = 30_000;
+
+    /// <summary>The chest to open again (0 = none).</summary>
+    private int _chestReopenId;
+    private long _chestReopenDueAt;
+    /// <summary>When the use went out (0 = not yet).</summary>
+    private long _chestReopenSentAt;
+    private readonly Dictionary<int, (long FirstAt, int Count)> _chestReopens = new();
+
+    private void ClearChestReopen()
+    {
+        _chestReopenId = 0;
+        _chestReopenDueAt = 0;
+        _chestReopenSentAt = 0;
+        _chestReopenManual = false;
+    }
+
+    /// <summary>
+    /// Chest <paramref name="id"/> was closed with loot work left: books a reopen and logs it. False
+    /// (nothing booked) with the macro or Looting off, for a container that isn't a chest to loot,
+    /// or once it has been reopened ChestReopenMax times in the last minute (logged).
+    /// <paramref name="taken"/>: the looter was on it; false: it was open but not taken yet.
+    /// </summary>
+    private bool ConsiderChestReopen(int id, bool taken)
+    {
+        var settings = _dashboard?.Settings;
+        if (settings == null || !settings.IsMacroRunning || !settings.EnableLooting)
+            return false;
+        if (_objectCache?[id] == null)
+            return false;
+        if (!taken && JudgeChest(id, out _) != ChestVerdict.Loot)
+            return false;
+
+        long now = CorpseNowMs;
+        int count = 0;
+        long firstAt = now;
+        if (_chestReopens.TryGetValue(id, out var seen) && now - seen.FirstAt < ChestReopenWindowMs)
+        {
+            count = seen.Count;
+            firstAt = seen.FirstAt;
+        }
+        string before = taken ? "before looting finished" : "before the looter got to it";
+        if (count >= ChestReopenMax)
+        {
+            LootDiag($"[RynthAi] Chest loot: chest 0x{(uint)id:X8} {ChestClosedHow} {before}, again: opened {count} times in the last minute already, so it is left (open it again to loot the rest).");
+            return false;
+        }
+        if (_chestReopens.Count > 32)
+            _chestReopens.Clear();
+        _chestReopens[id] = (firstAt, count + 1);
+        _chestReopenId = id;
+        _chestReopenDueAt = now + ChestReopenDelayMs;
+        _chestReopenSentAt = 0;
+        LootDiag($"[RynthAi] Chest loot: chest 0x{(uint)id:X8} {ChestClosedHow} {before}; opening it again ({count + 1} of {ChestReopenMax}).");
+        return true;
+    }
+
+    /// <summary>HasLootWork: a chest waits to be opened again (no state changed).</summary>
+    private bool HasChestReopenWork() =>
+        _chestReopenId != 0 && !_chestReopenManual && _targetCorpseId == 0 && _openedContainerId == 0;
+
+    /// <summary>
+    /// TickCorpseOpening, nothing claimed or open: uses the chest booked by ConsiderChestReopen once
+    /// its delay is over, then waits for it to open (OnViewObjectContents makes it the candidate and
+    /// TryTakeOpenChest takes it). True while this tick belongs to it, so no corpse is claimed and
+    /// opened meanwhile (that would close the chest again).
+    /// </summary>
+    private bool TryReopenChest(LegacyUiSettings settings, long now)
+    {
+        int id = _chestReopenId;
+        if (id == 0 || _chestReopenManual || _targetCorpseId != 0 || _openedContainerId != 0)
+            return false;   // (a Pickup-with-macro-off reopen is TickManualChestReopen's)
+        if (_objectCache?[id] == null)
+        {
+            ClearChestReopen();
+            return false;
+        }
+
+        if (_chestReopenSentAt != 0)
+        {
+            if (now - _chestReopenSentAt < ChestReopenAnswerMs)
+                return true;
+            LootDiag($"[RynthAi] Chest loot: chest 0x{(uint)id:X8} didn't open again within {ChestReopenAnswerMs / 1000} s of the use; it is left (open it again to loot the rest).");
+            ClearChestReopen();
+            return false;
+        }
+        if (now - _chestReopenDueAt >= ChestReopenStaleMs)
+        {
+            LootDiag($"[RynthAi] Chest loot: the reopen of chest 0x{(uint)id:X8} got no turn in {ChestReopenStaleMs / 1000} s; dropped (open it again to loot the rest).");
+            ClearChestReopen();
+            return false;
+        }
+        if (now < _chestReopenDueAt || _activity != BotActivity.Looting)
+            return true;
+        // AutoCram's or AutoStack's move has no answer yet: the client would refuse the use (2026-11-18,
+        // R-20261117-230613-88c5). It takes 50-300 ms; ChestReopenStaleMs still bounds the wait.
+        if (ItemMoveHold() != null)
+            return true;
+
+        if (IsLootingBlockedByPack(settings))
+        {
+            LootDiag($"[RynthAi] Chest loot: not reopening chest 0x{(uint)id:X8} - the pack is full (Stop Looting When Pack Full).");
+            ClearChestReopen();
+            return false;
+        }
+        double maxMeters = GetCorpseApproachRangeMaxMeters(settings);
+        double distance = _objectCache.Distance(unchecked((int)_playerId), id);
+        if (double.IsNaN(distance) || distance > Math.Max(maxMeters * 1.5, maxMeters + 2.0))
+        {
+            LootDiag($"[RynthAi] Chest loot: not reopening chest 0x{(uint)id:X8} - it is {distance:0.0} m away, past the loot range ({maxMeters:0.0} m).");
+            ClearChestReopen();
+            return false;
+        }
+
+        PauseNavigationForCorpse();
+        StopCorpseMovement();
+        bool sent = Host.UseFor(unchecked((uint)id), "Loot", "open the chest again: it closed before the looter was done");
+        if (!sent)
+        {
+            LootDiag($"[RynthAi] Chest loot: the use to reopen chest 0x{(uint)id:X8} wasn't taken; it is left (open it again to loot the rest).");
+            ClearChestReopen();
+            return false;
+        }
+        _chestReopenSentAt = now;
+        LootDiag($"[RynthAi] Chest loot: used chest 0x{(uint)id:X8} to open it again.");
+        return true;
+    }
+
+    // ── Pickup with macro off (2026-11-02) ─────────────────────────────────────────────────────
+    // A chest the player opens is looted by the loaded loot profile with the macro or Looting off
+    // (LootChestsMacroOff, on by default), the way /ra lootthis would. With both on the macro's
+    // own chest looting (above) takes it. Only a chest JudgeChest would loot: never a corpse,
+    // a vendor, a player, house storage or a pack the character carries.
+
+    private const long ManualChestWaitMs = 3000;   // for the chest's owner and name to be readable
+    private int _manualChestId;
+    private long _manualChestSince;
+    /// <summary>The chest Pickup with macro off is looting (0 = none): FinishChestLoot leaves it open when set to.</summary>
+    private int _manualChestLootId;
+
+    /// <summary>OnViewObjectContents for a non-corpse container: a chest the player may have opened.</summary>
+    private void NoteManualChestOpened(int id)
+    {
+        _manualChestId = id;
+        _manualChestSince = CorpseNowMs;
+    }
+
+    /// <summary>TickCorpseOpening, every tick: hands a chest the player opened to the looter (see above).</summary>
+    private void TakeManualChest(LegacyUiSettings settings)
+    {
+        int id = _manualChestId;
+        if (id == 0) return;
+        if (!settings.LootChestsMacroOff || (settings.IsMacroRunning && settings.EnableLooting)
+            || _chestKey?.Running == true || _forcedLootContainerId == id)
+        {
+            _manualChestId = 0;   // off, the macro's own looting has it, or the chest looter does
+            return;
+        }
+        ChestVerdict verdict = JudgeChest(id, out string why);
+        if (verdict == ChestVerdict.Wait && CorpseNowMs - _manualChestSince < ManualChestWaitMs) return;
+        _manualChestId = 0;
+        if (verdict != ChestVerdict.Loot || LootThisRefusal(id) != null)
+        {
+            LootDiag($"[RynthAi] Pickup with macro off: not looting 0x{(uint)id:X8} ({(verdict == ChestVerdict.Loot ? LootThisRefusal(id) : why)}).");
+            return;
+        }
+        LootDiag($"[RynthAi] Pickup with macro off: looting the opened chest 0x{(uint)id:X8} by the loot profile.");
+        ForceLootOpenChest(id);
+        _manualChestLootId = id;
+        _manualChestTakenAtMeters = _objectCache?.Distance(unchecked((int)_playerId), id) ?? double.NaN;
+    }
+
+    // ── Pickup with macro off: one reopen of a chest the client closed (2026-11-23) ────────────
+    // A treasure cache a Lua script opened closed three times in two minutes with items left,
+    // each one "was closed before looting finished; not reopening it". The client's LootWindowProbe
+    // named the sender each time: CPlayerSystem::CalculateObjectRangeChecks (0x005600D0), the
+    // once-a-second check gmExternalContainerUI::SetGroundObject registers with the container's use
+    // radius, found the character out of it (3.0, 3.7 and 2.5 m off) and hid the loot window, whose
+    // hide uses the container (CloseCurrentContainer) - and the server closes it. 235 of 238 probe
+    // lines in a month of logs are that check; the other 3 are the window's close button
+    // (UIElement_Button::MouseUp). Salvage without the panel opens no window and was not involved.
+    //
+    // So with the macro off a chest the client closed is opened again, once a minute per chest -
+    // but not one the player closed or left for something else:
+    //  - the player's close (the close button, a second use) happens within the chest's reach. The
+    //    client's check closes it only out of reach, and its cylinder distance is never more than
+    //    the centre distance read here, so a close with the character inside the chest's use radius
+    //    (STypeFloat 54) is the player's. Without a readable radius, a close where the character
+    //    stands no farther than when looting began is taken as the player's too.
+    //  - anything else opened before the reopen goes out (another chest, a corpse, a vendor) drops it.
+    //  - a character walked past the loot range is not walked back (TryReopenChest's distance rule).
+
+    /// <summary>Pickup with macro off opens a chest the client closed again at most this often a minute.</summary>
+    internal const int ManualChestReopenMax = 1;
+    /// <summary>Without a use radius: this much farther from the chest than when looting began counts as moved out of reach.</summary>
+    internal const double ManualChestMovedMeters = 0.5;
+    private const uint UseRadiusFloat = 54;
+
+    /// <summary>The booked reopen is Pickup with macro off's (TickManualChestReopen), not the macro's.</summary>
+    private bool _chestReopenManual;
+    /// <summary>The character's distance to the Pickup-with-macro-off chest when looting began.</summary>
+    private double _manualChestTakenAtMeters = double.NaN;
+
+    /// <summary>
+    /// The Pickup-with-macro-off chest <paramref name="id"/> was closed with loot left: books one
+    /// reopen when the client closed it (the character out of its reach) and logs it. False, with
+    /// <paramref name="why"/>, when it was the player's close or it was reopened already.
+    /// </summary>
+    private bool ConsiderManualChestReopen(int id, out string why)
+    {
+        why = string.Empty;
+        var settings = _dashboard?.Settings;
+        if (settings == null || !settings.LootChestsMacroOff || _objectCache?[id] == null || _playerId == 0)
+            return false;
+
+        double meters = _objectCache.Distance(unchecked((int)_playerId), id);
+        if (double.IsNaN(meters) || meters >= double.MaxValue / 2)
+        {
+            why = "where the character stands can't be read, so it is taken as your own close";
+            return false;
+        }
+        double radius = Host.HasGetObjectDoubleProperty
+            && Host.TryGetObjectDoubleProperty(unchecked((uint)id), UseRadiusFloat, out double r) && r > 0 ? r : 0;
+        string where;
+        if (radius > 0)
+        {
+            if (meters < radius)
+            {
+                why = $"you were {meters:0.0} m from it, inside its {radius:0.0} m reach, so it was your own close";
+                return false;
+            }
+            where = $"you were {meters:0.0} m from it, past its {radius:0.0} m reach";
+        }
+        else
+        {
+            double moved = double.IsNaN(_manualChestTakenAtMeters) ? 0 : meters - _manualChestTakenAtMeters;
+            if (moved < ManualChestMovedMeters)
+            {
+                why = $"you were {meters:0.0} m from it, no farther than when looting began, so it was your own close";
+                return false;
+            }
+            where = $"you were {meters:0.0} m from it, {moved:0.0} m farther than when looting began";
+        }
+
+        long now = CorpseNowMs;
+        int count = 0;
+        long firstAt = now;
+        if (_chestReopens.TryGetValue(id, out var seen) && now - seen.FirstAt < ChestReopenWindowMs)
+        {
+            count = seen.Count;
+            firstAt = seen.FirstAt;
+        }
+        if (count >= ManualChestReopenMax)
+        {
+            why = $"{where}; it was opened again once in the last minute already";
+            return false;
+        }
+        if (_chestReopens.Count > 32)
+            _chestReopens.Clear();
+        _chestReopens[id] = (firstAt, count + 1);
+        _chestReopenId = id;
+        _chestReopenManual = true;
+        _chestReopenDueAt = now + ChestReopenDelayMs;
+        _chestReopenSentAt = 0;
+        LootDiag($"[RynthAi] Pickup with macro off: chest 0x{(uint)id:X8} {ChestClosedHow} before looting finished, " +
+                 $"by the client ({where}), not by you; opening it again (once).");
+        return true;
+    }
+
+    /// <summary>Drops a booked Pickup-with-macro-off reopen when container <paramref name="openedId"/>, not the chest, opens.</summary>
+    private void CancelManualChestReopen(int openedId, string what)
+    {
+        int id = _chestReopenId;
+        if (id == 0 || !_chestReopenManual || openedId == id)
+            return;
+        LootDiag($"[RynthAi] Pickup with macro off: not opening chest 0x{(uint)id:X8} again: {what}.");
+        ClearChestReopen();
+    }
+
+    /// <summary>
+    /// TickCorpseOpening, every tick (the macro or Looting may be off): uses the chest booked by
+    /// ConsiderManualChestReopen once its delay is over and nothing holds a use, then waits for it
+    /// to open (OnViewObjectContents hands it to TakeManualChest again).
+    /// </summary>
+    private void TickManualChestReopen(LegacyUiSettings settings, long now)
+    {
+        int id = _chestReopenId;
+        if (id == 0 || !_chestReopenManual)
+            return;
+        if (!settings.LootChestsMacroOff || _objectCache?[id] == null || _playerId == 0)
+        {
+            ClearChestReopen();
+            return;
+        }
+        if (settings.IsMacroRunning && settings.EnableLooting)
+        {
+            _chestReopenManual = false;   // the macro's own chest looting has it now (TryReopenChest)
+            return;
+        }
+        if (_openedContainerId != 0 || _targetCorpseId != 0)
+            return;   // something else is open (an open cancels the booking; this is a guard)
+
+        if (_chestReopenSentAt != 0)
+        {
+            if (now - _chestReopenSentAt < ChestReopenAnswerMs)
+                return;
+            LootDiag($"[RynthAi] Pickup with macro off: chest 0x{(uint)id:X8} didn't open again within {ChestReopenAnswerMs / 1000} s of the use; it is left (open it again to loot the rest).");
+            ClearChestReopen();
+            return;
+        }
+        if (now - _chestReopenDueAt >= ChestReopenStaleMs)
+        {
+            LootDiag($"[RynthAi] Pickup with macro off: the reopen of chest 0x{(uint)id:X8} waited {ChestReopenStaleMs / 1000} s; dropped (open it again to loot the rest).");
+            ClearChestReopen();
+            return;
+        }
+        if (now < _chestReopenDueAt)
+            return;
+        // The macro on with Looting off: a fight or a buff run has the tick; the use waits for it.
+        if (settings.IsMacroRunning && _activity is BotActivity.Combat or BotActivity.Buffing)
+            return;
+        // A salvage panel opening, or an item move with no answer yet: the client would drop the use.
+        if (WorldUseHoldReason() != null)
+            return;
+
+        double maxMeters = GetCorpseApproachRangeMaxMeters(settings);
+        double distance = _objectCache.Distance(unchecked((int)_playerId), id);
+        if (double.IsNaN(distance) || distance > Math.Max(maxMeters * 1.5, maxMeters + 2.0))
+        {
+            LootDiag($"[RynthAi] Pickup with macro off: not opening chest 0x{(uint)id:X8} again - it is {distance:0.0} m away, past the loot range ({maxMeters:0.0} m).");
+            ClearChestReopen();
+            return;
+        }
+
+        bool sent = Host.UseFor(unchecked((uint)id), "Loot", "open the chest again: the client closed it before Pickup with macro off was done");
+        if (!sent)
+        {
+            LootDiag($"[RynthAi] Pickup with macro off: the use to open chest 0x{(uint)id:X8} again wasn't taken; it is left (open it again to loot the rest).");
+            ClearChestReopen();
+            return;
+        }
+        _chestReopenSentAt = now;
+        LootDiag($"[RynthAi] Pickup with macro off: used chest 0x{(uint)id:X8} to open it again.");
     }
 }

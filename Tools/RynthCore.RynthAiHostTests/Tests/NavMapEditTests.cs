@@ -27,6 +27,7 @@ internal static class NavMapEditTests
         r.Add("nav map edit: setActive sets the next waypoint", SetActive);
         r.Add("nav map edit: the engine's command JSON reads; the nav JSON says MapEdit", JsonShapes);
         r.Add("nav map edit: an edit through the dashboard saves the route file", SavesRouteFile);
+        r.Add("nav panel: Insert point above / below puts the point before / after the row and saves", PanelInsertAboveBelow);
     }
 
     private static LegacyUiSettings Settings(params NavPoint[] pts)
@@ -152,6 +153,7 @@ internal static class NavMapEditTests
 
         // RynthPluginGetNavJson reports the map edit version with the route.
         var dash = (LegacyDashboardRenderer)RuntimeHelpers.GetUninitializedObject(typeof(LegacyDashboardRenderer));
+        typeof(LegacyDashboardRenderer).GetField("_profileLoaded", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(dash, true);   // a stand-in with its profile in memory
         typeof(LegacyDashboardRenderer).GetField("_settings", Any)!.SetValue(dash, Settings(P(1, 2), P(3, 4)));
         typeof(LegacyDashboardRenderer).GetField("_navFiles", Any)!.SetValue(dash, new System.Collections.Generic.List<string>());
         // Field initializers don't run on an uninitialized object; the route editor's status line.
@@ -174,6 +176,7 @@ internal static class NavMapEditTests
         var nav = (LegacyNavigationUi)RuntimeHelpers.GetUninitializedObject(typeof(LegacyNavigationUi));
         typeof(LegacyNavigationUi).GetField("_settings", Any)!.SetValue(nav, s);
         var dash = (LegacyDashboardRenderer)RuntimeHelpers.GetUninitializedObject(typeof(LegacyDashboardRenderer));
+        typeof(LegacyDashboardRenderer).GetField("_profileLoaded", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(dash, true);   // a stand-in with its profile in memory
         typeof(LegacyDashboardRenderer).GetField("_settings", Any)!.SetValue(dash, s);
         typeof(LegacyDashboardRenderer).GetField("_navigationUi", Any)!.SetValue(dash, nav);
 
@@ -187,5 +190,52 @@ internal static class NavMapEditTests
         Check.Near(reread.Points[2].NS, 4.25, 1e-6, "file has the moved NS");
         Check.Near(reread.Points[2].EW, -3.75, 1e-6, "file has the moved EW");
         Check.Near(reread.Points[2].Z, -0.2, 1e-6, "file has the moved Z");
+    }
+
+    // The Nav panel's row menu "Insert point above / below" (a 2026-12 Discord request: the old "Insert: Above /
+    // Below" picker was lost in the 2026-11-29 redesign) sends addWaypoint with AddMode 1 / 2 and InsertAt = the row;
+    // the dashboard puts the point in with InsertNavPoint and saves the route like any other edit.
+    private static void PanelInsertAboveBelow()
+    {
+        string dir = Path.Combine(Program.TempRoot, "NavPanelInsert");
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, "insert.nav");
+        var s = Settings(P(0, 0), P(1, 1), P(2, 2), P(3, 3));
+        s.CurrentRoute.Save(path);
+        s.CurrentNavPath = path;
+        s.ActiveNavIndex = 2;
+
+        var nav = (LegacyNavigationUi)RuntimeHelpers.GetUninitializedObject(typeof(LegacyNavigationUi));
+        typeof(LegacyNavigationUi).GetField("_settings", Any)!.SetValue(nav, s);
+        var dash = (LegacyDashboardRenderer)RuntimeHelpers.GetUninitializedObject(typeof(LegacyDashboardRenderer));
+        typeof(LegacyDashboardRenderer).GetField("_settings", Any)!.SetValue(dash, s);
+        typeof(LegacyDashboardRenderer).GetField("_navigationUi", Any)!.SetValue(dash, nav);
+        MethodInfo insert = typeof(LegacyDashboardRenderer).GetMethod("InsertNavPoint", Any)!;
+        void Insert(double ns, int mode, int at) => insert.Invoke(dash, new object[] { P(ns, ns), mode, at });
+        double[] Ns() => s.CurrentRoute.Points.ConvertAll(p => p.NS).ToArray();
+
+        Insert(9, 1, 1);   // above row 1
+        Check.Eq(string.Join(",", Ns()), "0,9,1,2,3", "above row 1 -> before it");
+        Check.Eq(s.ActiveNavIndex, 3, "next waypoint follows its step (was 2)");
+
+        Insert(8, 2, 1);   // below row 1 (the 9)
+        Check.Eq(string.Join(",", Ns()), "0,9,8,1,2,3", "below row 1 -> after it");
+        Check.Eq(s.ActiveNavIndex, 4, "next waypoint still the same step");
+
+        Insert(7, 1, 0);   // above the first row
+        Check.Eq(Ns()[0], 7.0, "above row 0 -> first");
+        Insert(6, 2, s.CurrentRoute.Points.Count - 1);   // below the last row
+        Check.Eq(Ns()[^1], 6.0, "below the last row -> last");
+
+        int active = s.ActiveNavIndex;
+        Insert(5, 1, active);   // above the NEXT row: the new point is walked first
+        Check.Eq(s.ActiveNavIndex, active, "a point above the next waypoint becomes the next waypoint");
+        Check.Eq(s.CurrentRoute.Points[active].NS, 5.0, "  (it is the new point)");
+
+        Insert(4, 2, 99);   // a stale row past the end appends
+        Check.Eq(Ns()[^1], 4.0, "a row past the end appends");
+
+        NavRouteParser reread = NavRouteParser.Load(path);
+        Check.Eq(string.Join(",", reread.Points.ConvertAll(p => p.NS)), string.Join(",", Ns()), "the route file has every insert");
     }
 }

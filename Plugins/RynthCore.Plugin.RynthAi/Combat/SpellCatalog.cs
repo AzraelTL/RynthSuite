@@ -29,6 +29,7 @@ internal sealed class SpellCatalogEntry
     public string Description = "";
 
     public bool IsBuff => Effect.Equals("Buff", StringComparison.OrdinalIgnoreCase);
+    public bool IsDebuff => Effect.Equals("Debuff", StringComparison.OrdinalIgnoreCase);
     public bool IsSelf => Target.Equals("Self", StringComparison.OrdinalIgnoreCase);
     public bool IsItemTarget => Target.Equals("Item", StringComparison.OrdinalIgnoreCase);
 }

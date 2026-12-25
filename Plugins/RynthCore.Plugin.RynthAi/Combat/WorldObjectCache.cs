@@ -47,6 +47,11 @@ public class WorldObjectCache
     // targets: the server sends health only for the selected target). A real health update replaces
     // the estimate and takes the id out of this set.
     private readonly HashSet<int> _estimatedHealth = new();
+    // When the server's health for an id last arrived here (Clock), for ranking only: CombatManager's
+    // Lowest health compares it with the age of the engine plates' reading (API v93, 2026-11-07).
+    private readonly Dictionary<int, DateTime> _serverHealthAt = new();
+    /// <summary>The clock <see cref="TryGetServerHealthTime"/> stamps with (host tests set their own).</summary>
+    internal Func<DateTime> Clock { get; set; } = () => RynthClock.Now;
     /// <summary>The lowest an estimate goes: 0 means dead to every reader, and only the server says that.</summary>
     internal const float EstimatedHealthFloor = 0.01f;
 
@@ -148,6 +153,34 @@ public class WorldObjectCache
     private uint _playerId; // set at login; health updates for self are ignored
     private DateTime _loginTime = DateTime.MinValue; // when SetPlayerId was called
 
+    // Monster location tracker (2026-12-11, RynthAiPlugin.MobLocations.cs): the ids of creatures
+    // as they are first classified with a place in the world, queued under _gate and taken on the
+    // plugin's tick, where the tracker's gate reads the rest. Nothing heavy happens in here. Only
+    // the create / classify paths queue, never a health update: that one comes mid-chase.
+    private readonly List<uint> _sightings = new();
+    private const int MaxQueuedSightings = 4096;
+
+    /// <summary>Queue first classifications for the monster location tracker (off: nothing is queued). Any thread.</summary>
+    internal volatile bool CaptureSightings;
+
+    /// <summary>Moves the queued sightings into <paramref name="into"/> (the plugin's tick).</summary>
+    internal void DrainSightings(List<uint> into)
+    {
+        lock (_gate)
+        {
+            if (_sightings.Count == 0) return;
+            into.AddRange(_sightings);
+            _sightings.Clear();
+        }
+    }
+
+    /// <summary>Caller holds _gate. A world (0x8...) object only: pack items and players never.</summary>
+    private void QueueSighting(uint uid)
+    {
+        if (!CaptureSightings || uid < 0x80000000u || uid >= 0xC0000000u) return;
+        if (_sightings.Count < MaxQueuedSightings) _sightings.Add(uid);
+    }
+
     public WorldObjectCache(RynthCoreHost host)
     {
         _host = host;
@@ -169,7 +202,7 @@ public class WorldObjectCache
         lock (_gate)
         {
             _playerId = playerId;
-            _loginTime = DateTime.Now;
+            _loginTime = RynthClock.Now;
             _deletedWhilePending.Clear();
             // Remove self if mistakenly added as creature before login completed
             if (playerId == 0) return;
@@ -206,6 +239,7 @@ public class WorldObjectCache
         _landscape.Remove(sid);
         _healthRatios.Remove(sid);
         _estimatedHealth.Remove(sid);
+        _serverHealthAt.Remove(sid);
         _classifyRetry.Remove(id);
         _slowRetry.Remove(id);
         _reclassifySkipState.Remove(id);
@@ -272,6 +306,14 @@ public class WorldObjectCache
             return _estimatedHealth.Contains(id);
     }
 
+    /// <summary>When the server's health for <paramref name="id"/> last arrived (OnUpdateHealth, on
+    /// <see cref="Clock"/>); false when it never did. An estimate doesn't move it.</summary>
+    public bool TryGetServerHealthTime(int id, out DateTime at)
+    {
+        lock (_gate)
+            return _serverHealthAt.TryGetValue(id, out at);
+    }
+
     public void OnUpdateHealth(uint id, float healthRatio)
     {
         lock (_gate)
@@ -282,6 +324,7 @@ public class WorldObjectCache
         int sid = (int)id;
         _healthRatios[sid] = Math.Clamp(healthRatio, 0f, 1f);
         _estimatedHealth.Remove(sid);   // the server's number replaces any estimate
+        _serverHealthAt[sid] = Clock();
 
         if (!_creatures.Add(sid))
             return; // creature already known — ratio updated above, nothing more to do
@@ -355,6 +398,8 @@ public class WorldObjectCache
     private readonly Dictionary<int, int> _directInventoryIndex = new();
     private DateTime _lastDirectInventoryScan = DateTime.MinValue;
     private const int DirectInventoryCooldownMs = 1000;
+    /// <summary>The clock GetDirectInventory's reuse runs on (tests freeze it; RynthClock otherwise).</summary>
+    internal Func<DateTime> WalkClock { get; set; } = static () => RynthClock.Now;
     private const int DirectInventoryForceRefreshMinMs = 250;
 
     /// <summary>Mark inventory as changed — triggers a full container scan on next Tick.</summary>
@@ -402,9 +447,9 @@ public class WorldObjectCache
         // Same cadence also re-queues uids parked in _slowRetry (their fast-retry burst
         // exhausted in <10 ms before AC could populate their weenie), giving them a
         // fresh 8-tick attempt each pass.
-        if ((DateTime.Now - _lastReclassifyTime).TotalSeconds >= ReclassifyIntervalSec)
+        if ((RynthClock.Now - _lastReclassifyTime).TotalSeconds >= ReclassifyIntervalSec)
         {
-            _lastReclassifyTime = DateTime.Now;
+            _lastReclassifyTime = RynthClock.Now;
             FlushSlowRetry();
             ReclassifyUnknownDynamics();
             lock (_gate) _diag.Flush("2 s");
@@ -413,10 +458,10 @@ public class WorldObjectCache
         // Full container scan disabled — causes delayed crash when 160+ items in cache
         // trigger bulk property queries. MissileCraftingManager does its own lightweight scan.
         if (false && _inventoryDirty && _playerId != 0 && _host.HasGetContainerContents
-            && (DateTime.Now - _loginTime).TotalMilliseconds >= 5000
-            && (DateTime.Now - _lastScanAttempt).TotalMilliseconds >= ScanCooldownMs)
+            && (RynthClock.Now - _loginTime).TotalMilliseconds >= 5000
+            && (RynthClock.Now - _lastScanAttempt).TotalMilliseconds >= ScanCooldownMs)
         {
-            _lastScanAttempt = DateTime.Now;
+            _lastScanAttempt = RynthClock.Now;
             int found = ScanFullInventory();
             // Only clear dirty once scan actually discovers items (hooks ready)
             if (found > 0 || _initialScanDone)
@@ -524,7 +569,7 @@ public class WorldObjectCache
         // never saw them while older corpses of other players' kills were found
         // (2026-10-03, Dargoth Hera: "Loot All" didn't loot either). Nothing carried
         // in a pack is named "Corpse of X", and the weenie's corpse flag says so too.
-        bool looksLikeCorpse = IsCorpseName(name) || HasCorpseFlag(uid);
+        bool looksLikeCorpse = LooksLikeCorpse(uid, name);
         if (looksLikeCorpse)
         {
             FileAsCorpse(id, uid, name);
@@ -585,6 +630,7 @@ public class WorldObjectCache
                     _creatures.Add(id);
                     _landscape.Add(id);
                     _byId[id] = Make(id, name, AcObjectClass.Monster);
+                    QueueSighting(uid);   // the tracker waits for its position
                     return;
                 }
 
@@ -647,6 +693,7 @@ public class WorldObjectCache
                     _creatures.Add(id);
                     _landscape.Add(id);
                     _byId[id] = Make(id, name, AcObjectClass.Monster);
+                    QueueSighting(uid);
                     return;
                 }
 
@@ -708,6 +755,7 @@ public class WorldObjectCache
                 _landscape.Add(id);
                 _byId[id] = Make(id, name, AcObjectClass.Monster);
                 TraceClassify(uid, hasName, hasPos, gotType, gotType ? typeFlags : 0u, "attackable->creature");
+                QueueSighting(uid);
                 return;
             }
 
@@ -754,7 +802,9 @@ public class WorldObjectCache
         if (wielder == _playerId || container == _playerId) return Holder.Player;
         if (wielder != 0) return Holder.OtherWielder;
         if (container == 0) return Holder.Nobody;
-        // Side packs sit in the main pack (AC has no deeper nesting).
+        // Side packs sit in the main pack (AC has no deeper nesting). A pack already filed as ours is ours,
+        // even when its own ownership can't be read (after an engine reload, 2026-11-23).
+        if (_inventory.Contains(containerId)) return Holder.Player;
         return TryGetOwnership(containerId, out int outer, out _, out _) && unchecked((uint)outer) == _playerId
             ? Holder.Player : Holder.OtherContainer;
     }
@@ -791,7 +841,10 @@ public class WorldObjectCache
         else
         {
             Holder holder = WhoHas(id);
-            toInventory = holder == Holder.Player || (holder == Holder.Unknown && gear);
+            // "Nobody" while the last container walk found it in our packs: the container and wielder of
+            // an item that was wielded earlier can both read 0 once it is back in a pack (2026-11-23).
+            toInventory = holder == Holder.Player || (holder == Holder.Unknown && gear)
+                || (holder == Holder.Nobody && _directInventoryIds.Contains(id));
             toLandscape = !toInventory && holder != Holder.OtherWielder;
         }
 
@@ -816,6 +869,22 @@ public class WorldObjectCache
            && _host.HasGetObjectBitfield
            && _host.TryGetObjectBitfield(uid, out uint bf)
            && (bf & BfCorpse) != 0;
+
+    /// <summary>
+    /// A corpse by the server's flag, or by its name. "Corpse of X" is the server's own name for one and
+    /// always counts. Living monsters can have the other names ("Desert Corpse", 588 health: looting kept
+    /// trying to open them and combat never saw them, R-20261224-152344-cd49): one of those is no corpse
+    /// when its flags can be read, don't say corpse, and its type says creature. The type alone isn't
+    /// enough: a real corpse can keep the creature type.
+    /// </summary>
+    private bool LooksLikeCorpse(uint uid, string? name)
+    {
+        if (HasCorpseFlag(uid)) return true;
+        if (!IsCorpseName(name ?? string.Empty)) return false;
+        if (name!.StartsWith("corpse of ", StringComparison.OrdinalIgnoreCase)) return true;
+        return !(_host.HasGetObjectBitfield && _host.TryGetObjectBitfield(uid, out uint bf) && bf != 0   // 0: not readable yet
+                 && _host.TryGetItemType(uid, out uint type) && (type & ItemTypeCreature) != 0);
+    }
 
     /// <summary>Files <paramref name="id"/> as a landscape Corpse (caller holds _gate).</summary>
     private void FileAsCorpse(int id, uint uid, string? name)
@@ -891,7 +960,13 @@ public class WorldObjectCache
                 continue;
             }
             if (!_byId.TryGetValue(id, out var wo)) continue;
-            if (wo.ObjectClass == AcObjectClass.Corpse) continue; // already correct
+            if (wo.ObjectClass == AcObjectClass.Corpse)
+            {
+                // Filed by its name before its type was readable, and it is a creature: a monster.
+                if (IsCorpseName(wo.Name) && !LooksLikeCorpse(uid, wo.Name))
+                    (toPromote ??= new List<int>()).Add(id);
+                continue;
+            }
 
             // Corpse rescue: a dead creature whose corpse name/position wasn't
             // readable at OnCreateObject gets bucketed as Monster (or Unknown).
@@ -900,15 +975,13 @@ public class WorldObjectCache
             // Corpse — without it those corpses are permanently invisible to
             // looting (corpse exists with a valid name, but classed as Monster).
             // Bounded to Monster/Unknown so we don't name-query every ground
-            // item each pass; IsCorpseName is specific ("X corpse"/"Corpse of X")
-            // so a live mob cannot be misread as a corpse.
+            // item each pass; a live monster named like one is left alone (LooksLikeCorpse).
             // Container too: a corpse typed before its name or flag was readable is filed as a
             // landscape Container by FileTypedObject (it used to go to the inventory, which the
             // inventory pass below re-checks).
             if ((wo.ObjectClass == AcObjectClass.Monster || wo.ObjectClass == AcObjectClass.Unknown
                  || wo.ObjectClass == AcObjectClass.Container)
-                && ((_host.TryGetObjectName(uid, out string maybeCorpse) && IsCorpseName(maybeCorpse))
-                    || HasCorpseFlag(uid)))
+                && LooksLikeCorpse(uid, _host.TryGetObjectName(uid, out string maybeCorpse) ? maybeCorpse : null))
             {
                 toCorpse ??= new List<int>();
                 toCorpse.Add(id);
@@ -952,6 +1025,7 @@ public class WorldObjectCache
         // an object filed before its name or flag was readable still can, so the bags in the
         // inventory list (a handful) are re-checked here. Packs we carry aren't corpses.
         List<(int id, AcObjectClass was)>? invCorpses = null;
+        List<(int Id, uint Flags)>? invLoose = null;   // filed as carried, but lying in the world
         foreach (int id in _inventory)
         {
             uint uid = unchecked((uint)id);
@@ -961,7 +1035,19 @@ public class WorldObjectCache
             if (IsCorpseName(wo.Name)
                 || (_host.TryGetObjectName(uid, out string invName) && IsCorpseName(invName))
                 || HasCorpseFlag(uid))
+            {
                 (invCorpses ??= new()).Add((id, wo.ObjectClass));
+                continue;
+            }
+
+            // A chest that appeared before its position was known (the Dreamweave dig's Unearthed Cache)
+            // is filed here as something carried; the server says nobody holds it and it now has a
+            // position: it lies in the world. Without this it was never on the landscape, so no
+            // "use <name>" search, Loot by name or chest scan could find it (2026-11-02).
+            if (WhoHas(id) == Holder.Nobody
+                && _host.TryGetObjectPosition(uid, out _, out _, out _, out _)
+                && _host.TryGetItemType(uid, out uint looseFlags))
+                (invLoose ??= new()).Add((id, looseFlags));
         }
         if (invCorpses != null)
         {
@@ -972,6 +1058,21 @@ public class WorldObjectCache
                 FileAsCorpse(id, uid, n);
                 LogCorpseRescue(uid, n, was, "inventory, no position when classified");
             }
+        }
+
+        if (invLoose != null)
+        {
+            int moved = 0;
+            foreach (var (id, flags) in invLoose)
+            {
+                if (!_byId.TryGetValue(id, out var lw)) continue;
+                uint uid = unchecked((uint)id);
+                AcObjectClass lc = ClassifyItem(uid, flags);
+                if (lc == AcObjectClass.Unknown || !FileTypedObject(uid, id, lw.Name ?? string.Empty, lc, flags)) continue;
+                moved++;
+            }
+            if (moved > 0)
+                _host.Log($"[RynthAi] ReclassifyUnknownDynamics: {moved} object(s) filed as carried lie loose in the world -> landscape");
         }
 
         if (statics != null)
@@ -1038,7 +1139,7 @@ public class WorldObjectCache
                 if ((bf & BfPlayer) != 0) cls = AcObjectClass.Player;
                 else if ((bf & BfAttackable) == 0) cls = AcObjectClass.Npc;
             }
-            if (cls == AcObjectClass.Monster) _creatures.Add(id);
+            if (cls == AcObjectClass.Monster) { _creatures.Add(id); QueueSighting(uid); }
             _byId[id] = Make(id, name ?? string.Empty, cls);
             _reclassifySkipState.Remove(uid); // diagnostic state cleared on success
         }
@@ -1086,7 +1187,7 @@ public class WorldObjectCache
                 if (wo.Name.Length == 0 && _host.TryGetObjectName(unchecked((uint)id), out string n) && n.Length > 0)
                 {
                     // A corpse stored before its name was readable becomes a Corpse here.
-                    if (wo.ObjectClass != AcObjectClass.Corpse && IsCorpseName(n))
+                    if (wo.ObjectClass != AcObjectClass.Corpse && LooksLikeCorpse(unchecked((uint)id), n))
                     {
                         AcObjectClass was = wo.ObjectClass;
                         FileAsCorpse(id, unchecked((uint)id), n);
@@ -1107,7 +1208,7 @@ public class WorldObjectCache
                 return null;
 
             bool isPackItemGuid = uid >= 0xC0000000u;
-            bool looksLikeCorpse = IsCorpseName(name) || HasCorpseFlag(uid); // position not needed (see TryClassify)
+            bool looksLikeCorpse = LooksLikeCorpse(uid, name); // position not needed (see TryClassify)
             AcObjectClass cls;
             if (looksLikeCorpse)
             {
@@ -1334,8 +1435,12 @@ public class WorldObjectCache
     /// position as read (landblock-local) so the caller needn't read it again.
     /// </summary>
     public double DistanceFrom(uint cell1, float x1, float y1, float z1, int id2, out bool hasPos, out float x2, out float y2)
+        => DistanceFrom(cell1, x1, y1, z1, id2, out hasPos, out x2, out y2, out _);
+
+    /// <summary>The same, with the object's height (<paramref name="z2"/>) as read.</summary>
+    public double DistanceFrom(uint cell1, float x1, float y1, float z1, int id2, out bool hasPos, out float x2, out float y2, out float z2)
     {
-        hasPos = _host.TryGetObjectPosition(unchecked((uint)id2), out uint cell2, out x2, out y2, out float z2);
+        hasPos = _host.TryGetObjectPosition(unchecked((uint)id2), out uint cell2, out x2, out y2, out z2);
         if (!hasPos)
             return double.MaxValue;
 
@@ -1383,6 +1488,17 @@ public class WorldObjectCache
     /// This bypasses the crash-prone full cache scan and is the source of truth
     /// for crafting and ammo diagnostics.
     /// </summary>
+    /// <summary>
+    /// Something just came into the inventory (a loot pickup landed): the next GetDirectInventory walks
+    /// the packs again, forced or not. The list is otherwise reused for up to a second (250 ms when
+    /// forced), and a sceptre on DreamWeave (2026-11-30 03:22) was left because the room check 3 ms after a
+    /// quick pickup read the list from before the helm landed: one free slot, so no room move.
+    /// </summary>
+    public void ExpireDirectInventory()
+    {
+        lock (_gate) _lastDirectInventoryScan = DateTime.MinValue;
+    }
+
     public IReadOnlyList<WorldObject> GetDirectInventory(bool forceRefresh = false)
     {
         // Whole-body lock: the rescan clears+rebuilds _directInventory*, and callers may
@@ -1390,7 +1506,7 @@ public class WorldObjectCache
         // snapshot copy so the caller never iterates the live list a later call will clear.
         lock (_gate)
         {
-        DateTime now = DateTime.Now;
+        DateTime now = WalkClock();
 
         if (!_host.HasGetContainerContents)
         {
@@ -1451,16 +1567,23 @@ public class WorldObjectCache
                 // parent/slot for the remote inventory view (stashed onto the WorldObject).
                 if (!TryAddDirectInventoryItem(itemId, playerId, containerId, i, out bool isContainer))
                     continue;
+                RefileWalkedAsCarried(unchecked((int)itemId));
                 // The player's own contents can list what the player wields (the 07:27 export had the
                 // wielded Sceptre in it, 2026-10-18), and reading a wielded caster as "in the pack" made
                 // buffing ignore it and try every other one. So only a side pack, or the main pack with
                 // the item's own container field set and no wielder, means "in a pack". Buffing's wand
                 // swap puts the weapons into a side pack (the stale-record case of 2026-10-17/18).
-                if (containerId != playerId) _packWalkIds.Add(unchecked((int)itemId));
+                bool inPack = false;
+                if (containerId != playerId) inPack = true;
                 else if (_host.HasGetObjectOwnershipInfo
                          && _host.TryGetObjectOwnershipInfo(itemId, out uint inContainer, out uint byWielder, out _)
                          && inContainer != 0 && byWielder == 0)
+                    inPack = true;
+                if (inPack)
+                {
                     _packWalkIds.Add(unchecked((int)itemId));
+                    NoteHomePack(unchecked((int)itemId), unchecked((int)containerId));
+                }
 
                 if (isContainer && seenContainers.Add(itemId))
                     pendingContainers.Enqueue(itemId);
@@ -1475,6 +1598,7 @@ public class WorldObjectCache
                 UpsertDirectInventoryItem(cachedItem);
         }
 
+        if (_directInventory.Count > 0) DropVanishedInventory();
         return _directInventory.ToList();
         }
     }
@@ -1503,6 +1627,95 @@ public class WorldObjectCache
     // both snapshot disciplines: the (cache) overload force-refreshes for the AV-
     // risky dequip paths (must not read stale); the (inv) overload reuses a caller-
     // supplied snapshot (AutoCram's single per-tick snapshot — no double BFS).
+    // ── A weapon goes back where it came from (R-20261121-040524-f6ed) ──────────
+    // The pack walk notes the pack each item was last seen in (the main pack = the player's id).
+    // A wand swap put the weapons it took off into the side pack with the most free slots, which
+    // changes as packs fill: "it randomly throws them into pack 1, 2 or 4". Now the swaps ask for
+    // the pack the weapon came from first.
+    private readonly Dictionary<int, int> _homePack = new();
+
+    private void NoteHomePack(int itemId, int containerId)
+    {
+        if (_homePack.Count >= 4096) _homePack.Clear();   // a bound, not a cut: inventories hold a few hundred
+        _homePack[itemId] = containerId;
+    }
+
+    /// <summary>The pack <paramref name="itemId"/> was last seen in (the player's id = the main pack), or 0.</summary>
+    public int HomePackOf(int itemId)
+    {
+        lock (_gate) return _homePack.TryGetValue(itemId, out int p) ? p : 0;
+    }
+
+    /// <summary>
+    /// Free main-pack slots kept for loot when a weapon with no known home goes to the main pack
+    /// (loot goes only into the main pack).
+    /// </summary>
+    internal const int UnknownHomeMainPackMargin = 4;
+
+    /// <summary>
+    /// As <see cref="FindPackFor(RynthCoreHost, WorldObjectCache?, bool, int)"/>, for putting
+    /// <paramref name="forItems"/> away: the pack they all came from when it still has
+    /// <paramref name="requireFree"/> free slots (the main pack only with <paramref name="includeMainPack"/>);
+    /// with no home known for any of them (wielded since login, never seen in a pack), the main pack
+    /// while it keeps <see cref="UnknownHomeMainPackMargin"/> slots more, as the game itself unwields;
+    /// else the usual choice. R-20261125-040855-4588: "If I manually swap out wands from my main pack the
+    /// one being disarmed goes into the main pack ... If the macro does this ... it puts the wand it is
+    /// removing into the 1st pack down".
+    /// </summary>
+    public static int FindPackFor(RynthCoreHost host, WorldObjectCache? cache,
+                                  bool includeMainPack, int requireFree, IReadOnlyList<int> forItems)
+    {
+        if (cache == null) return 0;
+        int playerId = unchecked((int)host.GetPlayerId());
+        if (playerId == 0) return 0;
+        var inv = cache.GetDirectInventory(forceRefresh: true);
+        int home = 0;
+        bool anyKnown = false;
+        foreach (int id in forItems)
+        {
+            int h = id == 0 ? 0 : cache.HomePackOf(id);
+            if (h != 0) anyKnown = true;
+            if (h == 0 || (home != 0 && h != home)) { home = 0; break; }
+            home = h;
+        }
+        if (home != 0 && (home != playerId || includeMainPack)
+            && FreeSlotsIn(inv, playerId, home, host) >= Math.Max(1, requireFree))
+            return home;
+        if (!anyKnown && forItems.Count > 0 && includeMainPack
+            && FreeSlotsIn(inv, playerId, playerId, host) >= Math.Max(1, requireFree) + UnknownHomeMainPackMargin)
+            return playerId;
+        return FindPackFor(inv, playerId, includeMainPack, requireFree, host);
+    }
+
+    /// <summary>Free item slots in one of the player's packs (the player's id = the main pack), or -1 when unknown.</summary>
+    internal static int FreeSlotsIn(IReadOnlyList<WorldObject> inv, int playerId, int packId, RynthCoreHost? host)
+    {
+        if (packId == playerId)
+        {
+            int mainUsed = 0;
+            foreach (var p in inv)
+            {
+                if (p.Container != playerId) continue;
+                if (p.ObjectClass == AcObjectClass.Container || p.ObjectClass == AcObjectClass.Foci) continue;
+                if (p.Values(LongValueKey.EquippedSlots, 0) != 0) continue;
+                if (host.HasValue && IsWieldable(p) && IsWieldedByPlayer(host.Value, p)) continue;
+                mainUsed++;
+            }
+            return 102 - mainUsed;
+        }
+        WorldObject? pack = null;
+        foreach (var p in inv)
+            if (p.Id == packId) { pack = p; break; }
+        if (pack == null || pack.ObjectClass != AcObjectClass.Container || pack.Container != playerId) return -1;
+        if (!string.IsNullOrEmpty(pack.Name) && pack.Name.IndexOf("Foci", StringComparison.OrdinalIgnoreCase) >= 0) return -1;
+        int capacity = pack.Values(LongValueKey.ItemsCapacity, 0);
+        if (capacity <= 0) return -1;
+        int used = 0;
+        foreach (var it in inv)
+            if (it.Container == packId && it.ObjectClass != AcObjectClass.Container) used++;
+        return capacity - used;
+    }
+
     public static int FindPackFor(RynthCoreHost host, WorldObjectCache? cache,
                                   bool includeMainPack, int requireFree)
     {
@@ -1553,6 +1766,9 @@ public class WorldObjectCache
         string n = wo.Name ?? "";
         if (n.IndexOf("crossbow", StringComparison.OrdinalIgnoreCase) >= 0
             || n.TrimEnd().EndsWith("bow", StringComparison.OrdinalIgnoreCase)) return false;
+        // By name only for what the game files as a missile weapon, or an item not typed yet: a server's
+        // "Split Arrow Charm" is no arrow (R-20261224-121613-cd9f).
+        if (wo.ObjectClass != AcObjectClass.MissileWeapon && wo.ObjectClass != AcObjectClass.Unknown) return false;
         return AmmoRecipes.IsLooseAmmoName(n, WeaponCategory.Bow)
             || AmmoRecipes.IsLooseAmmoName(n, WeaponCategory.Crossbow)
             || AmmoRecipes.IsLooseAmmoName(n, WeaponCategory.Atlatl);
@@ -1601,8 +1817,8 @@ public class WorldObjectCache
     /// <summary>A chat warning that a full pack blocks something, at most once every 5 minutes.</summary>
     public static void WarnPackFull(RynthCoreHost host, string what)
     {
-        if ((DateTime.Now - _packFullWarnedAt).TotalMinutes < 5) return;
-        _packFullWarnedAt = DateTime.Now;
+        if ((RynthClock.Now - _packFullWarnedAt).TotalMinutes < 5) return;
+        _packFullWarnedAt = RynthClock.Now;
         host.WriteToChat($"[RynthAi] Pack full: {what}. Free a slot (salvage, sell or drop); looting keeps {LootReserveFreeSlots} slots free.", 2);
     }
 
@@ -1658,18 +1874,36 @@ public class WorldObjectCache
     }
 
     /// <summary>
-    /// Where a looted item goes: the main pack while it has a free slot, else the side pack
-    /// with the most room, 0 when nothing has room. The pickup used to be a UseObject, which
-    /// let the client pick the spot, but a use on a wearable item lying in a corpse is a
-    /// get-and-wield: jewellery for an empty slot went straight onto the character
-    /// (2026-10-02). A move needs an explicit target, and the engine refuses a move into a
-    /// full pack of ours, so this finds one with room.
+    /// Where a looted item goes: the main pack while it has a free slot, else the side pack with the
+    /// most room, 0 when nothing has room. The pickup used to be a UseObject, which let the client pick
+    /// the spot, but a use on a wearable item lying in a corpse is a get-and-wield: jewellery for an
+    /// empty slot went straight onto the character (2026-10-02). So it is a move.
+    /// <list type="bullet">
+    /// <item>Into the main pack the client's own move goes (MoveItemExternal).</item>
+    /// <item>Into a side pack only the raw 0x19 PutItemInContainer packet goes (<see cref="RynthCoreHost.PutItemInContainer"/>,
+    /// plugin API v80). The client's own move refuses a corpse or chest item aimed at a side pack ("You
+    /// must first pick up the X", nothing sent: 2026-11-12, 75 such pickups in a week, none landed), but
+    /// the server takes the packet as any pickup and puts the item in that pack (ACE
+    /// HandleActionPutItemInContainer: a move from the world to the player's own container). On an engine
+    /// without the packet a full main pack is the end (<see cref="SidePackHasRoom"/> tells that from no room at all).</item>
+    /// </list>
+    /// A stack you carry is no slot (2026-11-30): the client drops a pickup aimed at a full main pack
+    /// whatever it would stack with; a DreamWeave hunt left every 'Obsidian Heartstone' from 03:27 to
+    /// 05:02 that way.
     /// </summary>
     /// <remarks><paramref name="skip"/>: packs (or the player id, for the main pack) the server refused lately.</remarks>
     public static int FindLootDestination(IReadOnlyList<WorldObject> inv, int playerId, RynthCoreHost? host = null,
                                           Func<int, bool>? skip = null)
     {
         if (inv == null || playerId == 0) return 0;
+        if (MainPackFreeSlots(inv, playerId, host) > 0 && !(skip != null && skip(playerId))) return playerId;
+        if (host is not { HasPutItemInContainer: true }) return 0;
+        return FindPackFor(inv, playerId, includeMainPack: false, requireFree: 1, host, skip);
+    }
+
+    /// <summary>The main pack's free item slots (102 less the loose items in it; packs, foci and worn items don't count).</summary>
+    public static int MainPackFreeSlots(IReadOnlyList<WorldObject> inv, int playerId, RynthCoreHost? host = null)
+    {
         int mainUsed = 0; // same tally as FindPackFor
         foreach (var p in inv)
         {
@@ -1679,9 +1913,12 @@ public class WorldObjectCache
             if (host.HasValue && IsWieldable(p) && IsWieldedByPlayer(host.Value, p)) continue;
             mainUsed++;
         }
-        if (102 - mainUsed > 0 && !(skip != null && skip(playerId))) return playerId;
-        return FindPackFor(inv, playerId, includeMainPack: false, requireFree: 1, host, skip);
+        return 102 - mainUsed;
     }
+
+    /// <summary>A side pack has a free slot (so a loot pickup that found no destination on an engine without the raw move met a full main pack, not full packs).</summary>
+    public static bool SidePackHasRoom(IReadOnlyList<WorldObject> inv, int playerId, RynthCoreHost? host = null)
+        => inv != null && playerId != 0 && FindPackFor(inv, playerId, includeMainPack: false, requireFree: 1, host) != 0;
 
     /// <summary>
     /// Re-reads the name and item type of an object stored with a blank name or an Unknown
@@ -1857,7 +2094,24 @@ public class WorldObjectCache
     /// reported it DELETE-BEFORE-CLASSIFY when the corpse went away).
     /// </summary>
     public List<WorldObject> RescueContainedItems(int containerId, IReadOnlyCollection<WorldObject> known)
+        => RescueContainedItems(containerId, known, out _);
+
+    /// <summary>
+    /// <see cref="RescueContainedItems(int, IReadOnlyCollection{WorldObject})"/>, and
+    /// <paramref name="unread"/>: how many listed items can't be read yet (no name or position),
+    /// so the caller can wait for them instead of finishing the container without them.
+    /// </summary>
+    public List<WorldObject> RescueContainedItems(int containerId, IReadOnlyCollection<WorldObject> known, out int unread)
+        => RescueContainedItems(containerId, known, out unread, null);
+
+    /// <summary>
+    /// <see cref="RescueContainedItems(int, IReadOnlyCollection{WorldObject}, out int)"/> leaving out the ids
+    /// <paramref name="ignore"/> says yes to: a regenerated chest's ghosts, which the client still lists
+    /// but the server destroyed (R-20261212-181747-29b0). They are neither rescued nor counted unread.
+    /// </summary>
+    public List<WorldObject> RescueContainedItems(int containerId, IReadOnlyCollection<WorldObject> known, out int unread, Func<int, bool>? ignore)
     {
+        unread = 0;
         var rescued = new List<WorldObject>();
         if (containerId == 0 || !_host.HasGetContainerContents) return rescued;
 
@@ -1874,8 +2128,9 @@ public class WorldObjectCache
         {
             int id = unchecked((int)buf[i]);
             if (id == 0 || have.Contains(id)) continue;
+            if (ignore != null && ignore(id)) continue;
             WorldObject? wo = this[id];
-            if (wo == null) continue;
+            if (wo == null) { unread++; continue; }
             if (wo.ObjectClass == AcObjectClass.Corpse || wo.ObjectClass == AcObjectClass.Monster) continue;
             rescued.Add(wo);
         }
@@ -1928,6 +2183,13 @@ public class WorldObjectCache
         "lava", "pool of acid", "acid pool", "pool of fire", "pool of cold",
         "cesspool", "hot spring", "magma",
     };
+
+    /// <summary>
+    /// Pools whose whole name is only this. Matched whole: "acid" inside a name is mostly gear.
+    /// The acid pools of 0x6347 are plain "Acid": none was marked, the patrol walked three in a
+    /// row and the escape ran back to a spot still in one (2026-12-19).
+    /// </summary>
+    private static readonly string[] HazardWholeNames = { "Acid", "Mag-Ma!" };
 
     private readonly HashSet<uint> _hazardCells = new();
 
@@ -2112,6 +2374,10 @@ public class WorldObjectCache
         foreach (string pat in HazardNamePatterns)
             if (name.IndexOf(pat, StringComparison.OrdinalIgnoreCase) >= 0)
                 return true;
+        string whole = name.Trim().Trim('"');   // the game's own name for one is "Mag-Ma!", quotes and all
+        foreach (string pool in HazardWholeNames)
+            if (string.Equals(whole, pool, StringComparison.OrdinalIgnoreCase))
+                return true;
         return false;
     }
 
@@ -2252,6 +2518,66 @@ public class WorldObjectCache
         wo.Cache = this;
         UpsertDirectInventoryItem(wo);
         return true;
+    }
+
+    /// <summary>Entries the container walk moved back from the landscape (for the log and the tests).</summary>
+    internal int WalkRefiled { get; private set; }
+
+    /// <summary>
+    /// The container walk is the client's own pack lists: what it finds there is carried. A weapon that
+    /// was wielded earlier keeps its physics object (it reads as positioned) while its container and
+    /// wielder fields can both read 0 back in a pack, so a classify after an engine reload filed it as
+    /// lying loose and nothing filed it back: the Items panel showed packed weapons as "(missing)" and
+    /// combat skipped the listed wand (2026-11-23). Only ids the cache already knows; no new probes.
+    /// </summary>
+    private void RefileWalkedAsCarried(int id)
+    {
+        lock (_gate)
+        {
+            if (!_byId.TryGetValue(id, out var wo) || _inventory.Contains(id)) return;
+            if (wo.ObjectClass == AcObjectClass.Monster || wo.ObjectClass == AcObjectClass.Corpse) return;
+            _inventory.Add(id);
+            _landscape.Remove(id);
+            _inventoryDirty = true;
+            WalkRefiled++;
+            _host.Log($"[RynthAi] Inventory: 0x{unchecked((uint)id):X8} '{wo.Name}' was filed as lying loose, but the container walk found it in a pack: back in the inventory.");
+        }
+    }
+
+    /// <summary>Inventory entries dropped by <see cref="DropVanishedInventory"/> (for the log and the tests).</summary>
+    internal int VanishedDropped { get; private set; }
+
+    /// <summary>
+    /// After a live walk: an inventory entry the walk didn't find and the client can't even name any
+    /// more is gone (its removal was missed), so it leaves the inventory set. Wielded gear (never in
+    /// the walk) and anything the client still knows stay: a partial walk can't empty the pack.
+    /// A used-up Treated Healing Kit stayed in the set and was "used" 70 times after a respawn, the
+    /// server answering at once with no heal (2026-11-03); every reader of GetInventory (kits,
+    /// potions, tinctures, mana stones, component counts, meta item counts, /mt use) saw it. Under _gate.
+    /// </summary>
+    private void DropVanishedInventory()
+    {
+        List<int>? gone = null;
+        foreach (int id in _inventory)
+        {
+            if (_directInventoryIds.Contains(id)) continue;
+            uint uid = unchecked((uint)id);
+            if (_host.TryGetObjectName(uid, out string name) && !string.IsNullOrWhiteSpace(name)) continue;
+            (gone ??= new List<int>()).Add(id);
+        }
+        if (gone == null) return;
+        foreach (int id in gone)
+        {
+            string name = _byId.TryGetValue(id, out var wo) ? wo.Name : string.Empty;
+            _inventory.Remove(id);
+            _byId.Remove(id);
+            _classifyRetry.Remove(unchecked((uint)id));
+            _slowRetry.Remove(unchecked((uint)id));
+            _reclassifySkipState.Remove(unchecked((uint)id));
+            VanishedDropped++;
+            _host.Log($"[RynthAi] Inventory: 0x{unchecked((uint)id):X8} '{name}' is gone from the client (used up, given or dropped; its removal was missed): dropped from the cache.");
+        }
+        _inventoryDirty = true;
     }
 
     private void UpsertDirectInventoryItem(WorldObject item)

@@ -21,6 +21,7 @@ internal static partial class Program
         Run(nameof(RowOfPortalsNoFlailing), RowOfPortalsNoFlailing);
         Run(nameof(AvoidSetAndPolygons), AvoidSetAndPolygons);
         Run(nameof(BendStaysOnTheMesh), BendStaysOnTheMesh);
+        Run(nameof(StraightRunPastAnotherPortal), StraightRunPastAnotherPortal);
     }
 
     // An island north of 60N; everything else is one mainland.
@@ -172,6 +173,28 @@ internal static partial class Program
         Check(!avoid.Touches(new double[] { 20, 40, 40, 20 }, new double[] { 0, 0, 8, 8 }), "a polygon well clear of both doesn't");
         avoid.Clear();
         Check(avoid.Count == 0 && avoid.Steer(0, 0, 45, 10, out _) == 45, "no portals: nothing changes");
+    }
+
+    // R-20261206-135059-75f7: within 14 u of the step's portal the walk left the path and ran straight
+    // at it, through a housing cluster. The straight run is taken only when its line misses every
+    // other portal's circle (the step's own is not in the set).
+    private static void StraightRunPastAnotherPortal()
+    {
+        var avoid = new PortalAvoid();
+        // The step's portal at (12, 0), excepted; a neighbour at (6, 1); another well off the line.
+        avoid.Set(new[]
+        {
+            new PortalAvoid.Spot(12, 0, PortalAvoid.LiveRadius, "the step's own portal"),
+            new PortalAvoid.Spot(6, 1, PortalAvoid.LiveRadius, "a neighbour in the cluster"),
+            new PortalAvoid.Spot(6, 30, PortalAvoid.LiveRadius, "one off to the side"),
+        }, Array.Empty<PortalAvoid.Spot>(), 12, 0, 3.0);
+        Check(avoid.Count == 2, "the step's own portal is not in the set");
+        Check(avoid.Crosses(0, 0, 12, 0), "the straight line passes the neighbour: keep to the path");
+        Check(!avoid.Crosses(12, -12, 12, -1), "from the open side the line misses both: the straight run");
+        Check(avoid.Crosses(12, -12, 6, 1), "a line ending inside another circle crosses it");
+        Check(!avoid.Crosses(0, -12, 12, -12), "a line that passes 4.5 u + clear of the neighbour does not");
+        avoid.Clear();
+        Check(!avoid.Crosses(0, 0, 12, 0), "no portals: nothing in the way");
     }
 
     // C9A8, 10-01 21:03: the bend round a housing portal put its corner beside a tree, in the

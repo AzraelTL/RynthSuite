@@ -102,13 +102,21 @@ internal static class LootBaseline
     }
 
     /// <summary>
-    /// A stored approach range in yards, read the way CorpseOpenController.NormalizeCorpseRangeYards
-    /// reads it: unset falls back, and a value of 1 or less is a legacy fraction of 240 yards.
+    /// Below this a stored corpse range is a legacy fraction of a landblock (VTank's units, x240 yards):
+    /// 0.25 is 60 yd, past any corpse range (Max is capped at 50 yd, Min at 20). It was "1 or less"
+    /// until 2026-12-11, which read the 0.5 and 1 yd the Settings page offers as 120 and 240 yd
+    /// (Corpse Min then fell back to Max; R-20261207-144507-c27d asked for a close approach).
     /// </summary>
-    private static double RangeYards(double value, double fallbackYards)
+    internal const double LegacyFractionBelow = 0.25;
+
+    /// <summary>
+    /// A stored corpse approach range in yards (Corpse Max / Corpse Min; every reader uses this):
+    /// unset falls back, and a value under <see cref="LegacyFractionBelow"/> is a fraction of 240 yards.
+    /// </summary>
+    internal static double RangeYards(double value, double fallbackYards)
     {
         if (double.IsNaN(value) || double.IsInfinity(value) || value <= 0.0)
             return fallbackYards;
-        return value <= 1.0 ? value * 240.0 : value;
+        return value < LegacyFractionBelow ? value * 240.0 : value;
     }
 }

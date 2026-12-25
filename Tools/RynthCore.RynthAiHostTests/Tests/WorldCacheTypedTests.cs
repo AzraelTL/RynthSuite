@@ -35,8 +35,10 @@ internal static class WorldCacheTypedTests
         r.Add("world cache: ground gear is landscape; unreadable ownership keeps the old filing", GroundGearAndUnknownOwnership);
         r.Add("world cache: hazards still register (dynamic Misc, static, untyped); lava-named gear does not", Hazards);
         r.Add("world cache: corpses: named at once, and a Container-typed one named late is rescued", Corpses);
+        r.Add("world cache: a living creature named like a corpse is a monster, now or once its type is read (R-20261224-152344-cd49)", LivingCorpseNames);
         r.Add("world cache: an Unknown whose type arrives late is filed as the item it is", LateType);
         r.Add("world cache: scrolls, slot-typed weapons, chests, lifestones; signs stay scenery", LootClasses);
+        r.Add("world cache: a chest created before its position was known lands on the landscape once it has one", LooseChestWithoutPosition);
     }
 
     // ── Rig ───────────────────────────────────────────────────────────────
@@ -112,6 +114,32 @@ internal static class WorldCacheTypedTests
         Check.False(FakeHost.Logs.Any(l => l.Contains("stuck Unknown", StringComparison.Ordinal)), "nothing left for the Unknown re-probe");
     }
 
+    /// <summary>The Dreamweave dig's Unearthed Cache (2026-11-02): a container created with no position yet, nobody holding
+    /// it. It was filed as carried for good, so "use <name>" and Loot by name never found it.</summary>
+    private static void LooseChestWithoutPosition()
+    {
+        World();
+        uint cache = _next++;
+        FakeHost.Names[cache] = "Unearthed Cache";
+        FakeHost.ItemTypes[cache] = TContainer;
+        FakeHost.Containers[cache] = 0;     // nobody holds it
+        FakeHost.NotAttackable.Add(cache);
+        uint bag = _next++;                 // a side pack we carry, also created before it had a position
+        FakeHost.Names[bag] = "Caravaneer's Pack";
+        FakeHost.ItemTypes[bag] = TContainer;
+        FakeHost.Containers[bag] = Player;
+        FakeHost.NotAttackable.Add(bag);
+
+        var c = Classify(cache, bag);
+        Check.True(InInventory(c, cache), "no position yet: filed with what is carried (as before)");
+
+        FakeHost.Positions[cache] = (Here, 98f, 98f, 0f);
+        FakeHost.Positions[bag] = (Here, 99f, 99f, 0f);
+        Reclassify(c);
+        Where(c, cache, AcObjectClass.Container, false, true, "the cache once it has a position");
+        Where(c, bag, AcObjectClass.Container, true, false, "a pack we carry stays in the inventory");
+    }
+
     private static void OtherPlayersGear()
     {
         World();
@@ -167,6 +195,14 @@ internal static class WorldCacheTypedTests
         Where(c, staticAcid, AcObjectClass.Unknown, false, true, "the static hotspot stays scenery");
         Check.True(c.IsHazardCell(Dungeon + 3), "an untyped hotspot registers");
         Check.False(c.IsHazardCell(Dungeon + 4), "gauntlets named Lava on the floor are not a hazard (as before)");
+        // 0x6347's acid pools are plain "Acid" (2026-12-19): the whole name counts, a part of one doesn't.
+        uint plainAcid = Obj("Acid", TMisc, container: null, cell: Dungeon + 5, id: 0x71D90005);
+        uint magMa = Obj("\"Mag-Ma!\"", TMisc, container: null, cell: Dungeon + 6, id: 0x71D90006);
+        uint vial = Obj("Vial of Acid", TMisc, container: 0, cell: Dungeon + 7);
+        var c2 = Classify(plainAcid, magMa, vial);
+        Check.True(c2.IsHazardCell(Dungeon + 5), "a pool named just Acid registers");
+        Check.True(c2.IsHazardCell(Dungeon + 6), "a pool named \"Mag-Ma!\" registers");
+        Check.False(c2.IsHazardCell(Dungeon + 7), "a Vial of Acid on the floor is not a hazard");
         Check.True(System.IO.Directory.Exists(System.IO.Path.Combine(Program.TempRoot, "DungeonHazards")), "hazards persist to the scratch folder, not C:\\Games");
     }
 
@@ -188,6 +224,46 @@ internal static class WorldCacheTypedTests
         FakeHost.Bitfields[flagged] = 0x2000;
         var c2 = Classify(flagged);
         Where(c2, flagged, AcObjectClass.Corpse, false, true, "a corpse by its weenie flag");
+    }
+
+    private static void LivingCorpseNames()
+    {
+        World();
+        const uint TCreature = 0x10;
+        uint live = Obj("Desert Corpse", TCreature);
+        uint late = Obj("Desert Corpse", 0);
+        uint decor = Obj("Desert Corpse", 0);
+        uint real = Obj("Desert Corpse", TContainer);
+        uint flagged = Obj("Desert Corpse", TCreature);
+        uint kill = Obj("Corpse of Drudge Skulker", TCreature);   // a real one can keep the creature type
+        uint unread = Obj("Desert Corpse", TCreature);            // its flags can't be read
+        FakeHost.Bitfields[kill] = 0x10;
+        FakeHost.NotAttackable.Remove(live);
+        FakeHost.NotAttackable.Remove(late);
+        FakeHost.Bitfields[live] = 0x10;
+        FakeHost.Bitfields[late] = 0x10;
+        FakeHost.Bitfields[decor] = 0x4;     // stuck, not attackable
+        FakeHost.Bitfields[flagged] = 0x2000;
+        var c = Classify(live, late, decor, real, flagged, kill, unread);
+        Check.Eq(ClassOf(c, live), AcObjectClass.Monster, "its type says creature: a monster");
+        Check.Eq(ClassOf(c, late), AcObjectClass.Corpse, "no type yet: its name decides, as before");
+        Check.Eq(ClassOf(c, real), AcObjectClass.Corpse, "a container of that name is a corpse");
+        Check.Eq(ClassOf(c, flagged), AcObjectClass.Corpse, "the server's corpse flag wins over the type");
+
+        FakeHost.ItemTypes[late] = TCreature;
+        FakeHost.ItemTypes[decor] = TCreature;
+        c.OnUpdateHealth(late, 1f);
+        Reclassify(c);
+        Where(c, late, AcObjectClass.Monster, false, true, "type read later: a monster");
+        Where(c, decor, AcObjectClass.Npc, false, true, "one nobody can attack: not a corpse either");
+        Reclassify(c);
+        c.OnUpdateHealth(late, 0.5f);
+        Check.Eq(ClassOf(c, late), AcObjectClass.Monster, "and it stays one");
+        Check.Eq(ClassOf(c, live), AcObjectClass.Monster, "both do");
+        Check.Eq(ClassOf(c, real), AcObjectClass.Corpse, "the real corpse stays a corpse");
+        Check.Eq(ClassOf(c, flagged), AcObjectClass.Corpse, "and the flagged one");
+        Check.Eq(ClassOf(c, kill), AcObjectClass.Corpse, "Corpse of X always counts, whatever its type reads");
+        Check.Eq(ClassOf(c, unread), AcObjectClass.Corpse, "flags unreadable: its name decides, as before");
     }
 
     private static void LateType()

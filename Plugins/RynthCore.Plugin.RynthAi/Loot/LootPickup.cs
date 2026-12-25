@@ -12,6 +12,10 @@ internal enum LootPickupResult
     Used,
     /// <summary>No pack of ours has a free slot.</summary>
     NoRoom,
+    /// <summary>The main pack is full and side packs have room, but this engine has no raw move (plugin API
+    /// before v80) and the client's own move takes nothing from a corpse straight into a side pack, so this
+    /// item can't be looted now; others still can.</summary>
+    MainPackFull,
     /// <summary>No move call, and a use could put the item on the character, so nothing was sent.</summary>
     Refused,
     /// <summary>The engine turned the call down.</summary>
@@ -38,11 +42,20 @@ internal static class LootPickup
         {
             if (playerId == 0) return LootPickupResult.Failed;
             int pid = unchecked((int)playerId);
-            int dest = cache == null
-                ? pid
-                : WorldObjectCache.FindLootDestination(cache.GetDirectInventory(forceRefresh: false), pid, host, skip);
-            if (dest == 0) return LootPickupResult.NoRoom;
+            int dest = pid;
+            if (cache != null)
+            {
+                var inv = cache.GetDirectInventory(forceRefresh: false);
+                dest = WorldObjectCache.FindLootDestination(inv, pid, host, skip);
+                if (dest == 0)
+                    return WorldObjectCache.SidePackHasRoom(inv, pid, host) && !host.HasPutItemInContainer
+                        ? LootPickupResult.MainPackFull : LootPickupResult.NoRoom;
+            }
             destination = unchecked((uint)dest);
+            // A side pack: the raw 0x19 packet (the client's own move refuses a corpse item aimed at a
+            // side pack and sends nothing; the server takes the packet as a pickup into that pack).
+            if (dest != pid)
+                return host.PutItemInContainer(itemId, destination, 0) == 1 ? LootPickupResult.Moved : LootPickupResult.Failed;
             return host.MoveItemExternal(itemId, destination, 0) ? LootPickupResult.Moved : LootPickupResult.Failed;
         }
 

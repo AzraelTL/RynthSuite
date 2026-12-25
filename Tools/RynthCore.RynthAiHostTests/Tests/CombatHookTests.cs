@@ -39,6 +39,7 @@ internal static class CombatHookTests
         r.Add("combat hook: Think ends a mana-held tick on the mana hold (Wait.Cast, no attack stamp), then casts the kept answer", ManaHoldThinkOrdering);
         r.Add("combat hook: a mana hold past the deadline + 1 s drops the answer and asks again (no cast, no timeout)", ManaHoldGoesStale);
         r.Add("combat hook: unknown spell, unscanned or unattackable target, and stale seqs are rejected", InvalidAnswersRejected);
+        r.Add("combat hook: a script's arc a wall stops, or a spell at another monster behind one, is rejected", WalledAnswersRejected);
         r.Add("combat hook: another scanned monster or an area flag is cast without the pending-offensive judgement", OffTargetAndArea);
         r.Add("combat hook: Think holds the tick without stamping the attack time; the answer's cast stamps it", ThinkHoldsWithoutStamp);
         r.Add("combat hook: the heal handler is asked before kits; a drain at a monster goes through CastVital", HealBeforeKit);
@@ -53,6 +54,15 @@ internal static class CombatHookTests
         r.Add("combat hook: a script answer at an ignored monster is rejected, even one hitting us (RynthAi casts its own)", HookRejectsIgnoredTarget);
         r.Add("combat hook: a script heal (a drain) at a fight target whose rule turned to Priority 0 is rejected", HookHealRejectsIgnoredTarget);
         r.Add("blacklist: casts answered 'too busy' (UseDone 0x1D) are not no-damage casts (answered 0: the target is dropped)", RefusedCastsNotJudged);
+        r.Add("rings: a ring is cast untargeted (target 0) so the character doesn't turn; bolts keep the target", RingCastsUntargeted);
+        r.Add("rings: an untargeted ring's answers never mark the fight target a ghost, and the cast line says untargeted", RingAnswersNotGhost);
+        r.Add("ghost (R-20261115-172110-9e6a): two casts answered 'target not acquired' (UseDone 0x42C) mark the target a ghost and stop the casting", NotAcquiredMarksGhost);
+        r.Add("out of range (R-20261119-155301-121a): a cast answered 'Out of Range!' (UseDone 0x550) drops the target until it comes 3 m nearer", OutOfRangeDropsTarget);
+        r.Add("out of range (R-20261201-190034-03c5): the target dropped in the tick's answer check gets no debuff cast at target 0 that tick", DroppedTargetNoDebuff);
+        r.Add("blacklist (2026-11-15): melee landing nothing across a building's wall (one inside, one out) keeps the target off 5 min; elsewhere the usual timeout", AcrossWallBlacklistLonger);
+        r.Add("drop (R-20261208-115014-ac58, R-20261211-062214-90fb): a target dropped as blacklisted or out of range leaves the scan list, so the same tick does not lock it again from the old list", DroppedTargetLeavesScanList);
+        r.Add("loot jump: Think sends no cast while in the air after a loot jump; it casts on the landing, or at the cap", LootJumpHoldsAttack);
+        r.Add("loot jump: a swing refused in the air (WeenieError 0x4EB) is not a no-damage attack (without it: a miss)", MeleeInAirNotJudged);
         r.Add("combat hook: ctx.pending is the cast in flight; ctx.last the last resolved one, err its first UseDone (final; -1 when missed or after 7 s)", LastErrIsTheCastsAnswer);
         r.Add("combat hook: an attack and a heal in flight take their UseDones in send order (attack 0x401, heal 0)", AnswersInSendOrder);
         r.Add("combat hook: a script heal refused for mana keeps its 2 s rest (no recovery fast retry)", ScriptHealNoFastRetry);
@@ -64,6 +74,8 @@ internal static class CombatHookTests
         r.Add("combat hook: a script cast at the fight target is tagged for the Damage tab (element and tier from its spell)", ScriptCastAttribution);
         r.Add("combat hook: a heal request names the fight target and its health; a nil answer target still heals the player", HealRequestNamesFightTarget);
         r.Add("combat hook: a refusal after another cast (a heal) or after the script spell landed does not park the script spell", RefusalNotMisattributed);
+        // Spotted by SilentKelpie (rynth PR #12); re-implemented here.
+        r.Add("no components: an attack spell refused for components drops a level (not cast again); a refusal after a later cast is not the attack's", AttackNoComponentsDropsALevel);
         r.Add("combat hook: a script bolt predicted to kill swaps to the next target like RynthAi's own (not without an alternate, not NOJUDGE)", ScriptKillShotSwaps);
         r.Add("combat hook: with War and Void untrained, a held attack kind makes the listed wand the weapon: Magic stance, not unarmed Melee", HookMakesWandTheWeapon);
     }
@@ -128,7 +140,7 @@ internal static class CombatHookTests
         private static readonly FieldInfo WasArea = typeof(CombatManager).GetField("_lastCastWasRing", BindingFlags.NonPublic | BindingFlags.Instance)!;
         private readonly WorldObject _target = new(Target, "Drudge Skulker");
 
-        public AttackRig(bool think = false, Action? setup = null, uint[]? extraItems = null)
+        public AttackRig(bool think = false, Action? setup = null, uint[]? extraItems = null, bool ring = false)
         {
             FakeHost.Reset();
             setup?.Invoke();
@@ -144,6 +156,13 @@ internal static class CombatHookTests
             S.EnableCombat = true;
             S.MonsterRules.Clear();
             S.MonsterRules.Add(new MonsterRule { Name = "Default", DamageType = "Fire", UseBolt = true });
+            if (ring)
+            {
+                // A ring is due: the rule has Ring on, and the monsters near count as enough.
+                foreach (var row in SpellTable.Named("Cassius' Ring of Fire")) FakeHost.Spellbook.Add((uint)row.Id);
+                S.RingRange = 5; S.MinRingTargets = 1;
+                S.MonsterRules[0].UseRing = true;
+            }
             FakeHost.PlayerPose = (0x0101001Bu, 0f, 0f, 0f);
             FakeHost.Positions[Player] = FakeHost.PlayerPose;
             Place(Target, "Drudge Skulker", 0f, 10f);
@@ -162,6 +181,7 @@ internal static class CombatHookTests
             C.Vitals = new PlayerVitalsCache { MaxHealth = 200, CurrentHealth = 150, MaxStamina = 100, CurrentStamina = 40, MaxMana = 100, CurrentMana = 90 };
             C.ScanNearbyTargets();
             C.activeTargetId = Target;
+            if (ring) C.RingCountOverride = () => 3;
         }
 
         private static void Place(int id, string name, float x, float y)
@@ -555,6 +575,27 @@ internal static class CombatHookTests
         Case("a monster outside the scan", (uint)Id("Drain Health Other V"), (uint)Stranger, "the target is not");
         Case("an unattackable scanned monster", (uint)Id("Drain Health Other V"), (uint)Other, "the target is not attackable",
             () => FakeHost.NotAttackable.Add((uint)Other));
+    });
+
+    private static void WalledAnswersRejected() => Guard(() =>
+    {
+        void Case(string what, string spell, int target, Action<CombatManager> wall, string cast)
+        {
+            _now += 10_000;   // past the reject log's 5 s throttle
+            var rig = new AttackRig(setup: () => { foreach (var row in SpellTable.Named("Flame Arc VI")) FakeHost.Spellbook.Add((uint)row.Id); });
+            Claim(Atk);
+            rig.Attack();
+            wall(rig.C);   // after the scan
+            CombatHook.Decide(OpenSeq(Atk), Atk, (uint)Id(spell), (uint)target, 0);
+            rig.Attack();
+            Check.Eq(rig.LastCast, cast, what);
+            if (cast != spell) Check.True(FakeHost.Logs.Any(l => l.Contains("rejected (out of sight")), what + ": logged");
+        }
+        Case("nothing between: the arc goes", "Flame Arc VI", Target, c => c.LosBlockedOverride = _ => false, "Flame Arc VI");
+        Case("the arc meets a wall, the bolt doesn't: RynthAi's bolt", "Flame Arc VI", Target,
+            c => { c.LosBlockedOverride = _ => false; c.ArcBlockedOverride = _ => true; }, "Flame Bolt VI");
+        Case("the other monster is behind one: RynthAi's bolt at its own", "Drain Health Other V", Other,
+            c => c.LosBlockedOverride = id => id == Other, "Flame Bolt VI");
     });
 
     private static void OffTargetAndArea() => Guard(() =>
@@ -1049,9 +1090,9 @@ internal static class CombatHookTests
     private static void RefusedCastsNotJudged() => Guard(() =>
     {
         int drain = Id("Drain Health Other V");
-        foreach (uint answer in new uint[] { 0, ActionPacer.TooBusyErr })
+        foreach (uint answer in new uint[] { 0, ActionPacer.TooBusyErr, CombatManager.InTheAirErr })
         {
-            string what = answer == 0 ? "answered 0" : "answered 0x1D";
+            string what = answer == 0 ? "answered 0" : $"answered 0x{answer:X}";
             var rig = new AttackRig(setup: () => { FakeHost.ServerGates = true; FakeHost.LastUseDoneCalls = true; });
             rig.S.BlacklistAttempts = 2;
             rig.S.EnableRaycasting = false;
@@ -1071,10 +1112,279 @@ internal static class CombatHookTests
                 Check.Eq(rig.C.activeTargetId, 0, "answered 0: two no-damage casts blacklist and drop the target");
             else
             {
-                Check.Eq(rig.C.activeTargetId, Target, "answered 0x1D: refusals are not casts, the target is kept");
-                Check.Eq(rig.C.RefusedCastsNotJudged, 2, "both kept out of the count");
-                Check.True(FakeHost.Logs.Any(l => l.Contains("refused 'too busy' (UseDone 0x1D): not counted")), "logged");
+                Check.Eq(rig.C.activeTargetId, Target, $"{what}: refusals are not casts, the target is kept");
+                Check.Eq(rig.C.RefusedCastsNotJudged, 2, $"{what}: both kept out of the count");
+                Check.Eq(Field<int>(rig.C, "_consecutiveCastMisses"), 0, $"{what}: no miss counted");
+                Check.True(FakeHost.Logs.Any(l => l.Contains(answer == ActionPacer.TooBusyErr
+                    ? "refused 'too busy' (UseDone 0x1D): not counted" : "refused in the air (UseDone 0x4EB): not counted")), $"{what}: logged");
             }
+        }
+    });
+
+    // 2026-11-15, R-20261115-172110-9e6a: every Blade Arc at a target the server didn't have came back
+    // UseDone 0x42C about 70 ms after the send, and combat cast again at once (13 casts in 0.85 s, the
+    // hourglass going round), never dropping it.
+    // 2026.11.15.3: an Olthoi Hive Warrior 88 m off, every Incantation of Force Arc at it answered UseDone
+    // 0x550 about 60 ms after the send, and combat cast again at once (1,027 casts since the last kill).
+    // R-20261201-190034-03c5 (Conquest): a bolt answered 'Out of Range!', Think's answer check dropped the target, and
+    // the same tick's attack still cast Imperil, at target 0: the client refused it locally, nothing reached the server,
+    // and combat waited 7 s for an answer, jumped, went to Peace: about 13 s stood still.
+    private static void DroppedTargetNoDebuff() => Guard(() =>
+    {
+        var rig = new AttackRig(setup: () =>
+        {
+            FakeHost.ServerGates = true; FakeHost.LastUseDoneCalls = true;
+            foreach (var row in SpellTable.Named("Imperil Other VI")) FakeHost.Spellbook.Add((uint)row.Id);
+        });
+        rig.S.EnableRaycasting = false;
+        rig.Attack();
+        Check.Eq(FakeHost.Casts.Count, 1, "the bolt goes out");
+        rig.S.MonsterRules[0].Imperil = true;   // the next cast would be a debuff
+        FakeHost.UseDone(CombatManager.MissileOutOfRangeErr);
+        SetField(rig.C, "_pendingOffensiveCastAt", DateTime.Now.AddSeconds(-5));
+        CallPrivate(rig.C, "JudgePendingOffensiveCast");   // Think's answer check, before the attack
+        Check.Eq(rig.C.activeTargetId, 0, "'Out of Range!': the target is dropped");
+        rig.Attack();
+        Check.Eq(FakeHost.Casts.Count, 1, "no debuff goes out in the same tick: " + string.Join(", ", FakeHost.Casts.Select(c => $"{NameOf(c.SpellId)}@0x{c.Target:X8}")));
+        Check.False(FakeHost.Casts.Any(c => c.Target == 0), "nothing is ever cast at target 0");
+
+        // Control: with the target still locked the debuff goes, at the target.
+        var ok = new AttackRig(setup: () =>
+        {
+            FakeHost.ServerGates = true; FakeHost.LastUseDoneCalls = true;
+            foreach (var row in SpellTable.Named("Imperil Other VI")) FakeHost.Spellbook.Add((uint)row.Id);
+        });
+        ok.S.EnableRaycasting = false;
+        ok.S.MonsterRules[0].Imperil = true;
+        ok.Attack();
+        Check.Eq(ok.LastCast, "Imperil Other VI", "with the target locked: Imperil first");
+        Check.Eq(FakeHost.Casts[^1].Target, (uint)Target, "at the target");
+    });
+
+    private static void OutOfRangeDropsTarget() => Guard(() =>
+    {
+        var rig = new AttackRig(setup: () => { FakeHost.ServerGates = true; FakeHost.LastUseDoneCalls = true; });
+        rig.S.EnableRaycasting = false;
+        rig.Attack();
+        Check.Eq(FakeHost.Casts.Count, 1, "the first cast goes out");
+        FakeHost.UseDone(CombatManager.MissileOutOfRangeErr);
+        rig.Attack();
+        Check.Eq(FakeHost.Casts.Count, 1, "the server said 'Out of Range!': no second cast at it");
+        Check.Eq(rig.C.activeTargetId, 0, "the target is dropped");
+        Check.True(FakeHost.Logs.Any(l => l.Contains("out of range at 10 m") && l.Contains("UseDone 0x550")),
+                   "logged with the distance and the answer: " + FakeHost.Logs.LastOrDefault(l => l.Contains("out of range")));
+        Check.Eq(FakeHost.Chat.Count(l => l.Contains("is out of range at 10 yd")), 1, "said once in chat");
+
+        SetField(rig.C, "_lastScanTime", DateTime.MinValue);   // the scan's own throttle
+        rig.C.ScanNearbyTargets();
+        Check.False(rig.C.ScannedTargets.Any(t => t.Id == Target), "the scan leaves it out");
+        Check.True(rig.C.ScannedTargets.Any(t => t.Id == Other), "the other monster is still a target");
+
+        FakeHost.Positions[(uint)Target] = (0x0101001Bu, 0f, 8f, 0f);   // 2 m nearer: not enough
+        SetField(rig.C, "_lastScanTime", DateTime.MinValue);
+        rig.C.ScanNearbyTargets();
+        Check.False(rig.C.ScannedTargets.Any(t => t.Id == Target), "2 m nearer: still left out");
+
+        FakeHost.Positions[(uint)Target] = (0x0101001Bu, 0f, 6f, 0f);   // 4 m nearer
+        SetField(rig.C, "_lastScanTime", DateTime.MinValue);
+        rig.C.ScanNearbyTargets();
+        Check.True(rig.C.ScannedTargets.Any(t => t.Id == Target), "4 m nearer: a target again");
+
+        // Control: any other answer leaves the target alone.
+        var ok = new AttackRig(setup: () => { FakeHost.ServerGates = true; FakeHost.LastUseDoneCalls = true; });
+        ok.S.EnableRaycasting = false;
+        ok.Attack();
+        FakeHost.UseDone(0);
+        ok.Attack();
+        Check.Eq(ok.C.activeTargetId, Target, "answered 0: still the target");
+    });
+
+    // A 2026-12-16 #rynthsuite Discord ask: a ring hits everything around the caster and needs no
+    // target, but the cast was sent at the fight target, so the character turned to face it first.
+    private static void RingCastsUntargeted() => Guard(() =>
+    {
+        Check.Eq(CombatManager.CastTargetFor(true, Target), 0u, "the helper: a ring goes out with no target");
+        Check.Eq(CombatManager.CastTargetFor(false, Target), unchecked((uint)Target), "the helper: anything else keeps the fight target");
+
+        var bolt = new AttackRig();
+        bolt.Attack();
+        Check.Eq(FakeHost.Casts.Count, 1, "control: one cast");
+        Check.Eq(FakeHost.Casts[0], ((uint)Target, Id("Flame Bolt VI")), "control: a bolt is cast at the fight target");
+
+        var ring = new AttackRig(ring: true);
+        ring.Attack();
+        Check.Eq(FakeHost.Casts.Count, 1, "ring: one cast");
+        Check.Eq(FakeHost.Casts[0].SpellId, Id("Cassius' Ring of Fire"), "ring: the ring spell is cast");
+        Check.Eq(FakeHost.Casts[0].Target, 0u, "ring: with no target, so the character doesn't turn");
+        Check.True(ring.LastWasArea, "ring: still booked as an area cast");
+        Check.Eq(ring.C.activeTargetId, Target, "ring: the fight target is kept");
+        Check.True(FakeHost.Logs.Any(l => l.Contains("[CombatCast]") && l.Contains("ring=True untargeted")), "ring: the [CombatCast] line says untargeted");
+        Check.True(FakeHost.Logs.Any(l => l.Contains("[CombatCast]") && l.Contains("ring=False")) == false, "ring: no bolt line");
+    });
+
+    private static void RingAnswersNotGhost() => Guard(() =>
+    {
+        var rig = new AttackRig(setup: () => { FakeHost.ServerGates = true; FakeHost.LastUseDoneCalls = true; }, ring: true);
+        rig.S.EnableRaycasting = false;
+        for (int i = 0; i < 3; i++)
+        {
+            rig.Attack();
+            FakeHost.UseDone(CombatManager.TargetNotAcquiredErr);
+        }
+        rig.Attack();
+        Check.True(FakeHost.Casts.Count >= 3 && FakeHost.Casts.All(c => c.Target == 0), "every ring went out untargeted");
+        Check.False(rig.C.Ghosts.IsGhost(Target), "answers to untargeted rings never make the fight target a ghost");
+        Check.Eq(rig.C.activeTargetId, Target, "and it is not dropped");
+    });
+
+    private static void NotAcquiredMarksGhost() => Guard(() =>
+    {
+        var rig = new AttackRig(setup: () => { FakeHost.ServerGates = true; FakeHost.LastUseDoneCalls = true; });
+        rig.S.EnableRaycasting = false;
+        rig.Attack();
+        Check.Eq(FakeHost.Casts.Count, 1, "the first cast goes out");
+        FakeHost.UseDone(CombatManager.TargetNotAcquiredErr);
+        rig.Attack();
+        Check.Eq(FakeHost.Casts.Count, 2, "one 'target not acquired' could be a death on the way: one more cast");
+        Check.False(rig.C.Ghosts.IsGhost(Target), "not a ghost yet");
+        FakeHost.UseDone(CombatManager.TargetNotAcquiredErr);
+        rig.Attack();
+        Check.Eq(FakeHost.Casts.Count, 2, "the second answer: no third cast at it");
+        Check.True(rig.C.Ghosts.IsGhost(Target), "it is a ghost");
+        Check.Eq(rig.C.activeTargetId, 0, "and dropped");
+        Check.True(FakeHost.Logs.Any(l => l.Contains("[Ghost]") && l.Contains("'target not acquired' (UseDone 0x42C)") && !l.Contains("it hasn't moved")),
+                   "logged with the server's answer as the evidence: " + FakeHost.Logs.LastOrDefault(l => l.Contains("[Ghost]")));
+        SetField(rig.C, "_lastScanTime", DateTime.MinValue);   // the scan's own throttle
+        rig.C.ScanNearbyTargets();
+        Check.False(rig.C.ScannedTargets.Any(t => t.Id == Target), "the scan skips it");
+
+        // An answer in between that isn't 0x42C (the server has it after all): the count starts over.
+        var real = new AttackRig(setup: () => { FakeHost.ServerGates = true; FakeHost.LastUseDoneCalls = true; });
+        real.S.EnableRaycasting = false;
+        real.Attack();
+        FakeHost.UseDone(CombatManager.TargetNotAcquiredErr);
+        real.Attack();
+        FakeHost.UseDone(0);
+        real.Attack();
+        FakeHost.UseDone(CombatManager.TargetNotAcquiredErr);
+        real.Attack();
+        Check.Eq(FakeHost.Casts.Count, 4, "not two in a row: every cast goes");
+        Check.False(real.C.Ghosts.IsGhost(Target), "and it is no ghost");
+        Check.Eq(real.C.activeTargetId, Target, "the target stays");
+    });
+
+    // A Thread, 2026-11-15: the character in a building, a mage 2.5 m off outside it, no raycast blocking
+    // it: three swings for nothing, blacklisted 30 s, locked again, round and round.
+    private static void AcrossWallBlacklistLonger() => Guard(() =>
+    {
+        foreach (bool across in new[] { true, false })
+        {
+            string what = across ? "inside a building, the target outside" : "both outside";
+            var rig = new AttackRig(setup: () => { FakeHost.WeaponCalls = true; FakeHost.CombatModeValue = CombatMode.Melee; });
+            rig.S.BlacklistAttempts = 3;
+            rig.S.EnableRaycasting = false;
+            var bm = Field<RynthCore.Plugin.RynthAi.Raycasting.BlacklistManager>(rig.C, "_blacklistManager");
+            bm.TimeoutSeconds = 30;
+            FakeHost.PlayerPose = (across ? 0x01010105u : 0x0101001Bu, 0f, 0f, 0f);
+            FakeHost.Positions[Player] = FakeHost.PlayerPose;
+            var tp = FakeHost.Positions[Target];
+            FakeHost.Positions[Target] = (0x0101001Cu, tp.Item2, tp.Item3, tp.Item4);
+            SetField(rig.C, "_pendingJudgeTargetId", (int)Target);
+            SetField(rig.C, "_damageSincePendingCast", false);
+            SetField(rig.C, "_consecutiveCastMisses", 2);
+            SetField(rig.C, "_pendingJudgeCastAt", DateTime.Now.AddSeconds(-30));
+            CallPrivate(rig.C, "JudgePendingCast");
+            var exp = Field<Dictionary<int, DateTime>>(bm, "_blacklistExpirations");
+            Check.True(exp.TryGetValue((int)Target, out DateTime until), what + ": blacklisted after the third swing for nothing");
+            double secs = (until - DateTime.Now).TotalSeconds;
+            if (across)
+            {
+                Check.True(secs > CombatManager.AcrossWallBlacklistSec - 10, $"{what}: off {secs:0} s (5 min)");
+                Check.True(FakeHost.Logs.Any(l => l.Contains("across a building's wall")), what + ": logged");
+            }
+            else
+                Check.True(secs < 40, $"{what}: off {secs:0} s (the usual 30)");
+        }
+    });
+
+    // R-20261208-115014-ac58: a target blacklisted after three shots for nothing was locked again
+    // 16 ms later and dropped again, three or four times; R-20261211-062214-90fb: a monster that ran
+    // to 8.5 m was locked again as "closest: 3.9 m" and dropped "out of range" the same way. The scan
+    // list is refreshed every 50 ms, and the pick took the dropped target from the old list.
+    private static void DroppedTargetLeavesScanList() => Guard(() =>
+    {
+        foreach (string why in new[] { "blacklisted", "out of range" })
+        {
+            var rig = new AttackRig(think: true);
+            rig.S.EnableRaycasting = false;
+            Check.True(rig.C.ScannedTargets.Any(t => t.Id == Target) && rig.C.ScannedTargets.Any(t => t.Id == Other), why + ": both monsters scanned");
+            if (why == "blacklisted")
+                Field<RynthCore.Plugin.RynthAi.Raycasting.BlacklistManager>(rig.C, "_blacklistManager").BlacklistFor(Target, 30);
+            else
+                FakeHost.Positions[(uint)Target] = (0x0101001Bu, 0f, 80f, 0f);   // ran off past the disengage distance
+            SetField(rig.C, "_lastScanTime", RynthClock.Now.AddSeconds(10));   // the scan's throttle: this tick keeps the old list
+            rig.C.Think();
+            Check.True(FakeHost.Logs.Any(l => l.Contains($"DropTarget 0x{Target:X8}: {why}")),
+                       why + ": dropped (" + FakeHost.Logs.LastOrDefault(l => l.Contains("DropTarget")) + ")");
+            Check.True(rig.C.activeTargetId != Target, $"{why}: not locked again from the old list (target now 0x{rig.C.activeTargetId:X8})");
+            Check.False(rig.C.ScannedTargets.Any(t => t.Id == Target), why + ": off the scan list until the next scan");
+            Check.True(rig.C.ScannedTargets.Any(t => t.Id == Other), why + ": the other monster stays on it");
+        }
+    });
+
+    // A jump-loot pickup's jump (ActionPacer.NoteLootJump) holds the attack until the landing.
+    // ACE refuses a cast, swing or shot in the air (Player_Magic/Melee/Missile: IsJumping).
+    private static void LootJumpHoldsAttack() => Guard(() =>
+    {
+        bool pacer = ActionPacer.Enabled;
+        var clock = ActionPacer.NowMs;
+        long t = 1_000_000;
+        ActionPacer.Enabled = false;   // only the air hold under test (it does not depend on the pacer switch)
+        ActionPacer.NowMs = () => t;
+        try
+        {
+            foreach (bool cap in new[] { false, true })
+            {
+                string what = cap ? "landing never seen" : "landing seen";
+                var rig = new AttackRig(think: true);
+                ActionPacer.ForgetLootJump();
+                ActionPacer.NoteLootJump(rig.Host);                 // the pickup's jump, from the ground
+                var ground = FakeHost.PlayerPose;
+                FakeHost.PlayerPose = (ground.Cell, ground.X, ground.Y, ground.Z + 1.0f);
+                rig.C.Think();
+                Check.Eq(FakeHost.Casts.Count, 0, $"{what}: no cast in the air");
+                Check.Eq(rig.C.LastCombatSkipReason, "loot-jump-air", $"{what}: held for the landing");
+                Check.Eq(rig.C.GetStateSnapshot().LastAttackCmd, DateTime.MinValue, $"{what}: no attack stamped");
+                Check.Eq(rig.C.activeTargetId, Target, $"{what}: the target stays");
+                t += ActionPacer.JumpLandMinMs + 100;
+                rig.C.Think();
+                Check.Eq(FakeHost.Casts.Count, 0, $"{what}: still up: no cast");
+                if (!cap)
+                    FakeHost.PlayerPose = ground;                   // landed
+                else
+                    t += ActionPacer.JumpLandMaxMs;                 // up for good: the cap
+                rig.C.Think();
+                Check.Eq(rig.LastCast, "Flame Bolt VI", $"{what}: the cast goes at once");
+                Check.Eq(Field<int>(rig.C, "_consecutiveCastMisses"), 0, $"{what}: nothing counted for the held ticks");
+            }
+        }
+        finally { ActionPacer.Enabled = pacer; ActionPacer.NowMs = clock; ActionPacer.ForgetLootJump(); ActionPacer.Forget("test"); }
+    });
+
+    private static void MeleeInAirNotJudged() => Guard(() =>
+    {
+        foreach (bool inAir in new[] { false, true })
+        {
+            var rig = new AttackRig(setup: () => { FakeHost.WeaponCalls = true; FakeHost.CombatModeValue = CombatMode.Melee; FakeHost.WeenieErrorCalls = true; });
+            rig.S.BlacklistAttempts = 5;
+            rig.S.EnableRaycasting = false;                          // (the raycast warm-up drops every judgement)
+            rig.C.RecordOffensiveCast(Target);                       // a swing goes out
+            if (inAir) FakeHost.WeenieError(CombatManager.InTheAirErr); // ACE: "You can't do that while in the air"
+            SetField(rig.C, "_pendingJudgeCastAt", DateTime.Now.AddSeconds(-30));
+            CallPrivate(rig.C, "JudgePendingCast");
+            Check.Eq(Field<int>(rig.C, "_consecutiveCastMisses"), inAir ? 0 : 1,
+                inAir ? "refused in the air: not a miss" : "control, no refusal: a no-damage swing is a miss");
+            if (inAir) Check.True(FakeHost.Logs.Any(l => l.Contains("refused in the air (0x4EB)")), "logged");
         }
     });
 
@@ -1478,7 +1788,7 @@ internal static class CombatHookTests
         MethodInfo issue = typeof(CombatManager).GetMethod("IssueScriptCast", BindingFlags.NonPublic | BindingFlags.Instance)!;
         void ScriptAttack(HealRig rig) =>
             Check.True((bool)issue.Invoke(rig.C, new object[] { drain, (uint)Target, RynthAiCombat.FlagArea, "Fire" })!, "the script's attack cast went out");
-        bool HealParked(HealRig rig, int id) => Field<System.Collections.Generic.Dictionary<int, DateTime>>(rig.B, "_noComponentsUntil").ContainsKey(id);
+        bool HealParked(HealRig rig, int id) => Field<SpellManager>(rig.B, "_spellManager").LacksComponents(id);
 
         // Control: the refusal right after the script's cast is the script spell's.
         var ctl = new HealRig();
@@ -1506,6 +1816,32 @@ internal static class CombatHookTests
         landed.C.HandleChatForDebuffs("You cast Drain Health Other V on Drudge Skulker and drain 40 points of its health.");
         landed.C.HandleChatForDebuffs(Missing);
         Check.False(landed.C.ScriptSpellParked(drain), "landed: not parked");
+    });
+
+    private static void AttackNoComponentsDropsALevel() => Guard(() =>
+    {
+        int vi = Id("Flame Bolt VI"), v = Id("Flame Bolt V");
+        void KnowV() { foreach (var row in SpellTable.Named("Flame Bolt V")) FakeHost.Spellbook.Add((uint)row.Id); }
+
+        var rig = new AttackRig(setup: KnowV);
+        rig.Attack();
+        Check.Eq(rig.LastCast, "Flame Bolt VI", "the top level first");
+        rig.C.HandleChatForDebuffs(NoComponents);
+        Check.True(rig.Sm.LacksComponents(vi), "refused for components: that level is passed over");
+        Check.Eq(rig.PendingOffensive, 0, "and the pending cast is cleared");
+        Check.True(FakeHost.Chat.Count(c => c.Contains("No components for Flame Bolt VI: attacking with a lower level")) == 1, "chat says so once");
+        rig.Attack();
+        Check.Eq(rig.LastCast, "Flame Bolt V", "the next attack is a level lower, not the refused level again");
+        Check.Eq(FakeHost.Casts.Count(c => c.SpellId == vi), 1, "the refused level went out once");
+
+        // A heal sent after the attack: the refusal is the heal's, and the attack stays pending.
+        var mixed = new AttackRig(setup: KnowV);
+        mixed.Attack();
+        Check.Eq(mixed.LastCast, "Flame Bolt VI", "mixed: the attack went out");
+        Check.True(ActionPacer.CastSpellFor(mixed.Host, Player, Id("Heal Self V"), "Buff", "Heal Self V"), "mixed: then a heal");
+        mixed.C.HandleChatForDebuffs(NoComponents);
+        Check.False(mixed.Sm.LacksComponents(vi), "mixed: the attack level is not passed over");
+        Check.Eq(mixed.PendingOffensive, vi, "mixed: the attack is still pending");
     });
 
     private static void ScriptKillShotSwaps() => Guard(() =>

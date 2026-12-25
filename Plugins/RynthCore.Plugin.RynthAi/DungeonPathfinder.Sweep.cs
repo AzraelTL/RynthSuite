@@ -53,6 +53,42 @@ internal static partial class DungeonPathfinder
                 : (DungeonGeometry.NavToWorld(n.EW), DungeonGeometry.NavToWorld(n.NS), n.Z);
         }
         if (pos.Count < 2) return null;
+        uint start = pos.ContainsKey(startCell) ? startCell : NearestOf(pos, graph, startCell);
+        if (start == 0) return null;
+        var tour = SweepTour(graph, pos, start, geo, sight, withStart: true);
+        if (tour == null) return null;
+        var adj = SweepJoins(graph, pos);
+        var path = new List<uint> { start };
+        for (int k = 0; k < tour.Count; k++)
+        {
+            uint from = tour[k], to = tour[(k + 1) % tour.Count];
+            if (from == to) continue;
+            var leg = WalkToNearest(adj, pos, from, new HashSet<uint> { to });
+            if (leg == null) continue;
+            for (int i = 1; i < leg.Count; i++) path.Add(leg[i]);
+        }
+
+        // 4. Points, through every doorway the tour takes.
+        var rooms = BuildRooms(graph, geo, hazardCells);
+        var steps = new List<Step>();
+        for (int i = 0; i + 1 < path.Count; i++)
+        {
+            uint a = path[i], b = path[i + 1];
+            if (!rooms.RoomOf.TryGetValue(a, out int ra) || !rooms.RoomOf.TryGetValue(b, out int rb) || ra == rb) continue;
+            steps.Add(new Step(a, b, EdgeKey(a, b)));
+        }
+        if (steps.Count == 0) return null;
+        if (PointLog != null)
+            MainRouteNote += $"; sweep: {LastSweepStops} stops see {LastSweepSeen} of {LastSweepCells} cells within {sight:0.#} m, "
+                           + $"tour {path.Count} cells, {steps.Count} doorway steps";
+        var route = new NavRouteParser { RouteType = NavRouteType.Circular };
+        route.Points.AddRange(EmitSteps(graph, geo, rooms, steps, closed: true, null, 0, null, 0, o, out _));
+        return route;
+    }
+
+    // The walkable neighbours within the patrol's cells, the nearest first.
+    private static Dictionary<uint, List<uint>> SweepJoins(Dictionary<uint, DungeonNavNode> graph, Dictionary<uint, (double X, double Y, double Z)> pos)
+    {
         var adj = new Dictionary<uint, List<uint>>();
         foreach (uint c in pos.Keys)
         {
@@ -66,10 +102,15 @@ internal static partial class DungeonPathfinder
             list.Sort((a, b) => Dist(pos[c], pos[a]).CompareTo(Dist(pos[c], pos[b])));
             adj[c] = list;
         }
+        return adj;
+    }
 
-        uint start = pos.ContainsKey(startCell) ? startCell : NearestOf(pos, graph, startCell);
-        if (start == 0) return null;
-
+    /// <summary>The sweep's stops over the cells of <paramref name="pos"/> (where each is stood in), in the order they are walked
+    /// (steps 1 to 3 above), from <paramref name="start"/> (a stop of its own <paramref name="withStart"/>); null with fewer than two.</summary>
+    private static List<uint>? SweepTour(Dictionary<uint, DungeonNavNode> graph, Dictionary<uint, (double X, double Y, double Z)> pos, uint start,
+                                         DungeonGeometry geo, double sight, bool withStart)
+    {
+        var adj = SweepJoins(graph, pos);
         // 1. Sight, worked out on demand (cells bucketed by SightMeters).
         var buckets = new Dictionary<long, List<uint>>();
         foreach (var (c, p) in pos)
@@ -139,7 +180,8 @@ internal static partial class DungeonPathfinder
         // 3. Tour: the start, then the nearest unvisited stop each time (by walking distance), then
         //    2-opt (reverse any stretch whose ends are closer the other way round) to take out the
         //    criss-crossing a nearest-next tour leaves; each leg the shortest walk.
-        var tourCells = new List<uint>(stops.Count + 1) { start };
+        var tourCells = new List<uint>(stops.Count + 1);
+        if (withStart || stops.Contains(start)) tourCells.Add(start);
         foreach (uint st in stops) if (st != start) tourCells.Add(st);
         int stopCount = tourCells.Count;
         var index = new Dictionary<uint, int>();
@@ -161,33 +203,9 @@ internal static partial class DungeonPathfinder
             left.Remove(next);
         }
         TwoOpt(tour, walk);
-
-        var path = new List<uint> { start };
-        for (int k = 0; k < tour.Count; k++)
-        {
-            uint from = tourCells[tour[k]], to = tourCells[tour[(k + 1) % tour.Count]];
-            if (from == to) continue;
-            var leg = WalkToNearest(adj, pos, from, new HashSet<uint> { to });
-            if (leg == null) continue;
-            for (int i = 1; i < leg.Count; i++) path.Add(leg[i]);
-        }
-
-        // 4. Points, through every doorway the tour takes.
-        var rooms = BuildRooms(graph, geo, hazardCells);
-        var steps = new List<Step>();
-        for (int i = 0; i + 1 < path.Count; i++)
-        {
-            uint a = path[i], b = path[i + 1];
-            if (!rooms.RoomOf.TryGetValue(a, out int ra) || !rooms.RoomOf.TryGetValue(b, out int rb) || ra == rb) continue;
-            steps.Add(new Step(a, b, EdgeKey(a, b)));
-        }
-        if (steps.Count == 0) return null;
-        if (PointLog != null)
-            MainRouteNote += $"; sweep: {stops.Count} stops see {covered.Count} of {order.Count} cells within {sight:0.#} m, "
-                           + $"tour {path.Count} cells, {steps.Count} doorway steps";
-        var route = new NavRouteParser { RouteType = NavRouteType.Circular };
-        route.Points.AddRange(EmitSteps(graph, geo, rooms, steps, closed: true, null, 0, null, 0, o, out _));
-        return route;
+        var cells = new List<uint>(tour.Count);
+        foreach (int i in tour) cells.Add(tourCells[i]);
+        return cells;
     }
 
     private static double Dist((double X, double Y, double Z) a, (double X, double Y, double Z) b)

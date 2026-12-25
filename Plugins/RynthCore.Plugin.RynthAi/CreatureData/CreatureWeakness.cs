@@ -61,7 +61,7 @@ internal static class CreatureWeakness
     /// (<paramref name="learnedBest"/>) ahead of the creature-type ranking, then the
     /// UtilityBelt damage seed (<paramref name="seeded"/>, best first) ahead of the type
     /// ranking, then the type ranking alone. <paramref name="creatureType"/> 0 = unknown
-    /// (the name keywords decide).
+    /// (the name keywords decide), as they do for type 40 "Unknown" when one matches.
     /// </summary>
     /// <param name="seeded">
     /// Damage types other players landed best on this monster (Monster Editor "Import UB
@@ -193,13 +193,25 @@ internal static class CreatureWeakness
         return list;
     }
 
+    /// <summary>ACE CreatureType 40 "Unknown": what a weenie holds when it was given no real type.</summary>
+    public const int UnknownCreatureType = 40;
+
+    /// <summary>The creature type a name keyword of <c>creature_types.txt</c> gives (whole words), or 0.</summary>
+    public static int TypeFromName(string? name)
+    {
+        EnsureLoaded();
+        if (string.IsNullOrEmpty(name)) return 0;
+        foreach (var (kw, type) in Keywords)
+            if (ContainsWord(name, kw) && Types.ContainsKey(type)) return type;
+        return 0;
+    }
+
+    // The type's row: the given type, but for none or "Unknown" (40) a name keyword's first.
     private static TypeInfo? FindType(int creatureType, string name)
     {
-        if (creatureType > 0 && Types.TryGetValue(creatureType, out var t)) return t;
-        if (name.Length == 0) return null;
-        foreach (var (kw, type) in Keywords)
-            if (ContainsWord(name, kw) && Types.TryGetValue(type, out var k)) return k;
-        return null;
+        if (creatureType > 0 && creatureType != UnknownCreatureType && Types.TryGetValue(creatureType, out var t)) return t;
+        if (Types.TryGetValue(TypeFromName(name), out var k)) return k;
+        return Types.TryGetValue(creatureType, out var own) ? own : null;
     }
 
     private static bool ContainsWord(string text, string word)

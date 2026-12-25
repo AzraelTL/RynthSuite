@@ -107,6 +107,21 @@ internal sealed class HudController
     /// <summary>The Mini Remote's session stats (the same SessionStats code as RynthTracker); null if it failed to start.</summary>
     public RynthCore.Plugin.Shared.SessionStatsTracker? SessionStats { get; init; }
 
+    /// <summary>Opens or closes the Monster Stats window (the Session Stats view's "Monster stats" button); null without one.</summary>
+    public Action? ToggleMonsterStats { get; init; }
+
+    /// <summary>The dashboard's Patrol (patrol this dungeon), for the Mini Remote's Patrol switch; null without one.</summary>
+    public Action? StartPatrol { get; init; }
+
+    /// <summary>A dungeon patrol is running (its route, with navigation on).</summary>
+    public Func<bool>? PatrolActive { get; init; }
+
+    /// <summary>The dashboard's Hunt (start or stop hunting outdoors), for the Mini Remote's Hunt switch; null without one.</summary>
+    public Action? ToggleHunt { get; init; }
+
+    /// <summary>An outdoor hunt is running.</summary>
+    public Func<bool>? HuntActive { get; init; }
+
     /// <summary>Latest pack view (render thread safe).</summary>
     public HudPackSnapshot Pack => _pack;
 
@@ -124,6 +139,9 @@ internal sealed class HudController
 
     /// <summary>Queues work for the next pump tick (safe from the render thread).</summary>
     public void Post(Action action) => _posted.Enqueue(action);
+
+    /// <summary>Writes huds.json on the next pump tick (any thread), not at the next 5 s save.</summary>
+    public void RequestSave() => Post(() => _store.SaveIfDirty(State));
 
     /// <summary>
     /// Runs a RynthCore "/rc ..." command through the engine's chat dispatcher on the next pump
@@ -208,6 +226,14 @@ internal sealed class HudController
         _combat.OnLogout();
     }
 
+    /// <summary>
+    /// What the character carries, from a walk of the client's own pack contents (the loot step's
+    /// Keep # count reads the same). The cache's inventory set, kept up from object events, drifts over
+    /// a long session: after 10+ hours of macro the HUD showed 1 healing kit of 4 and 4 mana stones of
+    /// 6 (report R-20261103-125252-251c, 2026-11-03).
+    /// </summary>
+    private static IEnumerable<WorldObject> Carried(WorldObjectCache cache) => cache.GetDirectInventory();
+
     /// <summary>Aggregates the pack by item name and refreshes pinned entries' icon / WCID.</summary>
     private void RebuildPack()
     {
@@ -216,7 +242,7 @@ internal sealed class HudController
 
         var byName = new Dictionary<string, HudPackRow>(StringComparer.OrdinalIgnoreCase);
         var seen = new HashSet<int>();
-        foreach (var wo in cache.GetInventory())
+        foreach (var wo in Carried(cache))
         {
             if (wo == null || string.IsNullOrWhiteSpace(wo.Name)) continue;
             seen.Add(wo.Id);
@@ -267,7 +293,7 @@ internal sealed class HudController
         if (entry.IsEmpty) return;
         var cache = _cache();
         if (cache == null || !_host.HasUseObject) return;
-        var inv = cache.GetInventory().Where(w => w != null).ToList();
+        var inv = Carried(cache).Where(w => w != null).ToList();
         var wo = inv.FirstOrDefault(w => w.Name.Equals(entry.Name, StringComparison.OrdinalIgnoreCase))
                  ?? (entry.Wcid != 0 ? inv.FirstOrDefault(w => Wcid(w) == entry.Wcid) : null);
         if (wo == null) { Chat($"[RynthAi] No {entry.Name} in your pack."); return; }
@@ -277,7 +303,7 @@ internal sealed class HudController
 
     /// <summary>Carried item by object id, or null.</summary>
     private WorldObject? PackItem(int id)
-        => id == 0 ? null : _cache()?.GetInventory().FirstOrDefault(w => w != null && w.Id == id);
+        => id == 0 || _cache() is not WorldObjectCache cache ? null : Carried(cache).FirstOrDefault(w => w != null && w.Id == id);
 
     /// <summary>
     /// Remembers the last pack item selected in the game (native inventory, or the RynthCore
@@ -579,7 +605,7 @@ internal sealed class HudController
     /// Mini Remote drawer, or with <paramref name="window"/> the engine's Mini Remote window)
     /// and returns the content size it wants. Render thread.
     /// </summary>
-    public System.Numerics.Vector2 RenderEmbedded(bool window = false, bool tabs = true)
+    public System.Numerics.Vector2 RenderEmbedded(bool window = false, bool tabs = true, bool popped = false)
     {
         long now = NowMs;
         System.Threading.Interlocked.Exchange(ref _embeddedDrawnAt, now);
@@ -587,7 +613,7 @@ internal sealed class HudController
         int pushed = LegacyDashboardRenderer.PushDashboardStyle();
         try
         {
-            return _miniRemote.RenderEmbedded(window, tabs);
+            return _miniRemote.RenderEmbedded(window, tabs, popped);
         }
         finally
         {

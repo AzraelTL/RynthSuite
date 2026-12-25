@@ -50,6 +50,12 @@
 //  the character animates, and nothing while a use's turn is unanswered, keeps every
 //  server motion out of every server turn.
 //
+//  The player's turn (2026-10-29, RynthAi.Yield): another plugin acting for the player (the
+//  Shortcuts bar's key press) holds every start (MayStart, GestureHolds, ChangeCombatModeFor) for
+//  a moment, so the player's action goes next instead of waiting behind RynthAi's own. What is
+//  already out still finishes. Each ask lasts at most PlayerHoldMaxMs; the asker asks again
+//  every tick while its action waits or is in flight.
+//
 //  Opt-in (Enabled, RynthAi sets it at Init); off = every call goes through as before.
 //  Linked into RynthAi only. UseAudit reports its sends through UseAudit.AfterSend.
 // ============================================================================
@@ -95,6 +101,7 @@ internal sealed class PacedAction
     public uint Target;          // a cast's target (the held-cast turn faces it)
     public bool Script;          // a cast a script chose (the combat hook): the breaker waits ScriptCastMinBreakMs
     public bool WieldedAtSend;
+    public bool OnSelf;          // an item used on the character (a kit): the heal grace may go ahead of it
     public bool ResultSeen;      // a cast's result is in (enchantment / chat); the server is in its recoil
     public bool HealQueued;      // the one heal allowed behind that recoil went out
     public long ModeSeenMs;      // when the client first read the requested mode
@@ -139,6 +146,15 @@ internal static class ActionPacer
     public const long AttackAfterModeReadMs = 300;
     /// <summary>An engine without UseDone: an action counts as answered after this (no real pacing).</summary>
     public const long NoUseDoneFallbackMs = 600;
+    /// <summary>The longest one ask for the player's turn holds RynthAi (RynthAiYieldApiV1.MaxHoldMs).</summary>
+    public const long PlayerHoldMaxMs = 3000;
+    /// <summary>
+    /// The heal grace (2026-11-07): the longest a heal under a heal line waits on a use of an item on
+    /// the character (a kit) the server hasn't answered, and between the 'too busy' probes. Past it the
+    /// heal goes (a refusal is an answer too, and the next heal retries). An item on yourself has no
+    /// server turn to stop; corpse/door uses, casts, wields and the animation gate keep their rules.
+    /// </summary>
+    public const long HealGraceMs = 2000;
 
     private static readonly object Gate = new();
     private static PacedAction? _cur;
@@ -155,6 +171,10 @@ internal static class ActionPacer
     private static readonly Dictionary<string, int> _holdsByWho = new();
     private static string _lastTimeout = "";
 
+    // The player's turn (RynthAi.Yield): starts are held until _playerHoldUntil (0 = no hold).
+    private static long _playerHoldUntil, _playerHoldSince, _playerHolds, _playerHeldStarts;
+    private static readonly HashSet<string> _playerHoldLogged = new();
+
     public static long Started => _started;
     public static long Answered => _answered;
     public static long TimedOut => _timedOut;
@@ -166,6 +186,9 @@ internal static class ActionPacer
     public static long HealsAhead => _healsAhead;
     public static long GestureHoldCount => _gestureHolds;
     public static long GestureLimits => _gestureLimits;
+    /// <summary>Times another plugin took the player's turn, and the starts it held.</summary>
+    public static long PlayerHolds => _playerHolds;
+    public static long PlayerHeldStarts => _playerHeldStarts;
 
     /// <summary>Back to a fresh load (Init, logout, tests). Enabled is left as it is.</summary>
     public static void Reset()
@@ -184,6 +207,12 @@ internal static class ActionPacer
             _maxWaitMs = 0;
             _maxWaitWhat = "";
             _holdsByWho.Clear();
+            _playerHoldUntil = _playerHoldSince = _playerHolds = _playerHeldStarts = 0;
+            _playerHoldLogged.Clear();
+            _handCastAt = _handCastSince = 0; _handRunCasts = _handRunRefusals = 0;
+            _handCasts = _handRuns = _handRefusals = _handHeldStarts = 0;
+            _handSpell = "";
+            _handLogged.Clear();
             _lastTimeout = "";
             ClearBusyLocked();
             _stuckBreaks = 0;
@@ -191,7 +220,9 @@ internal static class ActionPacer
             _heldTurns = 0;
             _forcedBreaks = 0;
             _jumpAt = 0;
+            _lootJumpAt = 0;
             _cycleBySpell.Clear();
+            LastCastSpellId = 0;
             _lastSeenSeq = int.MinValue;
             _lastFrameMs = 0;
             _gapEnd = 0;
@@ -199,6 +230,9 @@ internal static class ActionPacer
             _errorAnswers.Clear();
             _staleDrops = _latchExpiries = _burstHolds = _emergencyThroughLatch = 0;
             _healWaitAt = 0;
+            _ourModeChangeMs = 0; _ourModeTarget = 0; _magicBusyAnswers = 0;
+            _busyRunSince = 0; _busyRunAnswers = 0;
+            _lastOurModeReqMs = 0; _lastOurModeReq = 0; _lastOurItemUseMs = 0;
         }
     }
 
@@ -219,12 +253,37 @@ internal static class ActionPacer
         }
     }
 
+    /// <summary>
+    /// The server refused the use of <paramref name="id"/> with a chat line and no UseDone ("The ...
+    /// cannot be used"): that line is its answer, so the use stops holding the others
+    /// (R-20261204-162443-5c2b: each refused summon held combat for the 3.5 s answer wait). True
+    /// when it was the use waiting.
+    /// </summary>
+    public static bool NoteRefused(uint id)
+    {
+        lock (Gate)
+        {
+            if (_cur == null || id == 0 || _cur.Id != id) return false;
+            if (_cur.Kind != PacedKind.ItemUse && _cur.Kind != PacedKind.WorldUse) return false;
+            _cur = null;
+            _answered++;
+            return true;
+        }
+    }
+
     /// <summary>Forget the outstanding action (logout, death, portal): the server dropped it.</summary>
     public static void Forget(string why)
     {
         // A death, portal or logout also ends a refusal streak: a refusal before it must not make one after it look like a long streak.
-        lock (Gate) { _cur = null; ClearBusyLocked(); _refuseSince = 0; _refuseLast = 0; _refuseCount = 0; }
+        lock (Gate) { _cur = null; ClearBusyLocked(); _refuseSince = 0; _refuseLast = 0; _refuseCount = 0; EndMagicBusyEpisodeLocked(); EndTooBusyRunLocked(); _forgets++; _lastForgetWhy = why; }
     }
+
+    private static int _forgets;
+    private static string _lastForgetWhy = "";
+    /// <summary>Forget calls so far (never reset): a watcher compares it with its own count to see one happened.</summary>
+    public static int Forgets { get { lock (Gate) return _forgets; } }
+    /// <summary>The newest Forget's reason (death, portal space, logout...).</summary>
+    public static string LastForgetWhy { get { lock (Gate) return _lastForgetWhy; } }
 
     // ── Recording what went out ──────────────────────────────────────────────
 
@@ -233,16 +292,23 @@ internal static class ActionPacer
     /// BEFORE the send. Logs once when it went out over another unanswered action (a player command,
     /// a meta, or a heal let ahead).
     /// </summary>
-    public static void Begin(RynthCoreHost host, PacedKind kind, uint id, string label, string who, int seqAtSend, int modeTarget = 0)
+    public static void Begin(RynthCoreHost host, PacedKind kind, uint id, string label, string who, int seqAtSend, int modeTarget = 0,
+        bool onSelf = false)
     {
+        // Our own stance changes and item uses, whether pacing is on or not: a mode change the client
+        // reports that matches none of them is the player's (IsOurModeChange, the manual stance hold).
+        if (kind == PacedKind.CombatMode) lock (Gate) { _lastOurModeReqMs = NowMs(); _lastOurModeReq = modeTarget; }
+        else if (kind == PacedKind.ItemUse) lock (Gate) _lastOurItemUseMs = NowMs();
         if (!Enabled || kind == PacedKind.None) return;
         PacedAction? prev = Current(host);
         long now = NowMs();
         var a = new PacedAction
         {
             Kind = kind, Id = id, Label = label, Who = who, SentMs = now, SeqAtSend = seqAtSend, ModeTarget = modeTarget,
+            OnSelf = onSelf && kind == PacedKind.ItemUse,
         };
         if (kind == PacedKind.ItemUse) a.WieldedAtSend = IsWieldedByPlayer(host, id);
+        SpendTryAfterBusy(host, who);   // the try after a 'too busy' answer, if one is open
         string? over = null;
         lock (Gate)
         {
@@ -362,6 +428,193 @@ internal static class ActionPacer
         return action != null;
     }
 
+    // ── The player's turn ───────────────────────────────────────────────────
+
+    /// <summary>
+    /// Another plugin acting for the player (RynthAi.Yield): no start for <paramref name="ms"/> from now
+    /// (at most <see cref="PlayerHoldMaxMs"/>), the newest ask setting the end. False when pacing is off:
+    /// RynthAi then knows nothing about what it has in flight, so the asker goes by its old rules.
+    /// </summary>
+    public static bool HoldForPlayer(RynthCoreHost host, long ms)
+    {
+        if (!Enabled) return false;
+        long now = NowMs();
+        bool began;
+        lock (Gate)
+        {
+            began = _playerHoldUntil == 0 || now >= _playerHoldUntil;
+            if (began)
+            {
+                _playerHoldSince = now;
+                _playerHolds++;
+                _playerHoldLogged.Clear();
+            }
+            _playerHoldUntil = now + Math.Clamp(ms, 1, PlayerHoldMaxMs);
+        }
+        if (began) Log(host, "[Pace] the player's turn: a key press from another plugin goes first; RynthAi starts nothing new until it has gone");
+        return true;
+    }
+
+    /// <summary>Ends the player's turn now (the asker's action was answered, or dropped).</summary>
+    public static void ReleasePlayerHold(RynthCoreHost host)
+    {
+        long held;
+        lock (Gate)
+        {
+            if (_playerHoldUntil == 0) return;
+            held = NowMs() - _playerHoldSince;
+            _playerHoldUntil = 0;
+            _playerHoldLogged.Clear();
+        }
+        Log(host, $"[Pace] the player's turn is over after {held} ms; RynthAi goes on");
+    }
+
+    // ── The player casting by hand (2026-11-18) ─────────────────────────────
+    // R-20261118-214609-a9a8 and R-20261118-205826-9c70 (DreamWeave, 2026.11.15.3), "spells are not
+    // connecting anymore", the player "casting arc VII": a 'too busy' UseDone about every 0.4 s with
+    // nothing sent by RynthAi (no [CombatCast], no pending buff, the pacer only waiting). The sender
+    // was the player, casting from AC's own spell bar or hotkeys while the macro ran: AC prints
+    // "Casting <spell>" (chat type 26) for each of those (15:52:54.643 'Casting Incantation of Force
+    // Arc', then 'Casting Incantation of Force Streak' x3, each answered 'You're too busy!' 35-50 ms
+    // later), and the heartbeat's input clock read idle=0 exactly while the refusals ran. RynthAi's
+    // own casts never print that line. ACE refuses every cast while the character's last one is
+    // still running (VerifyBusy), so each click during a cast came back 0x1D.
+    // RynthAi took those refusals as its own: the buff step escalated its backoff to 8 s and, at
+    // the 4th, sent StopCompletely "to clear a stuck gesture" in the middle of a running cast (the
+    // player's at 16:45:18.6, its own Force Arc at 15:52:58.2), which can drop that cast; and its
+    // buff pass kept the server busy so the player's clicks were refused.
+    // Now each such line gives the player the character for HandCastHoldMs from it: RynthAi starts
+    // no cast, use, stance change or movement (an emergency heal still may), the 'too busy' answers
+    // in that time are the player's (no breaker evidence, no backoff, no stop), logged at the start
+    // and the end of the run.
+
+    /// <summary>How long after the player's last cast by hand (AC's "Casting ..." line) RynthAi leaves the character to the player.</summary>
+    public const long HandCastHoldMs = 3000;
+    private static long _handCastAt;             // the last "Casting ..." line (0 = none yet)
+    private static long _handCastSince;          // the first one of this run
+    private static int _handRunCasts, _handRunRefusals;
+    private static long _handCasts, _handRuns, _handRefusals, _handHeldStarts;
+    private static string _handSpell = "";
+    private static readonly HashSet<string> _handLogged = new();
+
+    /// <summary>The player's casts by hand seen (AC's "Casting ..." lines), runs of them, and the 'too busy' answers to them.</summary>
+    public static long HandCasts => _handCasts;
+    public static long HandCastRuns => _handRuns;
+    public static long HandCastRefusals => _handRefusals;
+
+    /// <summary>
+    /// AC printed "Casting <paramref name="spell"/>": the player cast from the spell bar or a hotkey (RynthAi's
+    /// casts never print it). Starts or extends the player's hand-cast run (HandCastHoldMs from now).
+    /// </summary>
+    public static void NoteHandCast(RynthCoreHost host, string spell)
+    {
+        if (!Enabled) return;
+        long now = NowMs();
+        string? end = EndHandRunIfOver(now);
+        bool began;
+        lock (Gate)
+        {
+            began = _handCastAt == 0;
+            if (began)
+            {
+                _handCastSince = now;
+                _handRunCasts = 0;
+                _handRunRefusals = 0;
+                _handRuns++;
+                _handLogged.Clear();
+            }
+            _handCastAt = now;
+            _handRunCasts++;
+            _handCasts++;
+            _handSpell = spell;
+        }
+        if (end != null) Log(host, end);
+        if (began)
+            Log(host, $"[Pace] the player is casting by hand: AC's own 'Casting {spell}' (the spell bar or a hotkey, not RynthAi). " +
+                      $"RynthAi starts nothing new (an emergency heal still may) and takes the server's 'too busy' answers as the player's " +
+                      $"until {HandCastHoldMs} ms after the last one");
+    }
+
+    /// <summary>True within HandCastHoldMs of the player's last cast by hand.</summary>
+    public static bool HandCasting(RynthCoreHost host)
+    {
+        if (!Enabled) return false;
+        string? end = EndHandRunIfOver(NowMs());
+        if (end != null) { Log(host, end); return false; }
+        lock (Gate) return _handCastAt != 0;
+    }
+
+    /// <summary>The run's end line when HandCastHoldMs has passed since its last cast (the run is closed), else null.</summary>
+    private static string? EndHandRunIfOver(long now)
+    {
+        lock (Gate)
+        {
+            if (_handCastAt == 0 || now - _handCastAt < HandCastHoldMs) return null;
+            string line = $"[Pace] the player's casting by hand is over ({_handRunCasts} cast(s) in {_handCastAt - _handCastSince} ms, " +
+                          $"last '{_handSpell}', {_handRunRefusals} 'too busy' answer(s) to them): RynthAi goes on";
+            _handCastAt = 0;
+            _handLogged.Clear();
+            return line;
+        }
+    }
+
+    /// <summary>A 'too busy' answer while the player casts by hand: theirs (counted). False when no run is on.</summary>
+    private static bool TakeHandRefusalLocked(long now)
+    {
+        if (_handCastAt == 0 || now - _handCastAt >= HandCastHoldMs) return false;
+        _handRunRefusals++;
+        _handRefusals++;
+        return true;
+    }
+
+    /// <summary>True (with why) while the player casts by hand; an emergency heal is not held. One log line per run and subsystem.</summary>
+    private static bool HandCastHolds(RynthCoreHost host, string who, HealNeed heal, out string why)
+    {
+        why = "";
+        if (!HandCasting(host)) return false;
+        // The server's answers are still read while the run holds every start (ServerBusyHolds, which
+        // reads them, is not reached): its 'too busy' answers are counted as the player's here.
+        ObserveUseDone(host, NowMs(), out string? seen);
+        if (seen != null) Log(host, seen);
+        if (heal == HealNeed.Emergency) return false;
+        string spell;
+        bool log;
+        lock (Gate)
+        {
+            _handHeldStarts++;
+            log = _handLogged.Add(who);
+            spell = _handSpell;
+        }
+        why = $"the player is casting by hand ({spell})";
+        if (log) Log(host, $"[Pace] {who} waits: {why}");
+        return true;
+    }
+
+    /// <summary>True (with why) while another plugin has the player's turn. One log line per hold and subsystem.</summary>
+    private static bool PlayerHoldsStart(RynthCoreHost host, string who, out string why)
+    {
+        why = "";
+        if (!Enabled) return false;
+        long now = NowMs();
+        bool log;
+        lock (Gate)
+        {
+            if (_playerHoldUntil == 0) return false;
+            if (now >= _playerHoldUntil)
+            {
+                // The asker stopped asking (unloaded, stuck): the hold ends by itself.
+                _playerHoldUntil = 0;
+                _playerHoldLogged.Clear();
+                return false;
+            }
+            _playerHeldStarts++;
+            log = _playerHoldLogged.Add(who);
+        }
+        why = "the player's key press goes first";
+        if (log) Log(host, $"[Pace] {who} waits: {why}");
+        return true;
+    }
+
     // ── Gates ───────────────────────────────────────────────────────────────
 
     /// <summary>
@@ -382,7 +635,12 @@ internal static class ActionPacer
         bool animationGate = true, bool settleGate = true, bool attackRepeat = false)
     {
         if (!Enabled) { why = ""; return true; }
-        if (ServerBusyHolds(host, who, attackRepeat, out why, heal)) return false;
+        if (PlayerHoldsStart(host, who, out why)) return false;
+        if (HandCastHolds(host, who, heal, out why)) return false;   // the player casting by hand (2026-11-18)
+        // A buff, heal, kit or potion in the air is refused by ACE: wait for the landing. Combat checks
+        // it itself, at the attack, so a stance change is not held; loot and doors never.
+        if (who == "Buff" && LootJumpAirborne(host, out why)) return false;
+        if (ServerBusyHolds(host, who, attackRepeat, out why, out bool tryAfterBusy, heal)) return false;
         // An emergency heal does not wait for the movement settle (150-600 ms): at Emergency Heal At
         // the heal comes first; it still obeys the in-flight rules below (OutstandingAllows, GestureHolds).
         if (settleGate && heal != HealNeed.Emergency && MoveAudit.SettleHolds(host, out why))
@@ -395,7 +653,47 @@ internal static class ActionPacer
         lock (Gate) _settleLogged.Clear();
         if (!OutstandingAllows(host, who, heal, out why, attackRepeat)) return false;
         if (animationGate && GestureHolds(host, who, heal, out why)) return false;
+        // The one try after a 'too busy' answer is spent only by a start that goes: one held by the checks
+        // above left it for the next asker. A Conquest report (10-25): after a corpse pickup and a cast went
+        // out together, the buff step took all three tries and sent nothing (still animating), combat never
+        // got one, and the fight stood for the latch's 15 s.
+        // And only by a send (Begin), not by passing here (2026-11-15, R-20261115-172110-9e6a): the buff
+        // step passed MayStart, found nothing to cast and sent nothing, three times (05.4, 08.4, 14.4 s
+        // into the latch), while combat, asking after it every tick, was held, with eleven monsters in
+        // range, until the latch ran out. The try stays open for the next asker until a send spends it,
+        // or TryOpenMs passes (then it counts as spent, so passes that send nothing can't keep it open).
+        if (tryAfterBusy) GrantTryAfterBusy(who);
         return true;
+    }
+
+    /// <summary>A try after 'too busy' let through but not used by a send is taken as spent after this.</summary>
+    public const long TryOpenMs = 1000;
+    private static long _tryGrantedAt;          // when the open try was first let through (0 = none open)
+    private static string _tryGrantedTo = "";   // the first start it was let through for (the lapse line)
+
+    private static void GrantTryAfterBusy(string who)
+    {
+        lock (Gate)
+        {
+            if (_tryGrantedAt != 0) return;
+            _tryGrantedAt = NowMs();
+            _tryGrantedTo = who;
+        }
+    }
+
+    /// <summary>Begin: a send while a try is open spends it (logged).</summary>
+    private static void SpendTryAfterBusy(RynthCoreHost host, string who)
+    {
+        int n;
+        lock (Gate)
+        {
+            if (_tryGrantedAt == 0 || _busySince == 0) { _tryGrantedAt = 0; return; }
+            _tryGrantedAt = 0;
+            _probes++;
+            _lastProbeAt = NowMs();
+            n = _probes;
+        }
+        Log(host, $"[Pace] {who}: one try (#{n}) after the server's 'too busy' answer; no cast of ours is open");
     }
 
     private static bool OutstandingAllows(RynthCoreHost host, string who, HealNeed heal, out string why, bool attack = false)
@@ -428,6 +726,15 @@ internal static class ActionPacer
                 lock (Gate) _healsAhead++;
                 return true;
             }
+            // The heal grace: an item used on the character (a kit) still unanswered after HealGraceMs.
+            // A lost or swallowed kit is sent again instead of holding every heal to ItemUseMaxMs.
+            if (a.OnSelf && age >= HealGraceMs)
+            {
+                bool logAhead;
+                lock (Gate) { _healsAhead++; logAhead = a.LoggedWaits.Add(who + "/heal-grace"); }
+                if (logAhead) Log(host, $"[Pace] {who}: the heal goes ahead of {Describe(a.Kind, a.Label)} (unanswered for {age} ms, heal grace {HealGraceMs} ms)");
+                return true;
+            }
         }
 
         why = $"{Describe(a.Kind, a.Label)} sent {age} ms ago by {a.Who} has no answer yet";
@@ -455,6 +762,8 @@ internal static class ActionPacer
     {
         why = "";
         if (!Enabled) return false;
+        if (PlayerHoldsStart(host, who, out why)) return true;   // the item managers' moves wait too
+        if (HandCastHolds(host, who, heal, out why)) return true;   // and while the player casts by hand
         bool busy;
         try { busy = host.HasGetCastBusyState && host.GetCastBusyState() != 0; } catch { busy = false; }
         long now = NowMs();
@@ -694,6 +1003,7 @@ internal static class ActionPacer
         _busyRefusals = 0;
         _probes = 0;
         _lastProbeAt = 0;
+        _tryGrantedAt = 0;
         _stage = BreakStage.None;
         _stageAt = 0;
         _stageFor = null;
@@ -747,9 +1057,22 @@ internal static class ActionPacer
             if (err == TooBusyErr)
             {
                 if (_busySince == 0) { _busySince = now; if (_hung == null) _busyLogged.Clear(); }
-                _busyRefusals++;
+                // The player's click refused while a cast runs (2026-11-18, R-20261118-214609-a9a8): the
+                // server is busy all the same (the latch), but it says nothing about a cast of ours, so it is
+                // no evidence for the stuck-cast breaker.
+                if (!TakeHandRefusalLocked(now))
+                {
+                    _busyRefusals++;
+                    // A 'too busy' soon after our own change into Magic (R-20261208-193115-1a80).
+                    if (_ourModeTarget == MagicMode && _ourModeChangeMs != 0 && now - _ourModeChangeMs <= MagicBusyWindowMs)
+                        _magicBusyAnswers++;
+                    // The unbroken run (R-20261217-183359-1a9e): the latch's give-up doesn't end it.
+                    if (_busyRunSince == 0) _busyRunSince = now;
+                    _busyRunAnswers++;
+                }
                 return;
             }
+            EndTooBusyRunLocked();
             if (_busySince != 0 || _hung != null || _stage != BreakStage.None)
                 line = $"[Pace] the server answered again (UseDone 0x{err:X}): casting resumes" +
                        (_hung != null ? $" ({Describe(_hung.Kind, _hung.Label)} ended {now - _hung.SentMs} ms after its send)" : "");
@@ -762,9 +1085,10 @@ internal static class ActionPacer
     /// a hung cast) or the character is in the air after a breaker jump. Runs the held-cast turn and
     /// the stuck-cast breaker. Called by MayStart.
     /// </summary>
-    private static bool ServerBusyHolds(RynthCoreHost host, string who, bool attackRepeat, out string why, HealNeed heal = HealNeed.None)
+    private static bool ServerBusyHolds(RynthCoreHost host, string who, bool attackRepeat, out string why, out bool tryAfterBusy, HealNeed heal = HealNeed.None)
     {
         why = "";
+        tryAfterBusy = false;
         bool healStart = heal != HealNeed.None;
         long now = NowMs();
         long gapEnd, gapLen;
@@ -778,7 +1102,7 @@ internal static class ActionPacer
         PacedAction? stuck;
         bool probe = false;
         long age = 0;
-        string? staleLine = null;
+        string? staleLine = null, lapseLine = null;
         lock (Gate)
         {
             if (_shadow != null && _hung == null && now - _shadow.SentMs >= CastMaxMs) { _hung = _shadow; _shadow = null; }
@@ -812,16 +1136,27 @@ internal static class ActionPacer
             // use would send first every time and the heal would see the next slot, up to BusyProbeMaxMs later).
             if (heal == HealNeed.Heal && _busySince != 0) _healWaitAt = now;
             bool healWaiting = heal != HealNeed.Heal && _healWaitAt != 0 && now - _healWaitAt < HealWaitFreshMs;
-            if (!attackRepeat && stuck == null && _busySince != 0 && _stage == BreakStage.None && !healWaiting
-                && now - Math.Max(_busySince, _lastProbeAt) >= Math.Min(BusyProbeMs << Math.Min(_probes, 8), BusyProbeMaxMs))
+            // A try let through TryOpenMs ago that no send used: spent now, from when it opened.
+            if (_tryGrantedAt != 0 && now - _tryGrantedAt >= TryOpenMs)
             {
-                probe = true;
                 _probes++;
-                _lastProbeAt = now;
+                _lastProbeAt = _tryGrantedAt;
+                lapseLine = $"[Pace] the try after the server's 'too busy' answer (#{_probes}) went unused for {now - _tryGrantedAt} ms " +
+                            $"(first let through for {_tryGrantedTo}, nothing was sent)";
+                _tryGrantedAt = 0;
+            }
+            // A waiting heal's probe comes at least every HealGraceMs (the doubling would reach BusyProbeMaxMs).
+            long probeWait = Math.Min(BusyProbeMs << Math.Min(_probes, 8), BusyProbeMaxMs);
+            if (heal == HealNeed.Heal) probeWait = Math.Min(probeWait, HealGraceMs);
+            if (!attackRepeat && stuck == null && _busySince != 0 && _stage == BreakStage.None && !healWaiting
+                && now - Math.Max(_busySince, _lastProbeAt) >= probeWait)
+            {
+                probe = true;   // spent in MayStart once the start passes its other checks (SpendTryAfterBusy)
             }
         }
 
         if (staleLine != null) Log(host, staleLine);
+        if (lapseLine != null) Log(host, lapseLine);
         if (stuck != null && !IsPortaling(host)) StepBreaker(host, stuck, age, now);
         if (AirborneHolds(host, now, out why)) return true;
 
@@ -860,7 +1195,7 @@ internal static class ActionPacer
         }
         if (probe)
         {
-            Log(host, $"[Pace] {who}: one try (#{_probes}) after the server's 'too busy' answer; no cast of ours is open");
+            tryAfterBusy = true;
             return false;
         }
 
@@ -929,6 +1264,76 @@ internal static class ActionPacer
         lock (Gate) { if (!ReferenceEquals(_stageFor, forAction)) _turnedAt = 0; _stage = stage; _stageAt = now; _stageFor = forAction; }
     }
 
+    /// <summary>
+    /// Landed after a jump at <paramref name="jumpAt"/> from height <paramref name="z0"/>: the height
+    /// is back (looked at from JumpLandMinMs on), or JumpLandMaxMs has passed whatever it says.
+    /// </summary>
+    private static bool Landed(RynthCoreHost host, long now, long jumpAt, float z0)
+    {
+        long air = now - jumpAt;
+        bool landed = air >= JumpLandMaxMs;
+        if (!landed && air >= JumpLandMinMs)
+        {
+            try { landed = !host.HasGetPlayerPose || (host.TryGetPlayerPose(out _, out _, out _, out float z, out _, out _, out _, out _) && Math.Abs(z - z0) < 0.1f); }
+            catch { landed = true; }
+        }
+        return landed;
+    }
+
+    // Jump-loot (CorpseOpenController): the corpse pickup's tap jump. ACE refuses a cast, a swing, a
+    // shot, a kit, food or a potion in the air (Player_Magic/Melee/Missile, Healer, Food: IsJumping ->
+    // YouCantDoThatWhileInTheAir, 0x4EB), so combat and buffs wait until the character has landed
+    // instead of sending into a certain refusal. Loot does not: ACE takes a pickup and a corpse use in
+    // the air, so this never holds MayStart("Loot"). The hold is a pure wait, capped at JumpLandMaxMs
+    // from the jump, so a missed landing cannot stall a heal for longer than that.
+    private static long _lootJumpAt;   // 0 = not in the air after a loot jump
+    private static float _lootJumpZ;
+
+    /// <summary>A loot jump went out (the client took it): the character is in the air from now.</summary>
+    public static void NoteLootJump(RynthCoreHost host)
+    {
+        float z = 0;
+        try { if (host.HasGetPlayerPose) host.TryGetPlayerPose(out _, out _, out _, out z, out _, out _, out _, out _); } catch { }
+        long now = NowMs();
+        lock (Gate) { _lootJumpAt = now; _lootJumpZ = z; }
+    }
+
+    /// <summary>
+    /// True (with why) while the character is in the air after a loot jump: until the height is back
+    /// (from JumpLandMinMs) or JumpLandMaxMs at most. Pure wait: nothing is counted, refused or
+    /// retried. Independent of <see cref="Enabled"/>.
+    /// </summary>
+    public static bool LootJumpAirborne(RynthCoreHost host, out string why)
+    {
+        why = "";
+        long jumpAt; float z0;
+        lock (Gate) { jumpAt = _lootJumpAt; z0 = _lootJumpZ; }
+        if (jumpAt == 0) return false;
+        long now = NowMs();
+        if (!Landed(host, now, jumpAt, z0))
+        {
+            why = $"in the air after the loot jump ({now - jumpAt} ms)";
+            return true;
+        }
+        lock (Gate) { if (_lootJumpAt == jumpAt) _lootJumpAt = 0; }
+        return false;
+    }
+
+    /// <summary>
+    /// Ms since the last loot jump went out, or -1 when none is noted (never jumped, landed and
+    /// cleared by <see cref="LootJumpAirborne"/>, or forgotten). Read it BEFORE LootJumpAirborne
+    /// when the answer matters: a landing seen there clears the jump.
+    /// </summary>
+    public static long LootJumpAgeMs()
+    {
+        long jumpAt;
+        lock (Gate) jumpAt = _lootJumpAt;
+        return jumpAt == 0 ? -1 : NowMs() - jumpAt;
+    }
+
+    /// <summary>No loot jump in the air any more (death, portal space, logout: RynthAiPlugin).</summary>
+    public static void ForgetLootJump() { lock (Gate) _lootJumpAt = 0; }
+
     /// <summary>In the air after a breaker jump: hold until landed (height back, or JumpLandMaxMs).</summary>
     private static bool AirborneHolds(RynthCoreHost host, long now, out string why)
     {
@@ -937,12 +1342,7 @@ internal static class ActionPacer
         lock (Gate) { jumpAt = _jumpAt; z0 = _jumpZ; }
         if (jumpAt == 0) return false;
         long air = now - jumpAt;
-        bool landed = air >= JumpLandMaxMs;
-        if (!landed && air >= JumpLandMinMs)
-        {
-            try { landed = !host.HasGetPlayerPose || (host.TryGetPlayerPose(out _, out _, out _, out float z, out _, out _, out _, out _) && Math.Abs(z - z0) < 0.1f); }
-            catch { landed = true; }
-        }
+        bool landed = Landed(host, now, jumpAt, z0);
         if (!landed)
         {
             why = $"in the air after the stuck-cast jump ({air} ms)";
@@ -1149,6 +1549,8 @@ internal static class ActionPacer
         {
             lines.Add($"  Sent {_started}, answered {_answered}, no answer in time {_timedOut}{(_lastTimeout.Length > 0 ? $" (last: {_lastTimeout})" : "")}");
             lines.Add($"  Starts held {_heldStarts}, moves held {_heldMoves}, heals let ahead {_healsAhead}, sent over an unanswered one {_sentOverOutstanding}");
+            lines.Add($"  The player's turn (key presses from other plugins): {_playerHolds}, starts held for them {_playerHeldStarts}");
+            lines.Add($"  The player casting by hand (AC's 'Casting ...'): {_handCasts} cast(s) in {_handRuns} run(s), {_handRefusals} 'too busy' answer(s) to them, starts held {_handHeldStarts}");
             lines.Add($"  Mode changes refused while waiting {_modeRefused}, skipped (already in that mode) {_modeSkipped}");
             lines.Add($"  Held while the character was animating {_gestureHolds}, animation time limits {_gestureLimits}");
             lines.Add($"  Held after a 'too busy' answer {_refusalHolds}, held casts turned to {_heldTurns}, stuck casts broken {_stuckBreaks} ({_forcedBreaks} by the HP failsafe; limit {StuckCastMs} ms)");
@@ -1180,6 +1582,7 @@ internal static class ActionPacer
         if (ok)
         {
             CastsSent++;
+            LastCastSpellId = spellId;
             LastCastSeqAtSend = host.HasUseDoneSeq ? seq : -1;
             Begin(host, PacedKind.Cast, unchecked((uint)spellId), label, who, seq);
             lock (Gate) { if (_cur is { Kind: PacedKind.Cast } c && c.Id == unchecked((uint)spellId)) c.Target = targetId; }
@@ -1207,6 +1610,14 @@ internal static class ActionPacer
     public static long CastsSent { get; private set; }
 
     /// <summary>
+    /// The spell of the last cast <see cref="CastSpellFor"/> sent (0 before the first, and after
+    /// <see cref="Reset"/>). A server refusal ("You don't have all the components for this spell.")
+    /// names no spell: it answers this one, so the buff and combat paths each take a refusal only
+    /// when it is their own cast. Spotted by SilentKelpie (rynth PR #12).
+    /// </summary>
+    public static int LastCastSpellId { get; private set; }
+
+    /// <summary>
     /// ChangeCombatMode with the pacing rules: nothing is sent when the client already reads that
     /// mode (the engine would push a raw 0x53 to the server anyway, and on ACE every mode change
     /// cancels the walk/turn of a pending use and fails a cast in progress) unless
@@ -1228,6 +1639,9 @@ internal static class ActionPacer
                 lock (Gate) _modeSkipped++;
                 return false;
             }
+            if (PlayerHoldsStart(host, "mode:" + who, out _)) return false;
+            // A stance change fails a cast in progress on ACE: never under the player's own cast (2026-11-18).
+            if (HandCastHolds(host, "mode:" + who, HealNeed.None, out _)) return false;
             PacedAction? a = Current(host);
             if (a != null)
             {
@@ -1252,8 +1666,108 @@ internal static class ActionPacer
             return NoteEngineRefusal(host, mode);
         NoteEngineAccepted(host);
         Begin(host, PacedKind.CombatMode, 0, ModeName(mode), who, seq, mode);
+        lock (Gate) { _ourModeChangeMs = NowMs(); _ourModeTarget = mode; _magicBusyAnswers = 0; }
         return true;
     }
+
+    // -- Magic that answers 'too busy' right after our own change into it ---------------------
+    // R-20261208-193115-1a80: after an idle-peace swap, our change back into Magic was confirmed by
+    // the client, yet the server answered every cast 'too busy' while the character stood in its
+    // peace pose; only a change to Peace and back cleared it. The pacer records our last accepted
+    // mode change and counts the 'too busy' answers (not the player's own hand casts) that come
+    // within MagicBusyWindowMs of a change into Magic. CombatManager reads the count and does the
+    // Peace-and-back once. A mode change that isn't ours ends the episode (NoteClientMode), and so
+    // does a later change of ours, a Forget or the recovery itself.
+
+    /// <summary>'Too busy' answers this soon after our change into Magic count for the recovery.</summary>
+    public const long MagicBusyWindowMs = 5000;
+    private static long _ourModeChangeMs;   // NowMs of our newest accepted mode change (0 = none / episode over)
+    private static int _ourModeTarget;      // the mode it asked for
+    private static int _magicBusyAnswers;   // 'too busy' answers inside the window after it
+
+    /// <summary>The 'too busy' answers counted since our latest change into Magic (0 when that change
+    /// wasn't to Magic or the episode is over); <paramref name="changeAgeMs"/> is that change's age.</summary>
+    public static int MagicBusyAnswersAfterOurChange(out long changeAgeMs)
+    {
+        lock (Gate)
+        {
+            changeAgeMs = _ourModeChangeMs == 0 ? -1 : NowMs() - _ourModeChangeMs;
+            return _ourModeTarget == MagicMode && _ourModeChangeMs != 0 ? _magicBusyAnswers : 0;
+        }
+    }
+
+    /// <summary>The client's mode changed (the engine's notice). A mode other than the one we last
+    /// asked for is a change that isn't ours (the player's own toggle): the episode ends.</summary>
+    public static void NoteClientMode(int mode)
+    {
+        lock (Gate)
+        {
+            if (_ourModeChangeMs != 0 && mode != _ourModeTarget) EndMagicBusyEpisodeLocked();
+            EndTooBusyRunLocked();   // a stance change resets the server's stance: a new run starts from here
+        }
+    }
+
+    // -- Whose stance change it was (the manual stance hold, 2026-12-09) -----------------
+    // The client tells plugins the mode it reads, not who changed it. A change into the mode we last
+    // asked for, within OurModeEchoMs of the ask, is ours (the client's field, the server's echo); a
+    // change soon after one of our item uses may be the client following a wield (a melee weapon put
+    // in hand in Missile mode turns the stance to Melee). Anything else is the player's or the server's.
+
+    /// <summary>A reported change into the mode we asked for this long ago or less is ours.</summary>
+    public const long OurModeEchoMs = 5000;
+    /// <summary>A stance change this soon after our item use (a wield) may be the client's follow-up.</summary>
+    public const long OurWieldFollowMs = 3000;
+    private static long _lastOurModeReqMs;   // NowMs of our newest mode request (0 = none)
+    private static int _lastOurModeReq;      // its mode
+    private static long _lastOurItemUseMs;   // NowMs of our newest item use (0 = none)
+
+    /// <summary>True when the client's change to <paramref name="mode"/> is explained by a request or
+    /// a wield of ours (<paramref name="why"/> says which).</summary>
+    public static bool IsOurModeChange(int mode, out string why)
+    {
+        long now = NowMs();
+        lock (Gate)
+        {
+            if (_lastOurModeReqMs != 0 && mode == _lastOurModeReq && now - _lastOurModeReqMs <= OurModeEchoMs)
+            { why = $"our request {now - _lastOurModeReqMs} ms ago"; return true; }
+            if (_lastOurItemUseMs != 0 && now - _lastOurItemUseMs <= OurWieldFollowMs)
+            { why = $"our item use {now - _lastOurItemUseMs} ms ago (a wield's stance follow-up)"; return true; }
+        }
+        why = "";
+        return false;
+    }
+
+    /// <summary>The recovery ran (or no longer applies): later answers belong to no episode.</summary>
+    public static void EndMagicBusyEpisode() { lock (Gate) EndMagicBusyEpisodeLocked(); }
+
+    private static void EndMagicBusyEpisodeLocked() { _ourModeChangeMs = 0; _ourModeTarget = 0; _magicBusyAnswers = 0; }
+
+    // -- An unbroken run of 'too busy' answers ----------------------------------------------
+    // R-20261217-183359-1a9e: the character stood in its peace pose with the spell bar out and every
+    // cast was answered 'too busy' for over half an hour. ACE does that while its CombatMode is Magic
+    // but the body's stance isn't (Player_Magic: "CombatMode ... CurrentMotionState"), and only a stance
+    // change mends it. The run above needs our own change into Magic within 5 s, so a stance that was
+    // already wedged never started it. This counts every 'too busy' answer to us (not the player's own
+    // clicks) from the first until any other answer, a stance change or a Forget; the latch's 15 s
+    // give-up doesn't end it.
+    private static long _busyRunSince;   // NowMs of the run's first 'too busy' (0 = no run)
+    private static int _busyRunAnswers;
+
+    /// <summary>The 'too busy' answers in the current unbroken run (0 = none);
+    /// <paramref name="runMs"/> is how long since its first.</summary>
+    public static int TooBusyRun(out long runMs)
+    {
+        lock (Gate)
+        {
+            runMs = _busyRunSince == 0 ? 0 : NowMs() - _busyRunSince;
+            return _busyRunAnswers;
+        }
+    }
+
+    /// <summary>The run is over (a recovery ran, or it no longer applies).</summary>
+    public static void EndTooBusyRun() { lock (Gate) EndTooBusyRunLocked(); }
+
+    private static void EndTooBusyRunLocked() { _busyRunSince = 0; _busyRunAnswers = 0; }
 
     // -- The engine turning a mode change away -----------------------------------------------
     // ChangeCombatMode returns false when the engine refused: it turns non-teardown actions away for

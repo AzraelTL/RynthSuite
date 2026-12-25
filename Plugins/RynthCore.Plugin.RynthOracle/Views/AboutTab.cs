@@ -17,7 +17,10 @@ internal sealed partial class OracleView
         OracleSettings s = _c.Settings;
         w.SeparatorText("Settings");
         w.Checkbox("Read quest flags when you log in", "o.readlogin", s.ReadQuestsAtLogin, v => { s.ReadQuestsAtLogin = v; s.Save(); });
-        w.Tooltip("Sends /myquests once after login so the quest pages have data.");
+        // 2026-11-13 (R-20261110-155059-e947): the login read alone went stale over a long session.
+        w.Tooltip("Sends /myquests after login so the quest pages have data, and again while quest timers are on screen "
+                  + "and the flags are over 10 minutes old, or when the server turns a quest down as solved too recently "
+                  + "(only with the replies hidden).");
         w.Checkbox("Hide the replies to RynthOracle's own requests", "o.hide", s.HideOwnQuestReplies, v => { s.HideOwnQuestReplies = v; s.Save(); });
         w.Tooltip("/myquests. A command you type yourself always shows its reply.");
         w.Checkbox("Show the Void window for characters with Void Magic", "o.void", s.AutoShowVoidWindow, v => { s.AutoShowVoidWindow = v; s.Save(); });
@@ -26,6 +29,11 @@ internal sealed partial class OracleView
         w.Checkbox("...for every quest you hold, not just tracked ones", "o.alertall", s.AlertAllTimers, v => { s.AlertAllTimers = v; s.Save(); });
         w.Checkbox("Check once a day for a newer quest list", "o.daily", s.CheckQuestListDaily, v => { s.CheckQuestListDaily = v; s.Save(); });
         w.Tooltip("Downloads Oracle of Dereth's master quest list from GitHub, as the original plugin does.");
+
+        w.SeparatorText("Quest guide (the Guide tab)");
+        DrawWikiFeedControls(w, "o", full: true);
+        if (_c.ServerGuide.Available)
+            w.TextDisabled($"{_c.ServerGuide.Tag}'s own guide (from its server plugin): {_c.ServerGuide.Guide.Quests.Count} quests. {_c.ServerGuide.Info?.Status}");
 
         w.SeparatorText("Server");
         ServerIdentity sv = _c.Server;
@@ -46,7 +54,7 @@ internal sealed partial class OracleView
                 w.TextDisabled($"{st.ProfilePlugin} ({RynthCore.Plugin.Shared.RynthServerProfileApiV1.InterfaceName}): {prof.Summary()}");
             else if (es.ActivePlugin.Length > 0)
                 w.TextDisabled($"{es.ActivePlugin} hasn't sent its server settings (an older plugin?).");
-            w.TextDisabled("Change the server: RynthCore Options > Diagnostics > Server, or /rc server pick <id>|auto.");
+            w.TextDisabled("Change the server: RynthCore Settings > Game Client > Server, or /rc server pick <id>|auto.");
         }
         else if (_c.Host.Version > 0 && _c.Host.Version < 86)
             w.TextDisabled($"This engine is API v{_c.Host.Version}; server quest packs need v86 (RynthCore's server list).");
@@ -80,6 +88,8 @@ internal sealed partial class OracleView
         w.BulletText("/ro about  this tab (settings, server, quest list)");
         w.BulletText("/ro void  open or close the Void window");
         w.BulletText("/ro quests  read your quest flags now");
+        w.BulletText("/ro guide  the Guide tab: wiki quests with their steps (/ro killtasks, /ro guide society, /ro contracts)");
+        w.BulletText("/ro wiki on|off|read|status  the AC Community Wiki feed (off until you turn it on)");
         w.BulletText("/ro help  list the commands in chat");
         w.TextDisabled("A server quest pack can be replaced without a rebuild: put quests.<server id>.csv in %APPDATA%\\RynthCore\\RynthOracle\\packs.");
     }

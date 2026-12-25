@@ -38,6 +38,7 @@ internal static class T11LootTests
         r.Add("loot t11: retail items are untouched", RetailUntouched);
         r.Add("loot t11: Can Wield from the counters the server plugin reports (unknown without one)", CanWield);
         r.Add("loot t11: server tier and quality properties", ServerProps);
+        r.Add("loot t11: a grade rule never takes an item with no grade", NoGrade);
     }
 
     private static VTankLootCondition C(int node, params string[] data) => new(node, "0", data);
@@ -66,6 +67,32 @@ internal static class T11LootTests
         Check.True(M(w, C(N.LongValKeyE, "0", K(T11Keys.ZoneLocked))), "rule: not zone locked");
         Check.Eq(w.Values(T11Keys.Base + 0x1FF, -5), -5, "unused virtual id = default");
         Check.Eq(new Item("Tachi").Wo.Values(T11Keys.IsT11, -5), 0, "retail item: IsT11 = 0");
+    }
+
+    private static void NoGrade()
+    {
+        T11ItemSupport.Reset();
+        WorldObject graded = Weapon();                                   // weapon grade A- (13), no gear grade
+        WorldObject bare = new Item("Tachi", AcObjectClass.MeleeWeapon); // retail: no grade of either kind
+        foreach (int key in new[] { T11Keys.WeaponGrade, T11Keys.GearGrade })
+        {
+            Check.False(M(bare, C(N.LongValKeyLE, "11", K(key))), "VTank: at most C+, no grade");
+            Check.False(M(bare, C(N.LongValKeyGE, "0", K(key))), "VTank: at least 0, no grade");
+            Check.False(M(bare, C(N.LongValKeyNE, "16", K(key))), "VTank: not S, no grade");
+            Check.False(M(bare, C(N.LongValKeyE, "11", K(key))), "VTank: exactly C+, no grade");
+            Check.True(M(bare, C(N.LongValKeyE, "0", K(key))), "VTank: = 0 still finds the ungraded");
+            Check.False(LootEvaluator.Evaluate(new LongValKeyLECondition { Key = key, Value = 11 }, bare, null), "native: at most C+, no grade");
+            Check.False(LootEvaluator.Evaluate(new LongValKeyGECondition { Key = key, Value = 0 }, bare, null), "native: at least 0, no grade");
+            Check.False(LootEvaluator.Evaluate(new LongValKeyNECondition { Key = key, Value = 16 }, bare, null), "native: not S, no grade");
+            Check.True(LootEvaluator.Evaluate(new LongValKeyECondition { Key = key, Value = 0 }, bare, null), "native: = 0");
+        }
+        Check.True(M(graded, C(N.LongValKeyLE, "13", K(T11Keys.WeaponGrade))), "VTank: at most A-, graded A-");
+        Check.False(M(graded, C(N.LongValKeyLE, "12", K(T11Keys.WeaponGrade))), "VTank: at most B+, graded A-");
+        Check.True(M(graded, C(N.LongValKeyNE, "16", K(T11Keys.WeaponGrade))), "VTank: not S, graded A-");
+        Check.True(LootEvaluator.Evaluate(new LongValKeyLECondition { Key = T11Keys.WeaponGrade, Value = 13 }, graded, null), "native: at most A-, graded A-");
+        Check.False(M(graded, C(N.LongValKeyLE, "16", K(T11Keys.GearGrade))), "a weapon grade is no gear grade");
+        Check.True(M(bare, C(N.LongValKeyLE, "5", "105")), "other keys: a missing value still reads 0");
+        T11ItemSupport.Reset();
     }
 
     private static void StrippedWield()

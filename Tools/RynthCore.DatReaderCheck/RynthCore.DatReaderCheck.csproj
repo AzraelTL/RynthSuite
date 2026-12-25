@@ -33,6 +33,8 @@
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Raycasting\GeometryLoader.cs" Link="Linked\GeometryLoader.cs" />
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Raycasting\LandblockStructs.cs" Link="Linked\LandblockStructs.cs" />
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Raycasting\ScatterSystem.cs" Link="Linked\ScatterSystem.cs" />
+    <!-- The quiet log these files write to outside the game. -->
+    <Compile Include="..\RynthCore.LosProof\RynthLogStub.cs" Link="Linked\RynthLogStub.cs" />
   </ItemGroup>
 
   <ItemGroup>

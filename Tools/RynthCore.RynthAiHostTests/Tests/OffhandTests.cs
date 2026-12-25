@@ -22,7 +22,9 @@ internal static class OffhandTests
     private const uint Monster = 0x80001001;
     private const uint Wcid = 434343;
     private const uint Sword = 0x80000401, Dagger = 0x80000402, Great = 0x80000403, Shield = 0x80000404,
-                       Round = 0x80000405, Bow = 0x80000406, Arrows = 0x80000407, Wand = 0x80000408;
+                       Round = 0x80000405, Bow = 0x80000406, Arrows = 0x80000407, Wand = 0x80000408, ThrownAxe = 0x80000409;
+    // Two matched pairs of one-handed weapons for dual wield (an element each).
+    private const uint ColdA = 0x80000411, ColdB = 0x80000412, FireA = 0x80000413, FireB = 0x80000414;
     private const uint Pack = 0x80000501;
     private const int MeleeSlot = 0x00100000, ShieldSlot = 0x00200000, MissileSlot = 0x00400000,
                       AmmoSlot = 0x00800000, HeldSlot = 0x01000000, TwoHandedSlot = 0x02000000;
@@ -37,6 +39,10 @@ internal static class OffhandTests
         r.Add("swap speed: a weapon in hand -> one use of the wand (the client swaps); the pack move only as the fallback", CasterDirectSwap);
         r.Add("swap speed: the gate lets the next step go once the server is done, else after 3 s", SwapGateSettles);
         r.Add("offhand: dual wield with the Dual Wield skill", DualWield);
+        r.Add("offhand: dual wield pairs, the element changes -> both hands swap to the pair", DualWieldPairSwap);
+        r.Add("offhand: dual wield pairs, the off hand already right stays (no loop)", DualWieldPairStays);
+        r.Add("offhand: dual wield pairs, the wanted weapon in the off hand -> its partner goes in the main hand", DualWieldPairPartnerToMain);
+        r.Add("offhand: element pairs leave shield users and single weapons as they were", PairsLeaveShieldAndSingle);
         r.Add("offhand: the weapon in hand is the main hand's when the wielded slot reads 0 (the weenie's wielder record)", InHandFromWielderInfo);
         r.Add("weapons: a weapon refused 'skill too low' is left out of the choice (the off hand stays)", SkillTooLowLeftOut);
         r.Add("offhand: two weapons wielded and no slot read says which: the one RynthAi put in the off hand is the off hand's", OffhandRemembered);
@@ -47,8 +53,15 @@ internal static class OffhandTests
         r.Add("tracker (v87): the main hand and the off hand come from the server's slots", TrackerHands);
         r.Add("tracker (v87): not ready yet (-1): the old reads answer", TrackerNotReadyFallsBack);
         r.Add("weapons: a two-hander needing untrained Two Handed Combat is never chosen, so the off hand stays", UnmetRequirementNotChosen);
+        r.Add("weapons: vitae doesn't leave out a weapon whose requirement is the base skill (the Shashqa at 40% vitae)", VitaeAndBaseSkillRequirement);
+        r.Add("weapons: attribute, base attribute and heritage wield requirements are checked like skills", AttributeAndHeritageRequirements);
+        r.Add("weapons: a weapon whose appraisal is on its way waits for it (its requirements come with it), the one in hand doesn't", WaitsForAppraisal);
         r.Add("offhand: no Dual Wield skill -> the shield", NoSkillShield);
         r.Add("offhand: None -> hands off (a worn shield is never taken off)", NoneHandsOff);
+        r.Add("offhand (#rynth-issues 11-28): after buffing stowed both dual-wield weapons, the old main one goes back in the off hand", DualPairBackAfterBuff);
+        r.Add("offhand (#rynth-issues 11-28): a shield buffing took off goes back on under a rule's Offhand None (an empty off hand only)", StowedShieldBackUnderNone);
+        r.Add("offhand (#rynth-issues, again 2026-12-16): the shield lost with a death goes back on once it is out of the corpse", ShieldBackAfterDeath);
+        r.Add("offhand (R-20261210-070737-27ff): a thrown weapon that does not stack is Thrown by its combat style, and gets its stowed shield put back; a bow is still a Launcher", ThrownByStyle);
         r.Add("offhand: an unlisted shield is never wielded", UnlistedNeverUsed);
         r.Add("offhand: no flip-flop, and a retry cap", NoFlipFlop);
         r.Add("offhand: the Items list (shields aren't weapons, no element) and buffing's wand", ItemsAndBuffing);
@@ -138,6 +151,7 @@ internal static class OffhandTests
     {
         public readonly LegacyUiSettings S = new();
         public readonly CombatManager C;
+        public readonly WorldObjectCache Cache;
         public readonly MonsterDamageStore Store = new();
         public readonly WorldObject Target;
         public int InHand;
@@ -145,7 +159,7 @@ internal static class OffhandTests
         private readonly FieldInfo _lastEquip = typeof(CombatManager).GetField("_lastEquipTime", BindingFlags.Instance | BindingFlags.NonPublic)!;
 
         public Rig(bool dualWieldSkill = false, bool shieldOn = false, bool wieldCalls = true, bool wielderInfo = false, bool weenieErrors = false,
-                   bool contents = false, bool tracker = false)
+                   bool contents = false, bool tracker = false, bool pairs = false)
         {
             FakeHost.Reset();
             FakeHost.EquippedCalls = tracker;         // v87 GetWieldedItems (answering FakeHost.Equipped)
@@ -165,6 +179,16 @@ internal static class OffhandTests
             Item(Arrows, "Arrow", 0x100, AmmoSlot);
             FakeHost.Ints[(Arrows, 50)] = 1; FakeHost.Ints[(Arrows, 12)] = 100; FakeHost.Ints[(Arrows, 11)] = 250;
             Item(Wand, "Wand", 0x8000, HeldSlot);
+            // A thrown weapon that doesn't stack: DefaultCombatStyle ThrownWeapon (0x80), MaxStackSize 0 (R-20261210-070737-27ff).
+            Item(ThrownAxe, "Throwing Axe", 0x100, MissileSlot, combatUse: 2);
+            FakeHost.Ints[(ThrownAxe, 46)] = 0x80;
+            if (pairs)
+            {
+                Item(ColdA, "Cold Sword", 0x1, MeleeSlot, combatUse: 1);
+                Item(ColdB, "Cold Dagger", 0x1, MeleeSlot, combatUse: 1);
+                Item(FireA, "Fire Sword", 0x1, MeleeSlot, combatUse: 1);
+                Item(FireB, "Fire Dagger", 0x1, MeleeSlot, combatUse: 1);
+            }
             Wield(Sword, MeleeSlot);
             if (shieldOn) Wield(Shield, ShieldSlot);
             FakeHost.Wcids[Monster] = Wcid;
@@ -173,7 +197,10 @@ internal static class OffhandTests
             // ownership read (GetObjectOwnershipInfo: the item's own container field).
             if (contents) { FakeHost.Names[Pack] = "Pack"; FakeHost.ItemTypes[Pack] = 0x200; FakeHost.Containers[Pack] = Player; }
             var host = FakeHost.Create(wielderInfo ? Player : 0);
-            var cache = FakeHost.MakeCache(host, Player, new[] { Sword, Dagger, Great, Shield, Round, Bow, Arrows, Wand });
+            var ids = new List<uint> { Sword, Dagger, Great, Shield, Round, Bow, Arrows, Wand, ThrownAxe };
+            if (pairs) ids.AddRange(new[] { ColdA, ColdB, FireA, FireB });
+            var cache = FakeHost.MakeCache(host, Player, ids.ToArray());
+            Cache = cache;
             C = new CombatManager(host, S, cache);
             C.SetPlayerId(Player);
             C.SetDamageStores(null, Store);
@@ -195,6 +222,17 @@ internal static class OffhandTests
                 Id = unchecked((int)i), Name = FakeHost.Names[i], Element = "", ElementSource = "",
                 Action = i == Shield || i == Round ? WeaponList.ShieldAction : "Weapon",
             }).ToList();
+
+        /// <summary>The Items list with an element set on each entry.</summary>
+        public void ListWith(params (uint Id, string Element)[] items)
+        {
+            List(items.Select(i => i.Id).ToArray());
+            foreach (var (id, elem) in items) S.ItemRules.First(r => r.Id == unchecked((int)id)).Element = elem;
+        }
+
+        /// <summary>This monster's Monsters rule fights with <paramref name="element"/> (its DamageType).</summary>
+        public void Element(string element, int offhandId = 0) =>
+            S.MonsterRules = new List<MonsterRule> { new() { Name = "Default" }, new() { Name = "Test Dummy", DamageType = element, OffhandId = offhandId } };
 
         public void Rule(int offhandId) =>
             S.MonsterRules = new List<MonsterRule> { new() { Name = "Default" }, new() { Name = "Test Dummy", OffhandId = offhandId } };
@@ -227,6 +265,131 @@ internal static class OffhandTests
     }
 
     // ── Combat ────────────────────────────────────────────────────────────────
+
+    private static void SetFightWeapons(Rig rig, uint main, uint off)
+    {
+        typeof(CombatManager).GetField("_fightMainId", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(rig.C, unchecked((int)main));
+        typeof(CombatManager).GetField("_fightOffId", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(rig.C, unchecked((int)off));
+    }
+
+    private static void DualPairBackAfterBuff()
+    {
+        var rig = new Rig(dualWieldSkill: true);
+        rig.List(Sword, Dagger);                       // no shield listed: Auto plans no off hand
+        SetFightWeapons(rig, Sword, Dagger);           // the last swing: sword + dagger
+        rig.C.NoteOffhandStowed(unchecked((int)Dagger));   // buffing's wand: both into the pack
+        Rig.Unwield(Sword);
+        rig.InHand = 0;
+
+        // The weapon choice now picks the dagger for the main hand: the sword goes in the off hand.
+        var plan = rig.C.OffhandPlanFor(rig.Target, null, unchecked((int)Dagger));
+        Check.Eq(unchecked((uint)plan.Id), Sword, "the old main weapon goes in the off hand: " + plan.Source);
+        Check.Eq(plan.Source, "putting back what was taken off", "source");
+
+        // The sword chosen for the main hand: the dagger goes back, as before.
+        plan = rig.C.OffhandPlanFor(rig.Target, null, unchecked((int)Sword));
+        Check.Eq(unchecked((uint)plan.Id), Dagger, "the main weapon back: the stowed dagger goes back");
+
+        // Not after a dual-wield swing: a stowed weapon picked for the main hand puts nothing back.
+        var solo = new Rig(dualWieldSkill: true);
+        solo.List(Sword, Dagger);
+        SetFightWeapons(solo, Sword, 0);
+        solo.C.NoteOffhandStowed(unchecked((int)Dagger));
+        Check.Eq(solo.C.OffhandPlanFor(solo.Target, null, unchecked((int)Dagger)).Id, 0, "no pair last fight: nothing to put back");
+    }
+
+    private static void ThrownByStyle()
+    {
+        var rig = new Rig();
+        var axe = rig.Cache[unchecked((int)ThrownAxe)]!;
+        Check.False(FakeHost.Ints.ContainsKey((ThrownAxe, 11)), "the axe doesn't stack");
+        Check.Eq(CombatManager.MainKindOf(axe), MainHandKind.Thrown, "DefaultCombatStyle 0x80: thrown, though MaxStackSize is 0");
+        Check.Eq(CombatManager.LauncherTypeOf(axe), 0, "and it needs no ammo type");
+        Check.True(CombatManager.IsThrownWeapon(axe), "IsThrownWeapon agrees");
+
+        // A bow by its combat style, and by the old stack test when the style isn't known.
+        FakeHost.Ints[(Bow, 46)] = 0x10;
+        var bow = rig.Cache[unchecked((int)Bow)]!;
+        Check.Eq(CombatManager.MainKindOf(bow), MainHandKind.Launcher, "a bow (style 0x10) is a launcher");
+        FakeHost.Ints[(Bow, 46)] = 0x400;
+        Check.Eq(CombatManager.MainKindOf(rig.Cache[unchecked((int)Bow)]!), MainHandKind.Launcher, "an atlatl style is a launcher");
+        FakeHost.Ints.Remove((Bow, 46));
+        Check.Eq(CombatManager.MainKindOf(rig.Cache[unchecked((int)Bow)]!), MainHandKind.Launcher, "no style, no stack: a launcher as before");
+        FakeHost.Ints.Remove((ThrownAxe, 46));
+        Check.Eq(CombatManager.MainKindOf(rig.Cache[unchecked((int)ThrownAxe)]!), MainHandKind.Thrown, "no style, no stack, but it takes no ammo: thrown (MissileAmmo.IsThrown)");
+        FakeHost.Ints[(ThrownAxe, 11)] = 250;
+        Check.Eq(CombatManager.MainKindOf(rig.Cache[unchecked((int)ThrownAxe)]!), MainHandKind.Thrown, "no style but a stack: thrown as before");
+        FakeHost.Ints.Remove((ThrownAxe, 11));
+        FakeHost.Ints[(ThrownAxe, 46)] = 0x80;
+
+        // The shield buffing took off goes back under a thrown weapon (ACE lets a thrown weapon keep one).
+        var back = new Rig();
+        back.List(ThrownAxe);
+        back.C.NoteOffhandStowed(unchecked((int)Shield));
+        var plan = back.C.OffhandPlanFor(back.Target, null, unchecked((int)ThrownAxe));
+        Check.Eq(unchecked((uint)plan.Id), Shield, "the stowed shield is put back with a thrown weapon: " + plan.Source);
+
+        // An ammo launcher can't take one.
+        var bowRig = new Rig();
+        bowRig.List(Bow);
+        bowRig.C.NoteOffhandStowed(unchecked((int)Shield));
+        Check.Eq(bowRig.C.OffhandPlanFor(bowRig.Target, null, unchecked((int)Bow)).Id, 0, "a bow: the shield stays in the pack");
+    }
+
+    private static void StowedShieldBackUnderNone()
+    {
+        var rig = new Rig();
+        rig.List(Sword);                               // the shield isn't listed
+        rig.Rule(OffhandRules.RuleNone);               // this monster: hands off
+        rig.C.NoteOffhandStowed(unchecked((int)Shield));   // buffing (global Auto) took the shield off
+        var plan = rig.C.OffhandPlanFor(rig.Target, rig.S.MonsterRules[1], unchecked((int)Sword));
+        Check.Eq(unchecked((uint)plan.Id), Shield, "the shield buffing took off goes back on: " + plan.Source);
+
+        // Something else in the off hand: hands off, nothing is swapped.
+        var busy = new Rig();
+        busy.List(Sword);
+        busy.Rule(OffhandRules.RuleNone);
+        Rig.Wield(Round, ShieldSlot);
+        busy.C.NoteOffhandStowed(unchecked((int)Shield));
+        Check.Eq(busy.C.OffhandPlanFor(busy.Target, busy.S.MonsterRules[1], unchecked((int)Sword)).Id, 0, "None and a worn shield: left alone");
+    }
+
+    private static void ShieldBackAfterDeath()
+    {
+        var rig = new Rig(contents: true, tracker: true);
+        rig.List(Sword);                               // the shield isn't listed: nothing else would plan it
+        FakeHost.Equipped[Shield] = (uint)ShieldSlot;
+        rig.C.NotePlayerDeath();
+        Check.True(FakeHost.Logs.Any(l => l.Contains("died with") && l.Contains("Kite Shield")), "the shield worn at the death is remembered");
+        FakeHost.Equipped.Remove(Shield);
+        FakeHost.Containers[Shield] = 0x80009999;  // in the corpse
+        int plan = rig.C.OffhandPlanFor(rig.Target, null, unchecked((int)Sword)).Id;
+        Check.Eq(plan, 0, "in the corpse: nothing to put on");
+        System.Threading.Thread.Sleep(300);
+        FakeHost.Containers[Shield] = Player;      // looted back
+        var back = rig.C.OffhandPlanFor(rig.Target, null, unchecked((int)Sword));
+        Check.Eq(unchecked((uint)back.Id), Shield, "in the pack again: the shield goes back on (" + back.Source + ")");
+
+        // Died with buffing's wand out: the last swing's off hand counts.
+        var mid = new Rig(contents: true, tracker: true);
+        mid.List(Sword);
+        SetFightWeapons(mid, Sword, Shield);
+        typeof(CombatManager).GetField("_fightWeaponsAt", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.SetValue(mid.C, RynthClock.Now);
+        FakeHost.Containers[Shield] = Player;
+        mid.C.NotePlayerDeath();
+        Check.Eq(unchecked((uint)mid.C.OffhandPlanFor(mid.Target, null, unchecked((int)Sword)).Id), Shield, "died with the hands empty mid-swap: the shield of the last swing");
+
+        // Something else in the off hand since: forgotten.
+        var other = new Rig(contents: true, tracker: true);
+        other.List(Sword);
+        FakeHost.Equipped[Shield] = (uint)ShieldSlot;
+        other.C.NotePlayerDeath();
+        FakeHost.Equipped.Remove(Shield);
+        FakeHost.Equipped[Round] = (uint)ShieldSlot;
+        other.C.OffhandPlanFor(other.Target, null, unchecked((int)Sword));
+        FakeHost.Equipped.Remove(Round);
+        Check.Eq(other.C.OffhandPlanFor(other.Target, null, unchecked((int)Sword)).Id, 0, "the player put another shield on: the old one is left alone");
+    }
 
     private static void OneHanderShield()
     {
@@ -461,6 +624,174 @@ internal static class OffhandTests
         Check.Eq(rig2.ShieldWields(Dagger), 1, "Monsters rule 'Offhand weapon': the dagger");
     }
 
+    // ── Dual wield pairs ──────────────────────────────────────────────────────
+
+    // 2026-11-02 report: a dual-wield character with a matched pair per element (a Cold pair, a
+    // Fire pair). When the element changed only the main hand swapped; the off hand kept whatever
+    // it held, because the off-hand pick was "the one already in the off hand, else list order"
+    // and never looked at the element.
+    private static (uint, string)[] Pairs => new[] { (ColdA, "Cold"), (ColdB, "Cold"), (FireA, "Fire"), (FireB, "Fire") };
+
+    private static Rig PairRig(uint main, uint off)
+    {
+        var rig = new Rig(dualWieldSkill: true, pairs: true);
+        Rig.Unwield(Sword);
+        Rig.Wield(main, MeleeSlot);
+        Rig.Wield(off, ShieldSlot);
+        rig.InHand = unchecked((int)main);
+        rig.S.PreferDualWield = true;
+        rig.ListWith(Pairs);
+        return rig;
+    }
+
+    private static void DualWieldPairSwap()
+    {
+        // The pure plan: the main weapon's partner (same element) first, whatever is in the off hand.
+        var coldA = new OffhandCandidate(30, "Cold Sword", false, false, "Cold");
+        var coldB = new OffhandCandidate(31, "Cold Dagger", false, false, "Cold");
+        var fireA = new OffhandCandidate(40, "Fire Sword", false, false, "Fire");
+        var fireB = new OffhandCandidate(41, "Fire Dagger", false, true, "Fire");   // in the off hand
+        var pairs = new[] { coldA, coldB, fireA, fireB };
+        OffhandPlan P(OffhandMode m, int main, string elem, bool pref = true, int pick = 0, bool isDefault = false)
+            => OffhandPlanner.Choose(m, MainHandKind.OneHandedMelee, main, pairs, true, pref, true, pick, "pick", elem, isDefault);
+        Check.Eq(P(OffhandMode.Auto, 30, "Cold").Id, 31, "Auto, dual wield preferred, Cold main: the Cold partner, not the Fire one in the off hand");
+        Check.Eq(P(OffhandMode.Weapon, 30, "Cold").Id, 31, "Offhand weapon, Cold main: the Cold partner");
+        Check.True(P(OffhandMode.Weapon, 30, "Cold").Source.Contains("Cold"), "the log says why: " + P(OffhandMode.Weapon, 30, "Cold").Source);
+        Check.Eq(P(OffhandMode.Weapon, 40, "Fire").Id, 41, "Fire main, the Fire partner already in the off hand: it stays");
+        Check.Eq(P(OffhandMode.Weapon, 30, "").Id, 41, "main element not known: the one in the off hand stays, as before");
+        Check.Eq(P(OffhandMode.Auto, 30, "Cold", pref: false).Id, 0, "Auto, dual wield not preferred, no shield: nothing, as before");
+        Check.Eq(P(OffhandMode.Weapon, 30, "Cold", pick: 41).Id, 41, "a pick for this monster wins over the partner");
+        Check.Eq(P(OffhandMode.Weapon, 30, "Cold", pick: 41, isDefault: true).Id, 31, "the Default row's pick gives way to the main weapon's partner");
+        Check.Eq(P(OffhandMode.Weapon, 30, "Cold", pick: 31, isDefault: true).Id, 31, "the Default row's pick that is the partner: kept");
+        Check.Eq(P(OffhandMode.Weapon, 31, "Cold", pick: 31, isDefault: true).Id, 30, "the Default row's pick is the main weapon: the other of its pair");
+
+        // In combat: the Fire pair in hand, the monster wants Cold.
+        var rig = PairRig(FireA, FireB);
+        rig.Element("Cold");
+        Check.False(rig.Tick(), "Cold wanted: the main hand swaps");
+        Check.Eq(FakeHost.Uses.LastOrDefault(), ColdA, "the main hand: the Cold sword");
+        rig.Landed(ColdA, FireA, MeleeSlot);
+        Check.False(rig.Tick(), "Cold sword in hand: the off hand goes next");
+        Check.True(FakeHost.Moves.Count == 1 && FakeHost.Moves[0] == (FireB, Pack, 1), "the Fire dagger into the pack first");
+        Rig.Unwield(FireB);
+        Check.False(rig.Tick(), "off hand empty: the partner goes on");
+        Check.Eq(rig.ShieldWields(ColdB), 1, "WieldItem(Cold dagger, Shield slot)");
+        Rig.Wield(ColdB, ShieldSlot);
+        Check.True(rig.Tick(), "the Cold pair in both hands: ready");
+        Check.True(FakeHost.Logs.Any(l => l.Contains("off hand for") && l.Contains("Cold Dagger")), "the off-hand choice is logged");
+
+        // And back to Fire (another fight): both hands again.
+        rig.C.SwapTracker.MinDwellMs = 0;
+        rig.C.OffhandTracker.MinDwellMs = 0;
+        rig.Element("Fire");
+        rig.Tick();
+        Check.Eq(FakeHost.Uses.LastOrDefault(), FireA, "Fire wanted: the Fire sword");
+        rig.Landed(FireA, ColdA, MeleeSlot);
+        rig.Tick();
+        Check.True(FakeHost.Moves.Any(m => m.Id == ColdB), "the Cold dagger comes off");
+        Rig.Unwield(ColdB);
+        rig.Tick();
+        Check.Eq(rig.ShieldWields(FireB), 1, "the Fire dagger goes on");
+        Rig.Wield(FireB, ShieldSlot);
+        Check.True(rig.Tick(), "the Fire pair: ready");
+    }
+
+    private static void DualWieldPairStays()
+    {
+        var rig = PairRig(ColdA, ColdB);
+        rig.Element("Cold");
+        for (int i = 0; i < 10; i++) Check.True(rig.Tick(), $"the Cold pair for a Cold monster: ready (tick {i + 1})");
+        Check.Eq(FakeHost.Uses.Count, 0, "no main-hand wield");
+        Check.Eq(FakeHost.Wields.Count, 0, "no off-hand wield");
+        Check.Eq(FakeHost.Moves.Count, 0, "nothing moved");
+
+        // The pair in hand the other way round (the B weapon in the main hand): still the pair, left alone.
+        var rig2 = PairRig(FireB, FireA);
+        rig2.Element("Fire");
+        for (int i = 0; i < 10; i++) rig2.Tick();
+        Check.True(rig2.Tick(), "the Fire pair, either way round: ready");
+        Check.Eq(FakeHost.Uses.Count + FakeHost.Wields.Count + FakeHost.Moves.Count, 0, "no swap, no loop");
+
+        // After a swap to the pair, ticks on do nothing more (each swap pays a stance change).
+        var rig3 = PairRig(FireA, FireB);
+        rig3.Element("Cold");
+        rig3.Tick();
+        rig3.Landed(ColdA, FireA, MeleeSlot);
+        rig3.Tick();
+        Rig.Unwield(FireB);
+        rig3.Tick();
+        Rig.Wield(ColdB, ShieldSlot);
+        int uses = FakeHost.Uses.Count, wields = FakeHost.Wields.Count, moves = FakeHost.Moves.Count;
+        for (int i = 0; i < 20; i++) Check.True(rig3.Tick(), $"converged: ready (tick {i + 1})");
+        Check.Eq(FakeHost.Uses.Count, uses, "no further main-hand wields");
+        Check.Eq(FakeHost.Wields.Count, wields, "no further off-hand wields");
+        Check.Eq(FakeHost.Moves.Count, moves, "no further moves");
+    }
+
+    private static void DualWieldPairPartnerToMain()
+    {
+        // The Cold sword with the Fire dagger (half a swap, say), the Fire dagger listed first: the
+        // weapon choice wants it, and it already swings in the off hand. Its partner, the Fire sword,
+        // goes in the main hand; the off hand stays. Before, combat fought on with Cold + Fire.
+        var rig = new Rig(dualWieldSkill: true, pairs: true);
+        Rig.Unwield(Sword);
+        Rig.Wield(ColdA, MeleeSlot);
+        Rig.Wield(FireB, ShieldSlot);
+        rig.InHand = unchecked((int)ColdA);
+        rig.S.PreferDualWield = true;
+        rig.ListWith((FireB, "Fire"), (FireA, "Fire"), (ColdA, "Cold"), (ColdB, "Cold"));
+        rig.Element("Fire");
+        Check.Eq(unchecked((uint)rig.C.PlanFor(rig.Target, rig.S.MonsterRules[1]).WeaponId), FireB, "the plan: the Fire dagger (listed first)");
+        Check.False(rig.Tick(), "not ready: the main hand swaps");
+        Check.Eq(FakeHost.Uses.LastOrDefault(), FireA, "the main hand: the Fire dagger's partner, the Fire sword");
+        Check.Eq(FakeHost.Moves.Count, 0, "the Fire dagger isn't moved out of the off hand");
+        Check.True(FakeHost.Logs.Any(l => l.Contains("its partner") && l.Contains("Fire Sword")), "logged");
+        rig.Landed(FireA, ColdA, MeleeSlot);
+        for (int i = 0; i < 5; i++) Check.True(rig.Tick(), $"the Fire pair: ready (tick {i + 1})");
+        Check.Eq(FakeHost.Wields.Count, 0, "the off hand was right: no off-hand wield");
+        Check.Eq(FakeHost.Moves.Count, 0, "nothing moved");
+    }
+
+    private static void PairsLeaveShieldAndSingle()
+    {
+        // A shield user with a Cold and a Fire sword (dual wield skill, not preferred): the shield
+        // stays through element changes; only the main hand swaps.
+        var rig = new Rig(dualWieldSkill: true, shieldOn: true, pairs: true);
+        Rig.Unwield(Sword);
+        Rig.Wield(FireA, MeleeSlot);
+        rig.InHand = unchecked((int)FireA);
+        rig.ListWith((ColdA, "Cold"), (FireA, "Fire"), (Shield, ""));
+        rig.Element("Cold");
+        rig.Tick();
+        Check.Eq(FakeHost.Uses.LastOrDefault(), ColdA, "the main hand: the Cold sword");
+        rig.Landed(ColdA, FireA, MeleeSlot);
+        for (int i = 0; i < 5; i++) Check.True(rig.Tick(), $"Cold sword and shield: ready (tick {i + 1})");
+        Check.Eq(FakeHost.Wields.Count, 0, "the shield stays: no off-hand wield");
+        Check.Eq(FakeHost.Moves.Count, 0, "nothing moved");
+
+        // Offhand Shield with dual wield preferred and a Cold pair listed: still the shield.
+        var rig2 = new Rig(dualWieldSkill: true, shieldOn: true, pairs: true);
+        Rig.Unwield(Sword);
+        Rig.Wield(ColdA, MeleeSlot);
+        rig2.InHand = unchecked((int)ColdA);
+        rig2.S.PreferDualWield = true;
+        rig2.ListWith((ColdA, "Cold"), (ColdB, "Cold"), (Shield, ""));
+        rig2.Element("Cold", OffhandRules.RuleShield);
+        for (int i = 0; i < 5; i++) Check.True(rig2.Tick(), $"Offhand Shield: sword and shield, ready (tick {i + 1})");
+        Check.Eq(FakeHost.Wields.Count + FakeHost.Moves.Count, 0, "the Cold dagger never goes on");
+
+        // One weapon listed: it stays, nothing goes in the off hand.
+        var rig3 = new Rig(dualWieldSkill: true, pairs: true);
+        Rig.Unwield(Sword);
+        Rig.Wield(ColdA, MeleeSlot);
+        rig3.InHand = unchecked((int)ColdA);
+        rig3.S.PreferDualWield = true;
+        rig3.ListWith((ColdA, "Cold"));
+        rig3.Element("Fire");
+        for (int i = 0; i < 5; i++) Check.True(rig3.Tick(), $"a single weapon: ready (tick {i + 1})");
+        Check.Eq(FakeHost.Uses.Count + FakeHost.Wields.Count + FakeHost.Moves.Count, 0, "nothing wielded or moved");
+    }
+
     // 2026-10-16: Drakkon dual wielding two Hand Wraps; CurrentWieldedLocation read 0, so both
     // counted as in hand and the later listed one (the off hand's) was taken for the main weapon.
     private static void InHandFromWielderInfo()
@@ -588,17 +919,134 @@ internal static class OffhandTests
         FakeHost.Ints[(Great, 160)] = 250;
         FakeHost.Skills[(Player, 41)] = (0, 1);   // untrained
         Rig.Wield(Dagger, ShieldSlot);
-        rig.Store.SetManualWeapon(Wcid, Great);
+        rig.Store.SetDefaultWeapon(0);
+        rig.S.ItemRules[2].Element = "Fire"; rig.S.ItemRules[2].ElementSource = WeaponList.SourceSet;
+        rig.S.MonsterRules.Add(new MonsterRule { Name = "Test Dummy", DamageType = "Fire" });
         for (int i = 0; i < 4; i++) { rig.Unpace(); rig.Tick(); }
         Check.False(FakeHost.Uses.Contains(Great), "the greatsword is never wielded");
         Check.False(FakeHost.Moves.Any(m => m.Id == Dagger), "the off-hand dagger never comes off for it");
         Check.False(rig.C.ListedCandidates().Any(c => c.Id == unchecked((int)Great)), "not a candidate");
         Check.True(FakeHost.Chat.Any(c => c.Contains("can't be wielded (needs Two Handed Combat, untrained)")), "the player is told: " + string.Join(" | ", FakeHost.Chat));
 
+        // Picked for the monster by the player: tried, no questions asked (R-20261222-235438-f4ab), then left out
+        // for a while and the player told, so the off hand doesn't come off for every fight.
+        rig.Store.SetManualWeapon(Wcid, Great);
+        rig.List(Sword, Dagger, Great);
+        rig.C.SwapTracker.ResolveMs = 0;                     // each try times out at once
+        for (int i = 0; i < 12; i++)
+        {
+            rig.Unpace(); rig.Tick();
+            if (FakeHost.Moves.Any(m => m.Id == Dagger)) Rig.Unwield(Dagger);
+        }
+        int tries = FakeHost.Uses.Count(u => u == Great);
+        Check.True(tries >= 1 && tries <= 3, $"the pick is tried, three times at most ({tries})");
+        rig.Store.SetManualWeapon(Wcid, 0);
+        rig.S.MonsterRules.RemoveAll(m => m.Name == "Test Dummy");
+
         // A class switch: Two Handed Combat trained (and high enough): the greatsword is a candidate again.
         FakeHost.Skills[(Player, 41)] = (300, 2);
         System.Threading.Thread.Sleep(1100);   // skill reads are cached for up to a second
         Check.True(rig.C.ListedCandidates().Any(c => c.Id == unchecked((int)Great)), "after training it: a candidate again, nothing to re-list");
+    }
+
+    // 2026-10-23: at 40% vitae, "Shashqa can't be wielded (needs Two Handed Combat 420, you have 371)",
+    // though it wields fine. Its requirement is RawSkill (the base skill: no buffs, no vitae), and the
+    // check read the buffed skill, which vitae lowers.
+    private static void VitaeAndBaseSkillRequirement()
+    {
+        var rig = new Rig();
+        rig.List(Sword, Great);
+        FakeHost.Ints[(Great, 158)] = 2;               // WieldRequirements: RawSkill
+        FakeHost.Ints[(Great, 159)] = 41;              // Two Handed Combat
+        FakeHost.Ints[(Great, 160)] = 420;
+        FakeHost.Skills[(Player, 41)] = (371, 2);      // buffed read, with the vitae penalty
+        FakeHost.SkillLevels[(Player, 41, 1)] = 430;   // base
+        var skills = new CharacterSkills(FakeHost.Create(Player));
+        skills.SetPlayerId(Player);
+        Check.Eq(WieldRequirements.Unmet(FakeHost.Create(Player), skills, Great), null, "base 430 meets base 420, whatever vitae does to the buffed 371");
+        Check.True(rig.C.ListedCandidates().Any(c => c.Id == unchecked((int)Great)), "a candidate");
+        Check.False(FakeHost.Chat.Any(c => c.Contains("can't be wielded")), "no 'can't be wielded' message: " + string.Join(" | ", FakeHost.Chat));
+
+        FakeHost.SkillLevels[(Player, 41, 1)] = 400;
+        Check.Eq(WieldRequirements.Unmet(FakeHost.Create(Player), skills, Great), "needs base Two Handed Combat 420, you have 400", "a base under the requirement is unmet");
+        FakeHost.SkillLevels.Remove((Player, 41, 1));
+        Check.Eq(WieldRequirements.Unmet(FakeHost.Create(Player), skills, Great), null, "the base can't be read: not known (the server's answer decides)");
+
+        // A Skill requirement (the buffed skill) is lowered by vitae on the server too: unmet.
+        FakeHost.Ints[(Great, 158)] = 1;
+        Check.Eq(WieldRequirements.Unmet(FakeHost.Create(Player), skills, Great), "needs Two Handed Combat 420, you have 371", "a buffed-skill requirement reads the buffed skill");
+    }
+
+    private static void AttributeAndHeritageRequirements()
+    {
+        var rig = new Rig();
+        rig.List(Sword, Great);
+        var Host = () => FakeHost.Create(Player);
+        var skills = new CharacterSkills(Host());
+        skills.SetPlayerId(Player);
+        string? Unmet() => WieldRequirements.Unmet(Host(), skills, Great);
+
+        FakeHost.Ints[(Great, 158)] = 3;               // Attrib (buffed)
+        FakeHost.Ints[(Great, 159)] = 1;               // Strength
+        FakeHost.Ints[(Great, 160)] = 200;
+        FakeHost.Attributes[(Player, 1, 0)] = 180;     // buffed
+        FakeHost.Attributes[(Player, 1, 1)] = 150;     // base
+        Check.Eq(Unmet(), "needs Strength 200, you have 180", "a buffed attribute under the requirement");
+        FakeHost.Attributes[(Player, 1, 0)] = 230;
+        Check.Eq(Unmet(), null, "buffed 230 meets 200");
+
+        FakeHost.Ints[(Great, 158)] = 4;               // RawAttrib: the base, buffs don't count
+        Check.Eq(Unmet(), "needs base Strength 200, you have 150", "a base attribute under the requirement, whatever the buffs");
+        FakeHost.Attributes[(Player, 1, 1)] = 200;
+        Check.Eq(Unmet(), null, "base 200 meets 200");
+        FakeHost.Attributes.Clear();
+        Check.Eq(Unmet(), null, "the attribute can't be read: not known (the server's answer decides)");
+
+        FakeHost.Ints[(Great, 158)] = 12;              // HeritageType: the difficulty is the heritage
+        FakeHost.Ints[(Great, 159)] = 0;
+        FakeHost.Ints[(Great, 160)] = 2;
+        Check.Eq(Unmet(), null, "the player's heritage unknown: not known");
+        FakeHost.Ints[(Player, 188)] = 1;
+        Check.Eq(Unmet(), "needs the Gharu'ndim heritage", "another heritage");
+        FakeHost.Ints[(Player, 188)] = 2;
+        Check.Eq(Unmet(), null, "the right heritage");
+
+        // The second requirement set (270-272) is read too: a base skill there.
+        FakeHost.Ints[(Great, 270)] = 2;
+        FakeHost.Ints[(Great, 271)] = 41;
+        FakeHost.Ints[(Great, 272)] = 300;
+        FakeHost.SkillLevels[(Player, 41, 1)] = 250;
+        Check.Eq(Unmet(), "needs base Two Handed Combat 300, you have 250", "the second set's base skill");
+    }
+
+    private static void WaitsForAppraisal()
+    {
+        var rig = new Rig();
+        rig.List(Sword, Great);
+        bool Listed(uint id) => rig.C.ListedCandidates().Any(c => c.Id == unchecked((int)id));
+        Check.True(Listed(Great), "never queued for an appraisal: a candidate (nothing to wait for)");
+
+        int asked = rig.C.ElementTracker.Pump(new[] { unchecked((int)Great), unchecked((int)Sword) });
+        Check.Eq(unchecked((uint)asked), Great, "the greatsword's appraisal is asked for");
+        Check.True(rig.C.ElementTracker.AwaitingAppraisal(unchecked((int)Great)), "awaiting it");
+        Check.False(Listed(Great), "waiting for its appraisal: not a candidate yet");
+        Check.True(Listed(Sword), "the sword in hand still is (it is wielded, so it can be)");
+
+        FakeHost.Appraised.Add(Great);
+        Check.False(rig.C.ElementTracker.AwaitingAppraisal(unchecked((int)Great)), "the appraisal came");
+        Check.True(Listed(Great), "a candidate again, its requirements known");
+
+        // ...and an appraisal that never comes stops the wait once both asks are spent and timed out.
+        FakeHost.Appraised.Remove(Great);
+        DateTime t = new(2026, 12, 5, 12, 0, 0);
+        var tr = new WeaponElementTracker(FakeHost.Create(Player), () => t);
+        int[] ids = { unchecked((int)Great) };
+        tr.Pump(ids);
+        Check.True(tr.AwaitingAppraisal(ids[0]), "first ask out");
+        t = t.AddMilliseconds(5100); tr.Pump(ids);
+        Check.True(tr.AwaitingAppraisal(ids[0]), "second ask out: still waiting for its answer");
+        t = t.AddMilliseconds(5100); tr.Pump(ids);
+        Check.False(tr.AwaitingAppraisal(ids[0]), "both asks unanswered: the wait ends, the server's answer to a wield decides");
     }
 
     private static void TrackerNotReadyFallsBack()
@@ -661,12 +1109,37 @@ internal static class OffhandTests
         Check.Eq(FakeHost.Wields.Count, 0, "the listed shield isn't swapped in");
         Check.Eq(FakeHost.Moves.Count, 0, "the worn shield stays");
 
-        rig.Store.SetManualWeapon(Wcid, Great);
+        // An automatic choice (a rule's element) of a two-hander.
         rig.List(Sword, Great, Shield);
+        rig.S.ItemRules[1].Element = "Fire"; rig.S.ItemRules[1].ElementSource = WeaponList.SourceSet;
+        rig.S.MonsterRules.Add(new MonsterRule { Name = "Test Dummy", DamageType = "Fire" });
         for (int i = 0; i < 4; i++) rig.Tick();
         Check.Eq(FakeHost.Moves.Count, 0, "a two-hander wanted: the worn shield still stays");
         Check.Eq(FakeHost.Uses.Count, 0, "and no greatsword wield the server would refuse");
         Check.True(FakeHost.Logs.Any(l => l.Contains("Offhand is None")), "the hold is logged");
+
+        // Picked for the monster by the player: the shield makes room for it (R-20261222-235438-f4ab)...
+        rig.Store.SetManualWeapon(Wcid, Great);
+        rig.List(Sword, Great, Shield);
+        rig.Unpace();
+        rig.Tick();
+        Check.True(FakeHost.Moves.Count == 1 && FakeHost.Moves[0].Id == Round, "the greatsword picked: the worn shield comes off");
+        Rig.Unwield(Round);
+        rig.Unpace();
+        rig.Tick();
+        Check.Eq(FakeHost.Uses.LastOrDefault(), Great, "and the greatsword goes in");
+        rig.Landed(Great, Sword, TwoHandedSlot);
+        rig.Tick();
+        // ...and goes back on with the one-hander, Offhand None or not.
+        rig.C.SwapTracker.MinDwellMs = 0;
+        rig.Store.SetManualWeapon(Wcid, Sword);
+        rig.List(Sword, Great, Shield);
+        rig.Unpace();
+        rig.Tick();
+        rig.Landed(Sword, Great, MeleeSlot);
+        rig.Unpace();
+        rig.Tick();
+        Check.Eq(rig.ShieldWields(Round), 1, "back on with the sword");
 
         // None from the Monsters rule, global Auto: same, and nothing goes on an empty off hand.
         var rig2 = new Rig();

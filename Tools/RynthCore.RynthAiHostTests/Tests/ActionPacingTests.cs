@@ -43,9 +43,33 @@ internal static class ActionPacingTests
     private static readonly (uint Cell, float X, float Y, float Z) Me0 = (0xA9B40019u, 100f, 100f, 0f);
     private const BindingFlags Any = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static;
 
+    // The macro switched off while the player runs by hand: RynthAi leaves the character running
+    // (the owner, 2026-11-07). It stops only movement of its own: autorun or a motion it turned on,
+    // or the server's walk to a target or a corpse for it (Combat, Looting).
+    private static void MacroStopLeavesPlayersRun()
+    {
+        Check.False(RynthAiPlugin.MacroStopHalts(false, "Default"), "idle, nothing of ours moving: no stop");
+        Check.False(RynthAiPlugin.MacroStopHalts(false, "Buffing"), "buffing, nothing of ours moving: no stop");
+        Check.False(RynthAiPlugin.MacroStopHalts(false, null), "no action yet: no stop");
+        Check.True(RynthAiPlugin.MacroStopHalts(true, "Navigating"), "nav's autorun: stopped");
+        Check.True(RynthAiPlugin.MacroStopHalts(false, "Combat"), "fighting (the server may be walking us to the target): stopped");
+        Check.True(RynthAiPlugin.MacroStopHalts(false, "Looting"), "looting (the walk to the corpse): stopped");
+
+        FakeHost.Reset();
+        MoveAudit.Reset();
+        var host = FakeHost.Create();
+        Check.False(MoveAudit.OwnMovementActive, "nothing sent: nothing of ours moving");
+        host.SetAutoRunBy("Nav", true);
+        Check.True(MoveAudit.OwnMovementActive, "our autorun: ours is moving");
+        host.SetAutoRunBy("Nav", false);
+        Check.False(MoveAudit.OwnMovementActive, "stopped again: not ours");
+    }
+
     public static void Register(Runner r)
     {
+        r.Add("macro off: the player's own running is left alone; RynthAi's movement is stopped", MacroStopLeavesPlayersRun);
         r.Add("pacing: a use is the server action until its UseDone; a refusal answers it too; a wield answers by wielding", UseAnswers);
+        r.Add("pacing: the player's turn (RynthAi.Yield) holds every start, mode change and move, ends by itself, and lets what is out finish", PlayersTurn);
         r.Add("pacing: the stall onset replayed - the idle peace swap waits for the corpse use's answer, then goes; no swap to the mode you're in", OnsetModeChangeHeld);
         r.Add("pacing: moves and turns wait while the server answers; a stop with nothing of ours moving waits too, is never dropped; a real stop and the cast nudge go through", MovesHeld);
         r.Add("pacing (stop burst, flight 63260): a held stop goes out once the server answers, before the next start", HeldStopSentAfterAnswer);
@@ -60,8 +84,10 @@ internal static class ActionPacingTests
         r.Add("refusal: 20 s of refusals with no wand never reach _magicModeBlocked; past 30 s the failure counting resumes and the vitals fall to the potion path", NoWandRefusalLoop);
         r.Add("refusal: wand wielded, 9 s of refused stance changes - no re-equip UseObject, no burnt re-equip; the first accepted request starts the clock", WandWieldedRefusalNoReEquip);
         r.Add("refusal: a refused peace-before-open is asked again inside the 2.5 s ceiling; exactly one accepted request goes out before the open", PeaceBeforeOpenRefusedRetried);
+        r.Add("peace before open (R-20261208-193115-1a80): no peace with a monster behind a wall, after a hit, or under a heal line; the corpse opens in Magic; safe and healthy, peace as before", PeaceBeforeOpenSkippedInDanger);
         r.Add("refusal: a streak that went quiet for 10 s+ (a death, a logout) is over - 600 s later a refusal starts a fresh streak, and Forget ends one", RefusalStreakExpires);
         r.Add("refusal: wand wielded, a request accepted then dropped (a teleport), 9 s of refusals - the stuck clock restarts, no re-equip UseObject", StuckClockRestartsOnRefusal);
+        r.Add("stance clock (Drakkon 10-23): Magic seen ends the episode; a request a minute after the last starts a new one (no 'stuck 1123s')", StuckClockEndsInMagicAndAfterAGap);
         r.Add("refusal: the stall watchdog's refused mode toggle spends no ladder step (Unfire) and is asked again next tick", StallToggleRefusedSpendsNoStep);
         r.Add("refusal: missile crafting asks for peace until accepted, and combines after the 2.5 s ceiling; already in peace it combines on the first tick with no mode request", CraftingPeaceRefusal);
         r.Add("pacing (stance): a refused ChangeCombatMode burns no try and no backoff step, and the next tick asks again (pacing on and off)", RefusedStanceBurnsNothing);
@@ -69,6 +95,7 @@ internal static class ActionPacingTests
         r.Add("corpse id: an accepted request with no data is asked again after 3 s (not before), once per 3 s, at most 3 re-asks per corpse", CorpseIdReaskedWithoutData);
         r.Add("corpse id: Loot From All Corpses needs no killer name - the first request goes out, no re-ask ever follows; My Kills Only gives up after 3 re-asks, a new corpse starts over", CorpseIdAllCorpsesNoReask);
         r.Add("corpse id: two corpses in range, no data for either - only the targeted one re-asks; the other stays at one accepted request (a refused one is still retried)", CorpseIdOnlyCandidateReasks);
+        r.Add("corpse id (11-29): Loot Only Rare Corpses - an unclaimed corpse in loot range with no description re-asks (3 s, 3 re-asks at most) and opens once the rare line lands; one out of range asks once, and again when the bot comes within range", CorpseIdRareOnlyWaitingReasks);
         r.Add("corpse id: 20 uncached corpses, a refusal window, then accept - at most 2 requests in the first accepted tick, the target among them; refused retries are 250 ms apart", CorpseIdBurstCapped);
         r.Add("corpse id: the open container is a candidate and re-asks; delete and the >200 prune clear every id map", CorpseIdOpenContainerAndCleanup);
         r.Add("pacing (vitals): a heal waits for an unanswered corpse use's answer, then goes at once; the emergency stance settle is unchanged", HealLatencyKept);
@@ -149,6 +176,65 @@ internal static class ActionPacingTests
     private static bool Logged(string part) => FakeHost.Logs.Any(l => l.Contains(part, StringComparison.Ordinal));
 
     // ── The pacer ───────────────────────────────────────────────────────────────
+
+    private static void PlayersTurn()
+    {
+        PaceOff();
+        var off = World();
+        Check.False(ActionPacer.HoldForPlayer(off, 1500), "pacing off: RynthAi can't hold (it doesn't know what it has in flight)");
+        Check.True(ActionPacer.MayStart(off, "Combat", HealNeed.None, out _), "and nothing is held");
+
+        Paced(() =>
+        {
+            var host = World();
+            Check.True(ActionPacer.MayStart(host, "Buff", HealNeed.None, out _), "free before the ask");
+            Check.True(ActionPacer.HoldForPlayer(host, 1500), "the ask is taken");
+            Check.False(ActionPacer.MayStart(host, "Buff", HealNeed.None, out string why), "a buff cast waits");
+            Check.True(why.Contains("key press"), "and says why: " + why);
+            Check.False(ActionPacer.MayStart(host, "Combat", HealNeed.Emergency, out _), "an emergency heal waits too (the press is the player's choice)");
+            Check.False(ActionPacer.MayStart(host, "Combat", HealNeed.None, out _, animationGate: false, settleGate: false, attackRepeat: true), "an attack repeat waits");
+            Check.True(ActionPacer.GestureHolds(host, "Loot", HealNeed.None, out _), "the item managers' moves wait");
+            FakeHost.CombatModeRequests.Clear();
+            Check.False(host.ChangeCombatModeFor(CombatMode.Magic, "Buff", "wand"), "a stance change is held");
+            Check.Eq(FakeHost.CombatModeRequests.Count, 0, "and not sent");
+            Check.Eq(FakeHost.Logs.Count(l => l.Contains("the player's turn: a key press")), 1, "the hold logged once");
+            Check.Eq(FakeHost.Logs.Count(l => l.Contains("[Pace] Buff waits: the player's key press goes first")), 1, "each subsystem's wait logged once");
+            Check.Eq(FakeHost.Logs.Count(l => l.Contains("[Pace] mode:Buff waits: the player's key press")), 1, "the held stance change its own line");
+            Check.False(ActionPacer.MayStart(host, "Buff", HealNeed.None, out _), "asked again: still held");
+            Check.Eq(FakeHost.Logs.Count(l => l.Contains("[Pace] Buff waits: the player's key press")), 1, "not logged again");
+
+            // Renewed: the newest ask sets the end.
+            _t += 1000;
+            Check.True(ActionPacer.HoldForPlayer(host, 1500), "asked again a second later");
+            Check.Eq(FakeHost.Logs.Count(l => l.Contains("the player's turn: a key press")), 1, "a renewal is the same hold");
+            _t += 1400;
+            Check.False(ActionPacer.MayStart(host, "Buff", HealNeed.None, out _), "2.4 s in, 1.4 s after the renewal: held");
+            _t += 200;
+            Check.True(ActionPacer.MayStart(host, "Buff", HealNeed.None, out _), "the asker stopped asking: the hold ends by itself");
+            Check.Eq(ActionPacer.PlayerHolds, 1L, "one hold counted");
+
+            // Capped at PlayerHoldMaxMs whatever is asked.
+            Check.True(ActionPacer.HoldForPlayer(host, 60_000), "a long ask");
+            _t += ActionPacer.PlayerHoldMaxMs - 1;
+            Check.False(ActionPacer.MayStart(host, "Buff", HealNeed.None, out _), "held up to the cap");
+            _t += 2;
+            Check.True(ActionPacer.MayStart(host, "Buff", HealNeed.None, out _), "free past it");
+
+            // Released early: free at once, logged.
+            Check.True(ActionPacer.HoldForPlayer(host, 1500), "a third hold");
+            ActionPacer.ReleasePlayerHold(host);
+            Check.True(ActionPacer.MayStart(host, "Buff", HealNeed.None, out _), "released: free at once");
+            Check.True(Logged("the player's turn is over"), "the release logged");
+            int lines = FakeHost.Logs.Count;
+            ActionPacer.ReleasePlayerHold(host);
+            Check.Eq(FakeHost.Logs.Count, lines, "a second release says nothing");
+
+            // What is already out finishes: a hold doesn't touch the outstanding action.
+            Check.True(host.UseFor(Corpse, "Loot", "open the claimed corpse"), "a corpse open goes out");
+            Check.True(ActionPacer.HoldForPlayer(host, 1500), "then the press takes the turn");
+            Check.True(ActionPacer.Current(host) != null, "the corpse open is still RynthAi's outstanding action");
+        });
+    }
 
     private static void UseAnswers() => Paced(() =>
     {
@@ -679,6 +765,67 @@ internal static class ActionPacingTests
         Check.False(Wants(3_600), "the ceiling counts from the FIRST ask (1000 + 2500): the open goes on");
         Check.Eq(FakeHost.CombatModeRequests.Count, 1, "and still exactly one");
     }
+    // R-20261208-193115-1a80: the looter's peace before an open went out with monsters behind walls hitting
+    // the character, and two seconds later the heal wanted Magic back. In danger the corpse now opens in the
+    // stance it has; a peace already sent for the corpse is still waited for.
+    private static void PeaceBeforeOpenSkippedInDanger()
+    {
+        (Bot Bot, CombatManager Cm, Func<long, bool> Wants, RynthCoreHost Host) Rig()
+        {
+            LootWorld();
+            FakeHost.CombatModeCalls = true;
+            FakeHost.CombatModeValue = CombatMode.Magic;
+            var host = FakeHost.Create(Player);
+            var bot = new Bot(host);
+            var cm = new CombatManager(host, bot.S, bot.Get<WorldObjectCache>("_objectCache"));
+            cm.SetPlayerId(Player);
+            bot.Set("_combatManager", cm);
+            bot.Set("_targetCorpseId", unchecked((int)Corpse));
+            bot.S.PeaceModeWhenIdle = true;
+            return (bot, cm, now => (bool)bot.Call("WantsPeaceBeforeOpen", bot.S, now)!, host);
+        }
+        int Skips(string part) => FakeHost.Logs.Count(l => l.Contains("no peace before opening the corpse") && l.Contains(part));
+
+        // A monster in range behind a wall (the scan's out-of-sight count).
+        var wall = Rig();
+        typeof(CombatManager).GetField("_nearbyNoLos", Any)!.SetValue(wall.Cm, 1);
+        Check.False(wall.Wants(1_000), "behind a wall: the open does not wait for peace");
+        Check.False(wall.Wants(1_500), "nor on the next tick");
+        Check.Eq(FakeHost.CombatModeRequests.Count, 0, "no peace request");
+        Check.Eq(Skips("behind a wall"), 1, "the reason logged once");
+        Check.True(Logged("it opens in Magic mode"), "the corpse opens in the current stance");
+
+        // A hit on us just now (nothing in sight or behind a wall).
+        var hit = Rig();
+        hit.Cm.HandleChatForDamage("Olthoi Harvester bites your leg for 3 points of piercing damage!");
+        Check.False(hit.Wants(1_000), "a hit just now: no peace before the open");
+        Check.Eq(FakeHost.CombatModeRequests.Count, 0, "no peace request");
+        Check.Eq(Skips("attacked us"), 1, "the reason logged");
+
+        // Health under a heal line (the heal wants Magic right after).
+        var low = Rig();
+        var sm = new SpellManager(low.Host, low.Bot.S);
+        var v = new PlayerVitalsCache { MaxHealth = 100, CurrentHealth = 88, MaxStamina = 100, CurrentStamina = 100, MaxMana = 100, CurrentMana = 100 };
+        low.Bot.S.TopOffHP = 90; low.Bot.S.HealAt = 60; low.Bot.S.EmergencyHealAt = 30;
+        var bm = new BuffManager(low.Host, low.Bot.S, sm, v);
+        low.Bot.Set("_buffManager", bm);
+        Check.False(low.Wants(1_000), "health 88% under Top Off HP 90%: no peace before the open");
+        Check.Eq(FakeHost.CombatModeRequests.Count, 0, "no peace request");
+        Check.Eq(Skips("health 88% is under Top Off HP 90%"), 1, "the reason logged");
+        v.CurrentHealth = 100;
+        Check.True(low.Wants(1_500), "healed: the open waits for peace again");
+        Check.Eq(string.Join(",", FakeHost.CombatModeRequests), "1", "and peace goes out");
+
+        // Safe and healthy: as before.
+        var safe = Rig();
+        Check.True(safe.Wants(1_000), "nothing near, no hit: the open waits for peace");
+        Check.Eq(string.Join(",", FakeHost.CombatModeRequests), "1", "peace goes out");
+        // A hit after the swap went out: the swap is out, so the open still waits for it.
+        safe.Cm.HandleChatForDamage("Olthoi Harvester bites your leg for 3 points of piercing damage!");
+        Check.True(safe.Wants(1_400), "peace already sent for this corpse: still waited for");
+        Check.Eq(FakeHost.CombatModeRequests.Count, 1, "no second request");
+    }
+
     private static void RefusalStreakExpires() => Paced(() =>
     {
         var host = World(combatMode: 2);
@@ -727,25 +874,69 @@ internal static class ActionPacingTests
             Check.Eq(string.Join(",", FakeHost.CombatModeRequests), "8", "set-up: the first request is accepted and starts the stuck clock");
             Check.True((DateTime)since.GetValue(r.B)! != DateTime.MinValue, "set-up: the clock is running");
 
-            // The request was dropped by a teleport; the engine now refuses. The backoff gate (real clock) is opened by back-dating.
-            lastTry.SetValue(r.B, DateTime.Now.AddSeconds(-3));
+            // The request was dropped by a teleport; the engine now refuses. The backoff gate (BuffManager's clock) is opened by back-dating.
+            lastTry.SetValue(r.B, r.T0.AddSeconds(-1));
             FakeHost.CombatModeRefuse = true;
             r.At(2); r.B.OnHeartbeat();
             Check.True(FakeHost.CombatModeRefusals >= 1, "set-up: a later request was refused");
 
-            // 9 s of that: back-date the clock as if the real time had passed (the re-equip rule reads the real clock).
-            since.SetValue(r.B, DateTime.Now.AddSeconds(-9));
+            // 9 s of that: back-date the stuck clock 9 s.
+            since.SetValue(r.B, r.T0);
             r.At(9); r.B.OnHeartbeat();
             r.At(9.3); r.B.OnHeartbeat();
             Check.Eq((int)reEquips.GetValue(r.B)!, 0, "a refusal newer than the clock's start restarted it: _buffStanceReEquips stays 0");
             Check.False(FakeHost.Uses.Contains(Wand), "and no UseObject(wand) - a MOVE on a wielded wand - went out");
-            Check.True((DateTime.Now - (DateTime)since.GetValue(r.B)!).TotalSeconds < 3, "the clock was restarted at now");
+            Check.True((r.NowAt - (DateTime)since.GetValue(r.B)!).TotalSeconds < 3, "the clock was restarted at now");
 
             FakeHost.CombatModeRefuse = false;
+            lastTry.SetValue(r.B, r.T0.AddSeconds(7));   // the backoff after the restarted clock's request is over
             r.At(9.6); r.B.OnHeartbeat();
             Check.Eq(string.Join(",", FakeHost.CombatModeRequests), "8,8", "accepted again");
             Check.Eq((int)reEquips.GetValue(r.B)!, 0, "still no re-equip");
             Check.False(FakeHost.Uses.Contains(Wand), "still no UseObject(wand)");
+        }
+        finally { PaceOff(); }
+    }
+
+    // Drakkon 10-23 22:30: the launcher killed him on "[BuffStance] ChangeCombatMode(Magic) retry #4 (stuck 1123s)".
+    // The clock had started on a Magic request 18 minutes before and never ended: Magic was reached while
+    // EnsureMagicMode wasn't looking (combat took the stance back to its weapons first).
+    private static void StuckClockEndsInMagicAndAfterAGap()
+    {
+        PaceOff();
+        try
+        {
+            var r = new BuffRig(CombatMode.NonCombat);
+            SetupBuffRigVitals(r);
+            FakeHost.Names[Wand] = "Academy Wand";
+            FakeHost.ItemTypes[Wand] = 0x8000;
+            FakeHost.Ints[(Wand, 10)] = 0x01000000;   // in hand
+            r.S.WieldUnlistedWandWhenNoneListed = true;
+            r.B.SetWorldObjectCache(FakeHost.MakeCache(r.Host, Player, new[] { Wand }));
+            var since = typeof(BuffManager).GetField("_buffStanceStuckSince", Priv)!;
+            var lastTry = typeof(BuffManager).GetField("_lastBuffStanceAttempt", Priv)!;
+            var noteMode = typeof(BuffManager).GetMethod("NoteModeChange", Priv)!;
+
+            r.At(0); r.B.OnHeartbeat();
+            Check.True((DateTime)since.GetValue(r.B)! != DateTime.MinValue, "set-up: a Magic request started the stuck clock");
+
+            // The client reaches Magic and combat swaps back to its weapons before the buff step looks.
+            FakeHost.CombatModeValue = CombatMode.Magic;
+            noteMode.Invoke(r.B, null);
+            Check.True((DateTime)since.GetValue(r.B)! == DateTime.MinValue, "seen in Magic: the episode is over, the clock stopped");
+            FakeHost.CombatModeValue = CombatMode.Melee;
+            noteMode.Invoke(r.B, null);
+
+            // A clock left running anyway (any other way out): 20 minutes on, the next request starts afresh.
+            since.SetValue(r.B, r.T0.AddMinutes(-20));
+            lastTry.SetValue(r.B, r.T0.AddMinutes(-20));
+            FakeHost.CombatModeValue = CombatMode.NonCombat;
+            noteMode.Invoke(r.B, null);
+            FakeHost.Logs.Clear();
+            r.At(1); r.B.OnHeartbeat();
+            string retry = FakeHost.Logs.FirstOrDefault(l => l.Contains("[BuffStance] ChangeCombatMode(Magic) retry")) ?? "";
+            Check.True(retry.Contains("retry #1 (stuck 0s"), "a new episode: retry #1, stuck 0 s, not 1200 s: " + retry);
+            Check.True((r.NowAt - (DateTime)since.GetValue(r.B)!).TotalSeconds < 3, "the clock starts now");
         }
         finally { PaceOff(); }
     }
@@ -940,6 +1131,52 @@ internal static class ActionPacingTests
         _t += 3_000; Both();
         Check.Eq(Asked(CorpseB), 2, "once it becomes the candidate it re-asks");
     });
+
+    // Loot Only Rare Corpses never claims a corpse before its description says "This corpse generated a
+    // rare item!", so no waiting corpse is the target and the target's re-asks never reached one: an
+    // accepted request the engine dropped (stale, around a portal) left a rare corpse closed for good.
+    private static void CorpseIdRareOnlyWaitingReasks() => Paced(() =>
+    {
+        LootWorld();
+        FakeHost.Strings.Remove((Corpse, LongDescKey));
+        FakeHost.Strings.Remove((CorpseB, LongDescKey));
+        FakeHost.Positions[CorpseB] = (Me0.Cell, Me0.X + 60f, Me0.Y, Me0.Z);   // far past the 10 yd approach range
+        var host = FakeHost.Create(Player);
+        var bot = new Bot(host);
+        bot.S.LootOnlyRareCorpses = true;
+        var cache = bot.Get<WorldObjectCache>("_objectCache");
+        var near = cache[unchecked((int)Corpse)]!;
+        var far = cache[unchecked((int)CorpseB)]!;
+        int Asked(uint id) => FakeHost.IdRequests.Count(i => i == id);
+        bool Loots(WorldObject o)
+        {
+            object d = bot.Call("EvaluateCorpseLootDecision", o)!;
+            return (bool)d.GetType().GetProperty("ShouldLoot")!.GetValue(d)!;
+        }
+        void Both() { Loots(near); Loots(far); }
+
+        Check.Eq(bot.Get<int>("_targetCorpseId"), 0, "nothing is claimed");
+        Check.False(Loots(near), "no description yet: the corpse waits, closed");
+        Loots(far);
+        Check.Eq(Asked(Corpse), 1, "t=0: the first request goes out");
+        Check.Eq(Asked(CorpseB), 1, "the far corpse gets its first request too");
+        _t += 2_999; Both();
+        Check.Eq(Asked(Corpse), 1, "2.999 s, no answer: not yet");
+        _t += 1; Both();
+        Check.Eq(Asked(Corpse), 2, "3 s, no answer (the request was dropped): asked again, though it is not the target");
+        for (int i = 0; i < 6; i++) { _t += 3_000; Both(); }
+        Check.Eq(Asked(Corpse), 4, "three re-asks at most");
+        Check.Eq(Asked(CorpseB), 1, "out of loot range: one request only");
+
+        FakeHost.Positions[CorpseB] = (Me0.Cell, Me0.X + 1.5f, Me0.Y, Me0.Z);
+        _t += 3_000; Both();
+        Check.Eq(Asked(CorpseB), 2, "the bot came within range of it: asked again");
+
+        FakeHost.Strings[(Corpse, LongDescKey)] = $"Killed by {Me}. This corpse generated a rare item!";
+        Check.True(Loots(near), "the description arrived with the rare line: it opens");
+        FakeHost.Strings[(CorpseB, LongDescKey)] = $"Killed by {Me}.";
+        Check.False(Loots(far), "no rare line: it stays closed");
+    });
     private static void CorpseIdBurstCapped() => Paced(() =>
     {
         LootWorld();
@@ -1052,6 +1289,7 @@ internal static class ActionPacingTests
         {
             typeof(RynthPluginBase).GetMethod("Attach", Any)!.Invoke(P, new object[] { FakeHost.LastApi });
             var dash = (LegacyDashboardRenderer)RuntimeHelpers.GetUninitializedObject(typeof(LegacyDashboardRenderer));
+            typeof(LegacyDashboardRenderer).GetField("_profileLoaded", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(dash, true);   // a stand-in with its profile in memory
             typeof(LegacyDashboardRenderer).GetField("_settings", Any)!.SetValue(dash, S);
             Set("_dashboard", dash);
             var cache = new WorldObjectCache(host);

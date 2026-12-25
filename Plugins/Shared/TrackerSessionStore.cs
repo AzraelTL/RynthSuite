@@ -90,6 +90,22 @@ internal sealed class TrackerSessionState
     public long OwnSinceBank;
     /// <summary>Luminance of the last five minutes, oldest first: (UTC ticks, amount).</summary>
     public List<(long AtTicks, long Amount)> RecentLum = new();
+
+    // Added 2026-10-30 (deaths from the vitals and NumDeaths). Optional in the file, like the above.
+    /// <summary>The server's death counter (PropertyInt 43, NumDeaths) baseline.</summary>
+    public long? DeathCountBase;
+    /// <summary>A death counted from health 0 whose NumDeaths rise hadn't been read yet.</summary>
+    public bool DeathOpen;
+
+    // Added 2026-12-12 (bank source and the stale bank guard). Optional in the file, like the above.
+    /// <summary>Where the bank baseline came from (SessionBankSource; 0 = unknown). A reload that reads another source re-baselines.</summary>
+    public long BankSource;
+    /// <summary>The bank went stale while chat earned luminance; the chat lines count for the rest of the session.</summary>
+    public bool BankDead;
+    /// <summary>UTC ticks when the bank last moved (0 = unknown).</summary>
+    public long BankMovedUtcTicks;
+    /// <summary>"You've banked" amounts since the bank last moved.</summary>
+    public long OwnSinceMove;
 }
 
 internal static class TrackerSessionStore
@@ -152,6 +168,12 @@ internal static class TrackerSessionStore
         Line(sb, "bankincome", s.BankIncome.ToString(Ic));
         Line(sb, "ownsincebank", s.OwnSinceBank.ToString(Ic));
         Line(sb, "recentlum", Recent(s.RecentLum));
+        Line(sb, "deathsbase", Opt(s.DeathCountBase));
+        Line(sb, "deathopen", s.DeathOpen ? "1" : "0");
+        Line(sb, "banksource", s.BankSource.ToString(Ic));
+        Line(sb, "bankdead", s.BankDead ? "1" : "0");
+        Line(sb, "bankmoved", s.BankMovedUtcTicks.ToString(Ic));
+        Line(sb, "ownsincemove", s.OwnSinceMove.ToString(Ic));
         Line(sb, "end", "1");   // a torn write never parses
         return sb.ToString();
     }
@@ -204,11 +226,20 @@ internal static class TrackerSessionStore
             (!map.ContainsKey("lumown") || Long(map, "lumown", out s.LumOwn)) &&
             (!map.ContainsKey("bankincome") || Long(map, "bankincome", out s.BankIncome)) &&
             (!map.ContainsKey("ownsincebank") || Long(map, "ownsincebank", out s.OwnSinceBank)) &&
-            (!map.ContainsKey("recentlum") || ParseRecent(map["recentlum"], s.RecentLum));
+            (!map.ContainsKey("recentlum") || ParseRecent(map["recentlum"], s.RecentLum)) &&
+            // The 2026-10-30 keys may be absent too.
+            (!map.ContainsKey("deathsbase") || OptLong(map, "deathsbase", out s.DeathCountBase)) &&
+            (!map.ContainsKey("deathopen") || Bool(map, "deathopen", out s.DeathOpen)) &&
+            // The 2026-12-12 keys may be absent too.
+            (!map.ContainsKey("banksource") || Long(map, "banksource", out s.BankSource)) &&
+            (!map.ContainsKey("bankdead") || Bool(map, "bankdead", out s.BankDead)) &&
+            (!map.ContainsKey("bankmoved") || Long(map, "bankmoved", out s.BankMovedUtcTicks)) &&
+            (!map.ContainsKey("ownsincemove") || Long(map, "ownsincemove", out s.OwnSinceMove));
         if (!ok) return false;
 
         // Ticks outside DateTime's range would throw when the plugin builds a DateTime.
-        if (!ValidTicks(s.SavedUtcTicks) || !ValidTicks(s.SessionStartUtcTicks) || !ValidTicks(s.KillWindowUntilUtcTicks))
+        if (!ValidTicks(s.SavedUtcTicks) || !ValidTicks(s.SessionStartUtcTicks) || !ValidTicks(s.KillWindowUntilUtcTicks)
+            || (s.BankMovedUtcTicks != 0 && !ValidTicks(s.BankMovedUtcTicks)))
             return false;
         return true;
     }

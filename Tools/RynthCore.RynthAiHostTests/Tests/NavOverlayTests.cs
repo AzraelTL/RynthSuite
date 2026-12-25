@@ -24,6 +24,7 @@ internal static class NavOverlayTests
     public static void Register(Runner r)
     {
         r.Add("nav overlay: both settings off by default - markers draw exactly as before", OffByDefault);
+        r.Add("nav markers (12-15): a flat ring is 2 triangles a segment in both windings, lying at its height, between radius -/+ half its width; Flat is the default", FlatRing);
         r.Add("nav overlay: number labels over nearby waypoints, upright, facing the character, readable left to right", NumberLabels);
         r.Add("nav overlay: names mode names jumps and checkpoints and hangs actions on the point before", NamesMode);
         r.Add("nav overlay: labels only within range, active point first, nearest next, capped", LabelRangeAndCap);
@@ -32,6 +33,43 @@ internal static class NavOverlayTests
         r.Add("nav overlay: the label triangle budget holds for long names", TriangleBudget);
         r.Add("nav overlay: settings round-trip; an older engine's payload leaves them alone", SettingsRoundTrip);
         r.Add("nav overlay: Settings > Navigation shows the Nav panel's Breadcrumbs and Route overlay switches", SettingsLinksNavPanelSwitches);
+        r.Add("settings switches: Nav HUD, Find A Way Back When Stuck and Chain buffs go to the Settings face, come back and save", TypedOnlySwitchesRoundTrip);
+    }
+
+    /// <summary>
+    /// Three switches that could only be typed (/ra navhud, /mt opt set NavRecoveryEnabled and
+    /// FastBuffChain) are on the Settings face. An engine that predates them sends none, and its
+    /// save must leave them alone.
+    /// </summary>
+    private static void TypedOnlySwitchesRoundTrip()
+    {
+        var s = new LegacyUiSettings { NavRecoveryEnabled = false, FastBuffChain = false };
+        s.NavOverlay.ShowHud = false;
+        var dash = (LegacyDashboardRenderer)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(LegacyDashboardRenderer));
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        typeof(LegacyDashboardRenderer).GetField("_profileLoaded", flags)!.SetValue(dash, true);   // a stand-in with its profile in memory
+        typeof(LegacyDashboardRenderer).GetField("_settings", flags)!.SetValue(dash, s);
+        typeof(LegacyDashboardRenderer).GetField("_advancedSettingsUi", flags)!.SetValue(dash, new LegacyAdvancedSettingsUi(s));
+
+        var sent = JsonSerializer.Deserialize(dash.BuildSettingsJson(), RynthAiJsonContext.Default.SettingsBridgePayload)!;
+        Check.True(sent.ShowNavHud == false, "Nav HUD sent to the Settings face (off)");
+        Check.True(sent.NavRecoveryEnabled == false, "Find A Way Back When Stuck sent (off)");
+        Check.True(sent.FastBuffChain == false, "Chain buffs sent (off)");
+
+        dash.ApplySettingsJson("{\"NavRingThickness\":6}");
+        Check.False(s.NavOverlay.ShowHud, "an older engine's save leaves the Nav HUD alone");
+        Check.False(s.NavRecoveryEnabled, "an older engine's save leaves Find A Way Back alone");
+        Check.False(s.FastBuffChain, "an older engine's save leaves Chain buffs alone");
+
+        dash.ApplySettingsJson("{\"ShowNavHud\":true,\"NavRecoveryEnabled\":true,\"FastBuffChain\":true}");
+        Check.True(s.NavOverlay.ShowHud, "Settings shows the Nav HUD");
+        Check.True(s.NavRecoveryEnabled, "Settings turns Find A Way Back on");
+        Check.True(s.FastBuffChain, "Settings turns Chain buffs on");
+
+        dash.ApplySettingsJson("{\"ShowNavHud\":false,\"NavRecoveryEnabled\":false,\"FastBuffChain\":false}");
+        Check.False(s.NavOverlay.ShowHud, "and hides it again");
+        Check.False(s.NavRecoveryEnabled, "and off");
+        Check.False(s.FastBuffChain, "and off");
     }
 
     /// <summary>
@@ -45,6 +83,7 @@ internal static class NavOverlayTests
         s.NavOverlay.TrackBreadcrumbs = false;
         s.NavOverlay.ShowRouteMarkers = true;
         var dash = (LegacyDashboardRenderer)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(LegacyDashboardRenderer));
+        typeof(LegacyDashboardRenderer).GetField("_profileLoaded", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(dash, true);   // a stand-in with its profile in memory
         var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
         typeof(LegacyDashboardRenderer).GetField("_settings", flags)!.SetValue(dash, s);
         typeof(LegacyDashboardRenderer).GetField("_advancedSettingsUi", flags)!.SetValue(dash, new LegacyAdvancedSettingsUi(s));
@@ -87,7 +126,7 @@ internal static class NavOverlayTests
             FakeHost.SetNavPosition(NS0, EW0);
             Px = FakeHost.PlayerPose.X;
             Py = FakeHost.PlayerPose.Y;
-            S = new LegacyUiSettings { CurrentRoute = route, ActiveNavIndex = active, NavHeightOffset = 0f, NavSlopeSink = 0f };
+            S = new LegacyUiSettings { CurrentRoute = route, ActiveNavIndex = active, NavHeightOffset = 0f, NavSlopeSink = 0f, NavRingStyle = 1 };   // Band: rings through Nav3DAddRing, triangles are labels
             if (labels != 0) S.NavLabelMode = labels;
             if (guide) S.NavGuideLine = true;
             R = new NavMarkerRenderer(FakeHost.Create(), S);
@@ -119,6 +158,33 @@ internal static class NavOverlayTests
     }
 
     // ── Tests ───────────────────────────────────────────────────────────
+
+    private static void FlatRing()
+    {
+        var rec = new Recorder();
+        int n = NavMarkerRenderer.FlatRing(rec, 10f, -30.95f, 20f, 1.5f, 0.12f, 0xFF46FF82);
+        Check.Eq(n, 4 * NavMarkerRenderer.FlatRingSegments, "two triangles a segment, each in both windings");
+        // both windings: as many triangles facing up as facing down (the normal's Y from the corners' order)
+        int up = 0, down = 0;
+        foreach (float[] t in rec.Tris)
+        {
+            double ux = t[3] - t[0], uz = t[5] - t[2], vx = t[6] - t[0], vz = t[8] - t[2];
+            double ny = uz * vx - ux * vz;
+            if (ny > 0) up++; else if (ny < 0) down++;
+        }
+        Check.True(up == down && up == 2 * NavMarkerRenderer.FlatRingSegments, $"both windings ({up} one way, {down} the other)");
+        Check.Eq(rec.Tris.Count, n, "as many drawn as counted");
+        bool flat = true, inBand = true;
+        foreach (var (x, y, z) in Vertices(rec.Tris))
+        {
+            if (Math.Abs(y + 30.95f) > 1e-4) flat = false;
+            double r = Math.Sqrt((x - 10) * (x - 10) + (z - 20) * (z - 20));
+            if (Math.Abs(r - 1.44) > 1e-3 && Math.Abs(r - 1.56) > 1e-3) inBand = false;
+        }
+        Check.True(flat, "every corner at the ring's height");
+        Check.True(inBand, "every corner on the inner (1.44) or outer (1.56) edge");
+        Check.Eq(new LegacyUiSettings().NavRingStyle, 0, "Ring Style: Flat by default");
+    }
 
     private static void OffByDefault()
     {

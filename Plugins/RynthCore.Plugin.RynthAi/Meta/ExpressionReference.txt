@@ -1609,7 +1609,12 @@ ITEM GIVING
 
 actiontrygiveprofile[lootprofile, target]
     Gives all inventory items matching Keep rules in the specified loot profile to a
-    nearby player or NPC named target.
+    nearby NPC or vendor named target (never a player: /ra ig gives to players).
+    One call starts the whole run, as UtilityBelt's does: every matching stack goes
+    through RynthAi's give queue, one give at a time, each answered before the next
+    (an NPC that takes one item per give is fed until the stack is gone). The run
+    ends when everything is handed in, or times out when the target takes nothing
+    for 3 stacks in a row (each stack: no answer in 3 s twice, or busy for 60 s).
 
     Supports both VTank .utl profiles and native RynthAi .json profiles.
     Profile files are loaded from:
@@ -1617,18 +1622,18 @@ actiontrygiveprofile[lootprofile, target]
     If a bare filename is given without an extension, .utl is assumed.
     To use a JSON profile, include the .json extension explicitly.
 
-    Returns "1" if at least one item give was sent, "0" if the player was busy,
-    the target was not found in the nearby world, no items matched, or the profile
-    could not be loaded.
+    Returns "1" when a run for this profile and target was started or is still
+    going; "0" when nothing is left to give (stacks this run skipped or got handed
+    back are not offered again), another give is busy, the target was not found,
+    or the profile could not be loaded. So a meta may fire it once, or call it
+    every pulse until it returns "0".
 
-    Param #0: lootprofile — filename (or full path) of the loot profile (.utl or .json).
+    Param #0: lootprofile — filename of the loot profile (.utl or .json) inside ItemGiver\.
               Bare names without extension resolve as .utl from ItemGiver\.
               Regex-escaped dots in UB examples (e.g. salvage\.utl) are just literal dots.
-    Param #1: target — exact name (case-insensitive) of the player or NPC to give to.
+    Param #1: target — exact name (case-insensitive) of the NPC or vendor to give to.
 
     Known limitations (TODO):
-      - Currently gives one item per meta pulse. Full rapid-fire batch transfer not yet
-        implemented — the give retries each pulse until the item leaves inventory cache.
       - Profile matching compatibility is incomplete; some VTank rule types may not match
         all item types correctly (e.g. salvage ObjectClass known issue).
       - Only .utl and .json profiles are supported; no fallback between profile directories.
@@ -1711,12 +1716,15 @@ answer with the value ub-IT gives when there is nothing to report.
 Supported setting names:
     Booleans: EnableCombat, EnableBuffing, EnableNavigation, EnableLooting,
               EnableMeta, EnableRaycasting, EnableAutostack, EnableAutocram,
-              EnableCombineSalvage, PeaceModeWhenIdle, RebuffWhenIdle,
+              EnableCombineSalvage, PeaceModeWhenIdle, RebuffWhenIdle, UnboxAetheriaWhenIdle,
               SummonPets, MineOnly, UseDispelItems, CastDispelSelf,
-              AutoFellowMgmt, UseRecklessness, UseNativeAttack
+              AutoFellowMgmt, OpenFellowOnCreate, UseRecklessness, UseNativeAttack,
+              HealOthersOn
     Integers: MonsterRange, RingRange, ApproachRange, MinRingTargets,
               HealAt, RestamAt, GetManaAt, TopOffHP, TopOffStam, TopOffMana,
-              HealOthersAt, MeleeAttackPower, MissileAttackPower,
+              HealOthersAt, RestamOthersAt, InfuseOthersAt, HealOthersRange,
+              InfuseOthersMinOwnMana, HealOthersTo, RestamOthersTo, InfuseOthersTo,
+              MeleeAttackPower, MissileAttackPower,
               CustomPetRange, PetMinMonsters
     Floats:   MaxMonRange, NavRingThickness, NavLineThickness
     Strings:  CurrentNavPath, CurrentLootPath, CurrentMetaPath

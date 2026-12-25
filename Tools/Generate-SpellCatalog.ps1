@@ -40,9 +40,21 @@ $lines = New-Object System.Collections.Generic.List[string]
 $lines.Add('# RynthAi spell catalog generated from ACECustom Reports\SpellCatalog-Full.csv by Tools\Generate-SpellCatalog.ps1. Do not edit by hand.')
 $lines.Add("# Id`tName`tLevel`tEffect`tTarget`tFamilyId`tFamilyName`tPower`tDurationSec`tSchool`tMana`tDescription")
 
+# ACECustom labels these families Buff: the Void damage-over-time spells and Festering Curse (the
+# War and Life spells in the same families with them). They are cast on a monster, so RynthAi
+# files them as Debuff and never offers or casts one as a buff.
+$debuffFamilies = @(
+    'NetherDamageOverTimeRaising',
+    'NetherDamageOverTimeRaising2',
+    'NetherDamageOverTimeRaising3',
+    'NetherDamageHealingReductionRaising'
+)
+
 foreach ($r in ($rows | Sort-Object { [int]$_.SpellId })) {
+    $effect = Clean $r.EffectType
+    if ($effect -eq 'Buff' -and $debuffFamilies -contains (Clean $r.FamilyName)) { $effect = 'Debuff' }
     $fields = @(
-        (Clean $r.SpellId), (Clean $r.Name), (Clean $r.Level), (Clean $r.EffectType), (Clean $r.Target),
+        (Clean $r.SpellId), (Clean $r.Name), (Clean $r.Level), $effect, (Clean $r.Target),
         (Clean $r.FamilyId), (Clean $r.FamilyName), (Clean $r.Power), (Clean $r.DurationSec),
         (Clean $r.School), (Clean $r.Mana), (Clean $r.Description)
     )

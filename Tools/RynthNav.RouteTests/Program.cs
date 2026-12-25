@@ -38,15 +38,18 @@ internal static partial class Program
         Run(nameof(RecallListFromSpellbookAndMemory), RecallListFromSpellbookAndMemory);
         Run(nameof(RecallListColdSpellbook), RecallListColdSpellbook);
         Run(nameof(RecallMemoryRoundTrip), RecallMemoryRoundTrip);
+        Run(nameof(PortalRecallNoRecall), PortalRecallNoRecall);
         Run(nameof(RecallMessages), RecallMessages);
         Run(nameof(HandCastOnALifestone), HandCastOnALifestone);
         Run(nameof(HandCastPortalTie), HandCastPortalTie);
         Run(nameof(RecallNotLinked), RecallNotLinked);
         Run(nameof(DungeonLandblocksFromTheAtlas), DungeonLandblocksFromTheAtlas);
         Run(nameof(AtlasSearchAndBestMatch), AtlasSearchAndBestMatch);
+        Run(nameof(AtlasRecallPlaces), AtlasRecallPlaces);
         Run(nameof(ArrowSingleTarget), ArrowSingleTarget);
         Run(nameof(ArrowAlongRoute), ArrowAlongRoute);
         Run(nameof(FavoritesAndRecent), FavoritesAndRecent);
+        Run(nameof(CommandReplies), CommandReplies);
         Run(nameof(CoordinateParsing), CoordinateParsing);
         Run(nameof(BearingAndDistance), BearingAndDistance);
         Run(nameof(RealData), RealData);
@@ -59,6 +62,18 @@ internal static partial class Program
         RunTravelPlan();
         RunTripExport();
         RunAutoRunGate();
+        RunRouteMaker();
+        RunSteering();
+        RunStuckWatch();
+        RunWays();
+        RunArrival();
+        RunRealWalks();
+        RunTripTimes();
+        RunTargetSwitch();
+        RunInside();            // someone inside a dungeon (InsideTests.cs)
+        RunFollow();            // walks keep to the trip's path (FollowTests.cs)
+        RunCustomPortals();     // a custom server's own portals (CustomPortalTests.cs)
+        RunCustomVendors();     // vendors the Atlas doesn't have (CustomVendorTests.cs)
 
         Console.WriteLine();
         Console.WriteLine(_fails == 0 && _asserts > 0
@@ -218,6 +233,31 @@ internal static partial class Program
         var list = RecallPlanner.Build(atlas, null, mem, "c", notes);
         Check(list.Count == 1 && list[0].Command == "@lifestone", "only @lifestone while the spellbook isn't read");
         Check(notes.Exists(n => n.Contains("Spellbook not read")), "says why");
+    }
+
+    // R-20261126-024033-5d60 (Conquest): from the Dark Isle, which can't be recalled to, a goto cast Portal Recall and
+    // landed in a dungeon visited earlier. ACE keeps a portal as the last portal only if it isn't NoRecall.
+    private static void PortalRecallNoRecall()
+    {
+        Check(RecallPlanner.ForPortal(1) == RecallPlanner.LastPortalUpdate.Set, "an ordinary portal: Portal Recall goes there");
+        Check(RecallPlanner.ForPortal(0x20) == RecallPlanner.LastPortalUpdate.Keep, "a no-recall portal: the last portal stays the one before");
+        Check(RecallPlanner.ForPortal(0x20 | 0x2) == RecallPlanner.LastPortalUpdate.Keep, "no-recall among other rules");
+        Check(RecallPlanner.ForPortal(null) == RecallPlanner.LastPortalUpdate.SetUnconfirmed, "a portal not in the list: unconfirmed");
+
+        Atlas atlas = Atlas.Parse(AtlasJson);
+        var known = new HashSet<int> { RecallPlanner.PortalRecall };
+        var mem = new RecallMemory();
+        mem.Set("c", RecallSlot.LastPortal, new RecallSpot { OnMap = true, Ns = 10, Ew = 20, Label = "Somewhere", Unconfirmed = true });
+        var notes = new List<string>();
+        var list = RecallPlanner.Build(atlas, known, mem, "c", notes);
+        Check(!list.Exists(o => o.Name == "Portal Recall"), "an unconfirmed landing isn't used for routes");
+        Check(notes.Exists(n => n.StartsWith("Portal Recall") && n.Contains("cast Portal Recall once")), "...and says so");
+
+        var back = RecallMemory.Parse(mem.Serialize());
+        Check(back.Get("c", RecallSlot.LastPortal)?.Unconfirmed == true, "unconfirmed survives a save");
+        mem.Set("c", RecallSlot.LastPortal, new RecallSpot { OnMap = true, Ns = 10, Ew = 20, Label = "Somewhere" });
+        Check(RecallPlanner.Build(atlas, known, mem, "c", null).Exists(o => o.Name == "Portal Recall"), "confirmed: used again");
+        Check(RecallMemory.Parse(mem.Serialize()).Get("c", RecallSlot.LastPortal)?.Unconfirmed == false, "a confirmed spot reads back confirmed");
     }
 
     private static void RecallMemoryRoundTrip()
@@ -380,6 +420,36 @@ internal static partial class Program
 
     // ── Atlas ────────────────────────────────────────────────────────────────
 
+    // The recalls' landing spots are found by name (2026-10-22, Skippy: "neft" found nothing).
+    private static void AtlasRecallPlaces()
+    {
+        Atlas atlas = Atlas.Parse(@"{""locations"":[
+            {""id"":1,""name"":""Holtburg"",""type"":""Town"",""cell"":""A9B40019"",""place"":""outdoor"",""ns"":42.1,""ew"":33.6}],
+          ""recalls"":[
+            {""spell"":5541,""name"":""Lost City of Neftet Recall"",""cell"":""8763000E"",""place"":""outdoor"",""ns"":-22.21,""ew"":6.22},
+            {""spell"":1635,""name"":""Ulgrim's Recall"",""cell"":""01960118"",""place"":""dungeon""},
+            {""spell"":1636,""name"":""Ulgrim's Recall"",""cell"":""01960118"",""place"":""dungeon""},
+            {""spell"":2479,""name"":""Advance Camp Recall"",""cell"":""027B0200"",""place"":""dungeon"",""in"":""Vile-Smelling Refuse""},
+            {""spell"":0,""name"":""  "",""cell"":""00000000"",""place"":""dungeon""}]}");
+        Check(atlas.Locations.Count == 1, "the recalls stay out of Locations (the route planner's list)");
+        Check(atlas.Recalls.Count == 5, "the recalls themselves unchanged");
+        Check(atlas.RecallPlaces.Count == 3, "three recall places (Ulgrim's twice is one; no name, none)");
+        bool allRecall = true;
+        foreach (var p in atlas.RecallPlaces) allRecall &= p.Type == Atlas.RecallType && p.Id < 0;
+        Check(allRecall, "type Recall, negative ids");
+
+        var hits = atlas.Search("neft", null, 10);
+        Check(hits.Count == 1 && hits[0].Name == "Lost City of Neftet Recall", "\"neft\" finds Lost City of Neftet Recall");
+        Check(hits.Count == 1 && hits[0].OnMap && Math.Abs(hits[0].Ns + 22.21) < 1e-9 && Math.Abs(hits[0].Ew - 6.22) < 1e-9, "at 22.21S, 6.22E");
+        var best = atlas.FindBest("neftet", false, 0, 0);
+        Check(best != null && best.Type == Atlas.RecallType, "/rnav go neftet resolves to it");
+        Check(atlas.FindBest("ulgrim", false, 0, 0) == null, "a dungeon recall is no arrow target");
+        var camp = atlas.Search("advance camp", null, 10);
+        Check(camp.Count == 1 && camp[0].Desc == "in Vile-Smelling Refuse", "a dungeon recall says where it is");
+        Check(atlas.Search("", Atlas.RecallType, 50).Count == 3, "the Recall type filter");
+        Check(atlas.Search("holtburg", null, 10).Count == 1, "other searches unchanged");
+    }
+
     private static void AtlasSearchAndBestMatch()
     {
         Atlas atlas = Atlas.Parse(AtlasJson);
@@ -479,6 +549,63 @@ internal static partial class Program
         Check(back.Recent.Count == AtlasStore.MaxRecent && back.Recent[0].Name == "P5", "recent survives in order");
         Near(back.Favorites[0].Ns, 42.08, 1e-9, "coordinates survive");
         Check(back.RemoveFavorite("HOLTBURG") && back.Favorites.Count == 0, "remove by name");
+
+        // Every client saves atlas.txt: a save applies this client's changes to the file on disk
+        // (MergeInto), so another client's favorite survives (2026-11-01).
+        var exp = new SavedPlace { Name = "Abandoned Experiment (Conquest)", Type = "Dungeon", Ns = 42.45, Ew = 56.05 };
+        var yaraq = new SavedPlace { Name = "Yaraq", Type = "Town", Ns = -21.5, Ew = -1.8 };
+        var a = new AtlasStore();          // the client that adds the dungeon
+        a.ToggleFavorite(exp);
+        var disk = AtlasStore.Parse(a.Serialize());
+        a.MergeInto(disk);
+        var b = AtlasStore.Parse(new AtlasStore().Serialize());   // another client, loaded before that save
+        b.Touch(yaraq);
+        b.MergeInto(AtlasStore.Parse(a.Serialize()));
+        Check(b.IsFavorite(exp), "another client's save keeps the favorite it never had");
+        Check(b.Recent.Count == 1 && b.Recent[0].Name == "Yaraq", "and puts its own trip in Recent");
+        var c = AtlasStore.Parse(b.Serialize());
+        c.RemoveFavorite("Abandoned Experiment (Conquest)");
+        c.MergeInto(AtlasStore.Parse(b.Serialize()));
+        Check(!c.IsFavorite(exp), "a removal on one client sticks (the disk copy still had it)");
+        var d = AtlasStore.Parse(b.Serialize());
+        d.ClearRecent();
+        d.MergeInto(AtlasStore.Parse(b.Serialize()));
+        Check(d.Recent.Count == 0 && d.IsFavorite(exp), "Clear recent sticks; favorites stay");
+        var e = new AtlasStore();
+        e.MergeInto(AtlasStore.Parse(b.Serialize()));
+        e.MergeInto(AtlasStore.Parse(e.Serialize()));
+        Check(e.Favorites.Count == 1 && e.Recent.Count == 1, "merging the same file twice adds nothing");
+
+        // Names find favorites, with or without a bracketed tag.
+        Check(b.FindFavorite("abandoned experiment")?.SameAs(exp) == true, "a favorite by its name without the tag");
+        Check(b.FindFavorite("Abandoned Experiment (Conquest)")?.SameAs(exp) == true, "and with it");
+        Check(b.FindFavorite("Abandoned") == null, "not by part of a word");
+        Check(b.FindFavorite("") == null, "nothing for nothing");
+    }
+
+    /// <summary>
+    /// The /rnav words that used to answer nothing (2026-10-28: every command answers): "recent" without
+    /// "clear", "arrive" alone or with a wrong number, an unknown word. The rest of /rnav already
+    /// answered; RunCommand itself needs the game, so its lines are checked here.
+    /// </summary>
+    private static void CommandReplies()
+    {
+        var s = new AtlasStore();
+        Check(NavReplies.Recent(s.Recent).StartsWith("no recent places", StringComparison.Ordinal), "recent: none yet");
+        s.Touch(new SavedPlace { Name = "Holtburg", Ns = 42.08, Ew = 33.6 });
+        s.Touch(new SavedPlace { Name = "Yaraq", Ns = -21.5, Ew = -1.8 });
+        string recent = NavReplies.Recent(s.Recent);
+        Check(recent.Contains("(2): Yaraq, Holtburg") && recent.Contains("/rnav recent clear"), "recent: newest first, and how to clear: " + recent);
+
+        foreach (var (typed, ok) in new[] { ("10", true), ("2", true), ("200", true), ("1", false), ("201", false), ("far", false), ("", false) })
+        {
+            Check(NavReplies.TryArrive(typed, out double yd) == ok, $"arrive '{typed}' {(ok ? "taken" : "refused")}");
+            if (ok) Check(NavReplies.Arrived(yd).Contains($"{yd:F0} yd"), $"arrive {typed}: the new distance");
+            else Check(NavReplies.ArriveUsage(typed, 10).Contains("/rnav arrive <yards 2-200>"), $"arrive '{typed}': the usage");
+        }
+        Check(NavReplies.ArriveUsage("far", 10).StartsWith("'far' isn't 2-200 yd.", StringComparison.Ordinal), "arrive far: says why");
+        Check(NavReplies.ArriveUsage("", 12).Contains("within 12 yd"), "arrive alone: the distance now");
+        Check(NavReplies.Unknown("gogo") == "unknown 'gogo' — /rnav help", "an unknown word");
     }
 
     // ── Coordinates ──────────────────────────────────────────────────────────

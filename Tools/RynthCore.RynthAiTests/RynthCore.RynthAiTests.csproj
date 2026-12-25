@@ -19,19 +19,54 @@
   <ItemGroup>
     <!-- Nav: .nav route parsing / writing (LegacyUi/NavRouteParser.cs has no dependencies). -->
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\LegacyUi\NavRouteParser.cs" Link="Linked\NavRouteParser.cs" />
+    <!-- Nav: which of several same-named NPCs or portals a step means (NavTargetPick.cs has no dependencies). -->
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\NavTargetPick.cs" Link="Linked\NavTargetPick.cs" />
+    <!-- Nav folders: the picker's list with subfolders, and VirindiTank navs in the wrong folder (System only). -->
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\LegacyUi\NavFileList.cs" Link="Linked\NavFileList.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\LegacyUi\StrayNavs.cs" Link="Linked\StrayNavs.cs" />
+    <!-- Nav: Use When Passing, which listed object a route uses as it passes and the wait (System only). -->
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\NavUseWhenPassing.cs" Link="Linked\NavUseWhenPassing.cs" />
     <!-- Combat: the melee/missile stall ladder (pure timing state, time passed in). -->
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Combat\CombatStallWatchdog.cs" Link="Linked\CombatStallWatchdog.cs" />
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Combat\PointBlankFacing.cs" Link="Linked\PointBlankFacing.cs" />
+    <!-- Buff items: which buff item to use now, and the list edits (System only). -->
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Combat\BuffItemPicker.cs" Link="Linked\BuffItemPicker.cs" />
+    <!-- Combat: the Dirty Fighting rotation's height choice and landing-line parser (System only). -->
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Combat\DirtyFightingHeights.cs" Link="Linked\DirtyFightingHeights.cs" />
     <!-- Weapon weakness selection: element ranking per monster. Its only outside reference is
          CreatureProfileStore.Folder (the user override folder), faked in Fakes\. -->
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\CreatureData\CreatureWeakness.cs" Link="Linked\CreatureWeakness.cs" />
     <!-- Learned per-monster damage (System only), for the Aelrynth difficulty-tier tests. -->
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\CreatureData\MonsterDamageStore.cs" Link="Linked\MonsterDamageStore.cs" />
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\CreatureData\PlayerWeenies.cs" Link="Linked\PlayerWeenies.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\CreatureData\ShieldFacing.cs" Link="Linked\ShieldFacing.cs" />
     <!-- Loot: the measured loot-timer baseline and its [LootSettings] log line. -->
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\LootBaseline.cs" Link="Linked\LootBaseline.cs" />
+    <!-- Active Gear: is a worn item's magic on, and its mana's time left (System only). -->
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\ActiveGear\GearActivation.cs" Link="Linked\GearActivation.cs" />
     <!-- RynthChat: the channel classifier (no dependencies). -->
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthChat\ChatClassifier.cs" Link="Linked\ChatClassifier.cs" />
+    <!-- RynthChat: the scrollback ring and its player-chat ring (0.4.0; no dependencies). -->
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthChat\ChatBuffer.cs" Link="Linked\ChatBuffer.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthChat\ChatLine.cs" Link="Linked\ChatLine.cs" />
+    <!-- Item info: per-part colours of the one-line layout (System only). -->
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\ItemInfo\ItemInfoPartColors.cs" Link="Linked\ItemInfoPartColors.cs" />
+    <!-- Make kits: the kit recipes and the pack-to-combine planner (System only). -->
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\MiniRemote\Crafting\KitPlanner.cs" Link="Linked\KitPlanner.cs" />
+    <!-- Make kits when low: when a run may start, what stops one, the waits (System only). -->
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\MiniRemote\Crafting\KitAuto.cs" Link="Linked\KitAuto.cs" />
+    <!-- Trade Shop: payment by WCID, prices, tells and their limits, and the whole sale flow behind
+         ITradeShopGame (System only; the tests drive it with Fakes\FakeShopGame.cs). -->
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Trade\TradeShopCurrencyTable.cs" Link="Linked\TradeShopCurrencyTable.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Trade\TradeShopRates.cs" Link="Linked\TradeShopRates.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Trade\TradeShopPayment.cs" Link="Linked\TradeShopPayment.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Trade\TradeShopSettings.cs" Link="Linked\TradeShopSettings.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Trade\TradeShopAdvertise.cs" Link="Linked\TradeShopAdvertise.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Trade\TradeShopTellParse.cs" Link="Linked\TradeShopTellParse.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Trade\TradeShopMessages.cs" Link="Linked\TradeShopMessages.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Trade\TradeShopTellLimiter.cs" Link="Linked\TradeShopTellLimiter.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Trade\ITradeShopGame.cs" Link="Linked\ITradeShopGame.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Trade\TradeShopManager.cs" Link="Linked\TradeShopManager.cs" />
   </ItemGroup>
 
   <ItemGroup>

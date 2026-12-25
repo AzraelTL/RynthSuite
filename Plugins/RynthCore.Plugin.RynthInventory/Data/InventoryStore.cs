@@ -50,6 +50,27 @@ internal sealed class InventoryStore
     public string PathFor(string server, string account, string character) =>
         System.IO.Path.Combine(Root, Segment(server), Segment(account), Segment(character) + ".json");
 
+    /// <summary>
+    /// This character's file in a server folder of another spelling of <paramref name="server"/>
+    /// (same compact key: the announced world name against the launcher's name), the account's
+    /// file before the "unknown" one; of several folders the newest file wins. Null when none.
+    /// Only for reading: nothing is copied or moved.
+    /// </summary>
+    public string? FindSiblingFile(string server, string account, string character)
+    {
+        string file = Segment(character) + ".json";
+        string? Pick(string dir)
+        {
+            string a = System.IO.Path.Combine(dir, Segment(account), file);
+            if (File.Exists(a)) return a;
+            string u = System.IO.Path.Combine(dir, "unknown", file);
+            return File.Exists(u) ? u : null;
+        }
+        string? folder = RynthCore.Plugin.Shared.ServerNameKey.FindSibling(Root, Segment(server),
+            dir => Pick(dir) is string p ? File.GetLastWriteTimeUtc(p) : null, skip: ForgottenFolder);
+        return folder == null ? null : Pick(System.IO.Path.Combine(Root, folder));
+    }
+
     /// <summary>Writes the snapshot to its file (atomic replace). Returns the path, or throws IOException.</summary>
     public string Save(CharacterSnapshot s)
     {

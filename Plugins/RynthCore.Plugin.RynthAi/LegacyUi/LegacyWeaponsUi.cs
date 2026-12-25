@@ -93,7 +93,8 @@ internal sealed class LegacyWeaponsUi
             _host.WriteToChat($"[RynthAi] {wo.Name} is already in the list.", 1);
         else
         {
-            string type = DetectConsumableType(wo);
+            // A server's holder of summons ("Duo Summon Gem": no "Essence" in its name) is a Pet.
+            string type = PetElements.IsHolder(_host, unchecked((uint)wo.Id), wo.Name) ? "Pet" : DetectConsumableType(wo);
             _settings.ConsumableRules.Add(new ConsumableRule
             {
                 Id   = wo.Id,
@@ -109,11 +110,21 @@ internal sealed class LegacyWeaponsUi
     /// isn't listed yet: weapons (melee, missile, wands; the wielded one first, since
     /// combat treats the first weapon as the default), healing kits, lockpicks and
     /// pet essences. Mana stones are left out on purpose: listing any switches mana
-    /// tapping from "every mana stone" to "only these names".
+    /// tapping from "every mana stone" to "only these names". Ammunition is no weapon here: arrows
+    /// and darts are picked on the Damage tab. With <paramref name="unusable"/>, an item it gives a
+    /// reason for is left out, and its "name (reason)" added to <paramref name="skipped"/>.
     /// </summary>
-    public (int Weapons, int Consumables) FillFromPack(IReadOnlyList<WorldObject> inventory, uint playerId)
+    public (int Weapons, int Consumables) FillFromPack(IReadOnlyList<WorldObject> inventory, uint playerId,
+        Func<WorldObject, string?>? unusable = null, List<string>? skipped = null)
     {
         int weapons = 0, consumables = 0;
+        bool Usable(WorldObject wo)
+        {
+            string? why = unusable?.Invoke(wo);
+            if (why == null) return true;
+            skipped?.Add($"{wo.Name} ({why})");
+            return false;
+        }
         var ordered = inventory
             .OrderByDescending(wo => playerId != 0 && wo.Wielder == unchecked((int)playerId))
             .ThenBy(wo => wo.Name, StringComparer.OrdinalIgnoreCase);
@@ -121,14 +132,22 @@ internal sealed class LegacyWeaponsUi
         {
             if (IsWeapon(wo))
             {
-                if (_settings.ItemRules.Any(x => x.Id == wo.Id)) continue;
+                if (_settings.ItemRules.Any(x => x.Id == wo.Id) || !Usable(wo)) continue;
                 var info = WeaponElementTracker.ReadFrom(_host, wo.Id, wo.Name);
                 _settings.ItemRules.Add(new ItemRule { Id = wo.Id, Name = wo.Name, Element = info.Element, ElementSource = info.Source, Action = "Weapon" });
                 weapons++;
                 continue;
             }
             string? type = PackConsumableType(wo);
+            // A server's holder of summons (PetElements: "Duo Summon Gem", no "Essence" in its name).
+            if (type == null && PetElements.IsHolder(_host, unchecked((uint)wo.Id), wo.Name)) type = "Pet";
             if (type == null || _settings.ConsumableRules.Any(x => x.Id == wo.Id)) continue;
+            // An "...Essence" that is no combat pet device (appraised: no charges, no Summoning
+            // requirement, no summoning-gem icon; PetDeviceKind) is not listed as a combat pet: a
+            // listed "Common Golem Essence" summoned a passive pet that held the slot
+            // (2026-11-08, R-20261108-215240-651b). One not appraised yet is still listed, as before.
+            if (type == "Pet" && PetDeviceKind.IsNotCombat(_host, unchecked((uint)wo.Id))) continue;
+            if (!Usable(wo)) continue;
             _settings.ConsumableRules.Add(new ConsumableRule { Id = wo.Id, Name = wo.Name, Type = type });
             consumables++;
         }
@@ -183,14 +202,19 @@ internal sealed class LegacyWeaponsUi
 
     internal static string? PackConsumableType(WorldObject wo)
     {
+        if (BuffManager.IsDispelItemName(wo.Name)) return "Dispel";   // Rune of Dispel (BuffManager.Dispel.cs)
         switch (wo.ObjectClass)
         {
-            case AcObjectClass.HealingKit: return (wo.Name ?? "").Contains("Stamina", StringComparison.OrdinalIgnoreCase) ? "StaminaKit" : "HealthKit";
+            case AcObjectClass.HealingKit:
+                // A kit restores the vital in its name: a Greater Mana Kit is no healing kit (DreamWeave has them).
+                if ((wo.Name ?? "").Contains("Stamina", StringComparison.OrdinalIgnoreCase)) return "StaminaKit";
+                if ((wo.Name ?? "").Contains("Mana", StringComparison.OrdinalIgnoreCase)) return "ManaKit";
+                return "HealthKit";
             case AcObjectClass.Food:       return PotionType(wo);
             case AcObjectClass.Lockpick:   return "Lockpick";
             case AcObjectClass.Misc:
             case AcObjectClass.CombatPet:
-                return wo.Name.Contains("Essence", StringComparison.OrdinalIgnoreCase) ? "Pet" : null;
+                return IsPetEssenceName(wo.Name) ? "Pet" : null;
             default: return null;
         }
     }
@@ -208,9 +232,10 @@ internal sealed class LegacyWeaponsUi
         return null;
     }
 
+    // Ammo stacks are MissileWeapon objects too (thrown weapons are not ammo and stay).
     private static bool IsWeapon(WorldObject wo) =>
         wo.ObjectClass == AcObjectClass.MeleeWeapon   ||
-        wo.ObjectClass == AcObjectClass.MissileWeapon ||
+        wo.ObjectClass == AcObjectClass.MissileWeapon && !CombatManager.IsAmmoItem(wo) ||
         wo.ObjectClass == AcObjectClass.WandStaffOrb;
 
     /// <summary>Auto-detect consumable type from item name.</summary>
@@ -219,21 +244,25 @@ internal sealed class LegacyWeaponsUi
         string name = wo.Name;
         if (string.IsNullOrEmpty(name)) return "General";
 
+        // A Rune of Dispel: used on yourself when a debuff is on you (BuffManager.Dispel.cs).
+        if (BuffManager.IsDispelItemName(name)) return "Dispel";
+
         // Potions and elixirs are Food: typed by the vital they restore. A mana
         // potion used to become "ManaStone" from the word "Mana".
         string? potion = PotionType(wo);
         if (potion != null) return potion;
 
-        // Health items
+        // Health items: a kit is used on yourself, anything else (Conquest's Health Tincture is
+        // no Food) is used with no target, like a potion.
         if (name.Contains("Heal", StringComparison.OrdinalIgnoreCase) ||
             name.Contains("Health", StringComparison.OrdinalIgnoreCase) ||
             name.Contains("Elixir of Healing", StringComparison.OrdinalIgnoreCase))
-            return "HealthKit";
+            return BuffManager.IsUseOnSelfKit(wo) ? "HealthKit" : "HealthPotion";
 
-        // Mana items
-        if (name.Contains("Mana", StringComparison.OrdinalIgnoreCase) ||
-            name.Contains("Mana Stone", StringComparison.OrdinalIgnoreCase))
-            return "ManaStone";
+        // Mana items. A mana kit (it restores your own mana, like a stamina kit) is no stone: typed
+        // ManaStone it switched off the ordinary stones and Drakkon's gear ran dry (10-23).
+        if (name.Contains("Mana", StringComparison.OrdinalIgnoreCase))
+            return name.TrimEnd().EndsWith(" Kit", StringComparison.OrdinalIgnoreCase) ? "ManaKit" : "ManaStone";
 
         // Stamina items. A stamina kit is used on yourself, not drunk: its own type, so the
         // potion step never takes it ("Stamina" is the old name for stamina potions).
@@ -246,9 +275,27 @@ internal sealed class LegacyWeaponsUi
             return "Lockpick";
 
         // Combat-pet summoning essences (PetDevices) — consumed by PetManager.
-        if (name.Contains("Essence", StringComparison.OrdinalIgnoreCase))
+        if (IsPetEssenceName(name))
             return "Pet";
 
         return "General";
+    }
+
+    /// <summary>
+    /// A pet essence's name: "... Essence", or "... Essence (50)" with its level. Not an item that only
+    /// has the word in it: "Essence of ..." (R-20261204-141918-4808: one typed Pet by "Essence" anywhere
+    /// in its name was used as a pet essence about every minute) or "Scroll of Gift of Essence".
+    /// </summary>
+    internal static bool IsPetEssenceName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        string n = name.Trim();
+        if (n.EndsWith(")", StringComparison.Ordinal))
+        {
+            int open = n.LastIndexOf(" (", StringComparison.Ordinal);
+            if (open > 0 && int.TryParse(n.AsSpan(open + 2, n.Length - open - 3), out _)) n = n[..open].TrimEnd();
+        }
+        return PetEssenceName.EndsWithEssence(n)   // " Essense" too (Conquest, R-20261214-015452-8a02)
+               && !n.StartsWith("Scroll of ", StringComparison.OrdinalIgnoreCase);
     }
 }

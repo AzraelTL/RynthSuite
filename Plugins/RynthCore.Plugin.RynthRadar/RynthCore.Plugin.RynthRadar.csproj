@@ -1,0 +1,56 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <PlatformTarget>x86</PlatformTarget>
+    <RuntimeIdentifier>win-x86</RuntimeIdentifier>
+    <OutputType>Library</OutputType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>disable</Nullable>
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <IlcOptimizationPreference>Size</IlcOptimizationPreference>
+    <StripSymbols>false</StripSymbols>
+    <RootNamespace>RynthRadar</RootNamespace>
+    <AssemblyName>RynthCore.Plugin.RynthRadar</AssemblyName>
+    <Platforms>x86</Platforms>
+    <NoWarn>$(NoWarn);CS0649;CS0169;CS0414;CS8632;CA1416</NoWarn>
+    <!-- Plugin manifest (embedded in the DLL; Plugins\Directory.Build.targets). minEngineApi is the
+         highest API use NOT behind a Has*/version check: the sections manifest window (v90, as
+         MinimumApiVersion in RadarPlugin.cs). GetServerTime is behind HasGetServerTime (ACE clock fallback). -->
+    <RynthPluginMinEngineApi>90</RynthPluginMinEngineApi>
+    <RynthPluginDescription>A round radar that is also the map: monsters, players, doors and portals, dungeon floors, day/night and a gold arrow to coordinates you post.</RynthPluginDescription>
+    <!-- Publish straight to the plugin's launcher-registered home (mirrors RynthVision). -->
+    <PublishDir>C:\Games\RynthSuite\RynthRadar\</PublishDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\RynthCore\src\RynthCore.PluginCore\RynthCore.PluginCore.csproj" />
+    <ProjectReference Include="..\..\..\RynthCore\src\RynthCore.PluginSdk\RynthCore.PluginSdk.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- ImGui.NET bound to the engine's cimgui, and the engine's look (as RynthVision). -->
+    <Compile Include="..\Shared\ImGuiNativeBinding.cs" Link="Shared\ImGuiNativeBinding.cs" />
+    <Compile Include="..\Shared\SafeImGui.cs" Link="Shared\SafeImGui.cs" />
+    <Compile Include="..\Shared\RynthUi\RynthUi.cs" Link="Shared\RynthUi\RynthUi.cs" />
+    <Compile Include="..\Shared\RynthUi\RynthIcons.cs" Link="Shared\RynthUi\RynthIcons.cs" />
+    <!-- How a chat command answers: the shared reply queue and colours. -->
+    <Compile Include="..\Shared\CommandReply.cs" Link="Shared\CommandReply.cs" />
+    <!-- Where the game's .dat files are: the host says (API v103), as for RynthVision. -->
+    <Compile Include="..\Shared\ClientDataFolder.cs" Link="Shared\ClientDataFolder.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="ImGui.NET" Version="1.91.6.1" />
+    <TrimmerRootAssembly Include="ImGui.NET" />
+  </ItemGroup>
+
+  <!-- The engine has its own cimgui; never ship another (ImGuiNativeBinding binds the loaded one). -->
+  <Target Name="RemoveBundledImGuiNative" AfterTargets="Build;Publish">
+    <ItemGroup>
+      <_CimguiCopies Include="$(OutDir)**/cimgui.*;$(PublishDir)**/cimgui.*" />
+    </ItemGroup>
+    <Delete Files="@(_CimguiCopies)" />
+  </Target>
+
+</Project>

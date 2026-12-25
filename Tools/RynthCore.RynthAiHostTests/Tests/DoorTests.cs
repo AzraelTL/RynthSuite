@@ -30,12 +30,16 @@ internal static class DoorTests
 
     public static void Register(Runner r)
     {
+        r.Add("door: while following someone: only one shut right in front for a second, also when opened lately; none beside the way", WhileFollowing);
         r.Add("door: no use while the client is busy or another use is unanswered; it goes when they clear", WaitsForBusyAndAnswer);
         r.Add("door: a slow server walk (3.7 s to the answer) is waited out - one use, no retry, opened", SlowWalkOneUse);
         r.Add("door: no second use while the first is unanswered; a lost use is re-sent only after the answer limit", NoDoubleUse);
         r.Add("door: still closed after an answered use, no 'locked' from the server: used again, never picked", NotLockedWithoutServer);
         r.Add("door: the server says locked: a lockpick goes on it, then the door is opened again", LockedUsesLockpick);
         r.Add("door: locked and no lockpick: cooldown, and the door is skipped a while", LockedNoPick);
+        r.Add("door: the server says locked: carried keys go first, one at a time (a key that doesn't fit, 0x4B2, goes straight to the next), then the lockpick", LockedKeysThenLockpick);
+        r.Add("door: the server says locked: a key that fits is followed by an open, no lockpick; a lockpick is never tried as a key", LockedKeyFits);
+        r.Add("door: Auto-Unlock Doors off: no key and no lockpick on a locked door", LockedKeysNeedAutoUnlock);
         r.Add("door: nothing in portal space, nor just after it", NothingInPortalSpace);
         r.Add("door: a door that opens is released at once (no fixed waits)", OpensFast);
         r.Add("door: 'locked' from chat counts only as the server's line, not a player's", LockedChatLine);
@@ -83,7 +87,7 @@ internal static class DoorTests
         public long Now = 50_000_000;
         public readonly RynthCoreHost Host;
 
-        public Bot(bool lockpick = true)
+        public Bot(bool lockpick = true, Action? beforeCreate = null)
         {
             FakeHost.Reset();
             FakeHost.WeaponCalls = true;      // UseObject
@@ -100,6 +104,7 @@ internal static class DoorTests
             FakeHost.ObjectStates[Door] = Closed;
             FakeHost.Names[Pick] = "Plain Lockpick";
             FakeHost.Names[Kit] = "Treated Healing Kit";
+            beforeCreate?.Invoke();
             Host = FakeHost.Create(Player);
 
             ActionPacer.Reset();
@@ -116,6 +121,7 @@ internal static class DoorTests
 
             typeof(RynthPluginBase).GetMethod("Attach", Any)!.Invoke(P, new object[] { FakeHost.LastApi });
             var dash = (LegacyDashboardRenderer)RuntimeHelpers.GetUninitializedObject(typeof(LegacyDashboardRenderer));
+            typeof(LegacyDashboardRenderer).GetField("_profileLoaded", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(dash, true);   // a stand-in with its profile in memory
             typeof(LegacyDashboardRenderer).GetField("_settings", Any)!.SetValue(dash, S);
             Set("_dashboard", dash);
             Cache = new WorldObjectCache(Host);
@@ -126,6 +132,8 @@ internal static class DoorTests
             Cache.OnCreateObject(Door);
             _ = Cache[unchecked((int)Pick)];
             _ = Cache[unchecked((int)Kit)];
+            foreach (uint k in new[] { KeyA, KeyB, KeyC, PackPick })
+                if (FakeHost.Names.ContainsKey(k)) _ = Cache[unchecked((int)k)];
             Cache.Tick();
             if (lockpick)
                 S.ConsumableRules.Add(new ConsumableRule { Id = unchecked((int)Pick), Name = "Plain Lockpick", Type = "Lockpick" });
@@ -279,6 +287,98 @@ internal static class DoorTests
         Check.Eq(b.State, "None", "done");
     });
 
+    // ── Carried keys before lockpicks (2026-11-27; spotted by SilentKelpie, Forgejo rynth PR #12) ──
+
+    private const uint KeyA = 0x80000D13, KeyB = 0x80000D14, KeyC = 0x80000D15, PackPick = 0x80000D16;
+    private const uint TypeKey = 0x4000;   // AC ItemType.Key (lockpicks have it too)
+
+    /// <summary>Puts a key (or a key-typed lockpick) in the pack before the rig is made.</summary>
+    private static void Carry(uint id, string name, bool lockpickBit = false)
+    {
+        FakeHost.Names[id] = name;
+        FakeHost.ItemTypes[id] = TypeKey;
+        FakeHost.Containers[id] = Player;
+        if (lockpickBit) FakeHost.Bitfields[id] = 0x20000;   // BF_LOCKPICK
+    }
+
+    private static int KeyUses(uint key) => FakeHost.UsesOn.Count(u => u.Source == key && u.Target == Door);
+
+    /// <summary>Uses the door, and the server says it is locked.</summary>
+    private static void LockedAnswer(Bot b)
+    {
+        b.Run(1500, 100);
+        b.Say("The door is locked!");
+        b.Answer(open: false);
+        b.Run(300);
+    }
+
+    private static void LockedKeysThenLockpick() => With(() =>
+    {
+        var b = new Bot(lockpick: true, beforeCreate: () =>
+        {
+            Carry(KeyA, "Rusty Key");
+            Carry(KeyB, "Cave Door Key");
+        });
+        b.Tick();
+        b.Run(300);
+        Check.Eq(DoorUses(), 1, "first use");
+        LockedAnswer(b);
+        int first = KeyUses(KeyA) + KeyUses(KeyB);
+        Check.Eq(first, 1, "locked: one carried key goes on the door first");
+        Check.Eq(Picks(), 0, "...not the lockpick");
+        Check.Eq(DoorUses(), 1, "...and no open over it");
+
+        FakeHost.UseDone(0x4B2);   // KeyDoesntFitThisLock: nothing spent
+        b.Run(300);
+        Check.Eq(KeyUses(KeyA) + KeyUses(KeyB), 2, "didn't fit: the other key goes at once");
+        Check.True(KeyUses(KeyA) == 1 && KeyUses(KeyB) == 1, "each key once");
+        Check.Eq(DoorUses(), 1, "no open between keys that don't fit");
+
+        FakeHost.UseDone(0x4B2);
+        b.Run(300);
+        Check.Eq(Picks(), 1, "no key left: the lockpick");
+        Check.True(FakeHost.Logs.Any(l => l.Contains("doesn't fit")), "the keys that didn't fit are logged");
+        FakeHost.UseDone(0);
+        b.Run(300);
+        Check.Eq(DoorUses(), 2, "opened again after the lockpick");
+        Check.Eq(KeyUses(KeyA) + KeyUses(KeyB), 2, "no key tried twice");
+    });
+
+    private static void LockedKeyFits() => With(() =>
+    {
+        var b = new Bot(lockpick: true, beforeCreate: () =>
+        {
+            Carry(PackPick, "Reliable Lockpick", lockpickBit: true);   // key-typed, but a lockpick
+            Carry(KeyC, "Black Gate Key");
+        });
+        b.Tick();
+        b.Run(300);
+        LockedAnswer(b);
+        Check.Eq(KeyUses(KeyC), 1, "the key goes on the door");
+        Check.Eq(KeyUses(PackPick), 0, "a lockpick is never tried as a key");
+        FakeHost.UseDone(0);   // it fit
+        b.Run(300);
+        Check.Eq(DoorUses(), 2, "opened again after the key");
+        Check.Eq(Picks(), 0, "no lockpick");
+        b.Run(800);
+        b.Answer(open: true);
+        b.Now += 50;
+        Check.False(b.Tick(), "opened: nav released");
+        Check.Eq(b.State, "None", "done");
+    });
+
+    private static void LockedKeysNeedAutoUnlock() => With(() =>
+    {
+        var b = new Bot(lockpick: true, beforeCreate: () => Carry(KeyA, "Rusty Key"));
+        b.S.AutoUnlockDoors = false;
+        b.Tick();
+        b.Run(300);
+        LockedAnswer(b);
+        Check.Eq(KeyUses(KeyA), 0, "no key");
+        Check.Eq(Picks(), 0, "no lockpick");
+        Check.Eq(b.State, "Cooldown", "cooldown");
+    });
+
     private static void LockedNoPick() => With(() =>
     {
         var b = new Bot(lockpick: false);
@@ -327,6 +427,47 @@ internal static class DoorTests
         b.Now += 50;
         Check.False(b.Tick(), "released the tick it reads open");
         Check.Eq(b.State, "None", "done without waiting for anything else");
+    });
+
+    // ── Following someone (2026-12-20) ──────────────────────────────────────────
+
+    private static void WhileFollowing() => With(() =>
+    {
+        Bot Follower(float east, float north)
+        {
+            FakeHost.HeadingDeg = 0; var b = new Bot();
+            b.S.FollowMode = true; b.S.FollowTargetId = 0x50000077;
+            MoveDoor(Door, east, north);
+            return b;
+        }
+
+        // The leader is at the door too: theirs opens it, ours on top would shut it again.
+        var a = Follower(0f, 2f);
+        a.Run(700);
+        Check.Eq(Uses(Door), 0, "a shut door in front: left to the leader at first");
+        FakeHost.ObjectStates[Door] = Closed | Ethereal;
+        a.Run(3000);
+        Check.Eq(Uses(Door), 0, "they opened it: never touched");
+
+        // It shuts itself in the follower's face.
+        FakeHost.ObjectStates[Door] = Closed;
+        a.Run(800);
+        Check.Eq(Uses(Door), 0, "shut again: a second's patience");
+        a.Run(700);
+        Check.Eq(Uses(Door), 1, "then opened");
+        a.Answer(open: true);   // the server answers the use
+        FakeHost.ObjectStates[Door] = Closed | Ethereal;
+        a.Run(500);
+        FakeHost.ObjectStates[Door] = Closed;
+        a.Run(2500);
+        Check.Eq(Uses(Door), 2, "shut once more within the minute: opened again, not skipped as opened lately");
+
+        var side = Follower(2f, 0f);
+        side.Run(4000);
+        Check.Eq(Uses(Door), 0, "a door beside the way: none of the follower's business");
+        var ahead = Follower(0f, 4.5f);
+        ahead.Run(4000);
+        Check.Eq(Uses(Door), 0, "nor one 4.5 yd ahead, not reached yet");
     });
 
     // ── Only Doors On My Path (OpenDoorsOnPathOnly) ──────────────────────────────

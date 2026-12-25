@@ -1,0 +1,89 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    RynthNav Route Editor: load an outdoor landblock (or a 3x3 area) or a dungeon straight from the
+    AC dats and draw a nav route on its floor plan by hand. Saves uTank2 NAV 1.2 (.nav) files, the
+    format RynthAi runs from RynthAi\NavProfiles, with RynthAi's own NavRouteParser.
+
+    Reads (never writes): client_cell_1.dat + client_portal.dat, RynthCore\NavData\locations.json
+    (place and dungeon names), RynthCore\NavData\nav_LLLL.tile / dun_LLLL.tile (RynthNav's baked
+    walkable ground, shown as an overlay and used by Auto-path).
+    Writes: only the .nav file you save (and <name>.nav.bak of the file it replaces), plus its own
+    settings in %LOCALAPPDATA%\RynthNav.RouteEditor\settings.json.
+
+    The installer and the website download pass -p:AtlasFile=<NavData\locations.json>, which builds
+    the place list in, so searching by name works with no Rynth install.
+
+    Run:        RynthNav.RouteEditor.exe [file.nav]
+    Self test:  RynthNav.RouteEditor.exe /selftest   (dats + data checks, no window; exit 0 = pass)
+    Render:     RynthNav.RouteEditor.exe /render "Rithwic Crypt" out.png [/nav file.nav] [/level n]
+    (each option also takes two leading dashes)
+  -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>RynthNav.RouteEditor</AssemblyName>
+    <Version>0.1.0</Version>
+    <RootNamespace>RynthNav.RouteEditor</RootNamespace>
+    <AvaloniaUseCompiledBindingsByDefault>false</AvaloniaUseCompiledBindingsByDefault>
+    <UseWpf>false</UseWpf>
+    <UseWindowsForms>false</UseWindowsForms>
+    <!-- Linked files from other projects keep their own warnings. -->
+    <NoWarn>$(NoWarn);CS8600;CS8601;CS8602;CS8603;CS8604;CS8618;CS8625</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="11.2.3" />
+    <PackageReference Include="Avalonia.Desktop" Version="11.2.3" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.2.3" />
+    <PackageReference Include="DotRecast.Core" Version="2026.1.3" />
+    <PackageReference Include="DotRecast.Detour" Version="2026.1.3" />
+  </ItemGroup>
+
+  <!-- The Atlas built in, for a copy with no RynthCore\NavData beside it (the file on disk wins). -->
+  <ItemGroup Condition="'$(AtlasFile)' != ''">
+    <EmbeddedResource Include="$(AtlasFile)" LogicalName="locations.json" WithCulture="false" />
+  </ItemGroup>
+  <Target Name="RequireAtlasFile" BeforeTargets="PrepareForBuild" Condition="'$(AtlasFile)' != '' And !Exists('$(AtlasFile)')">
+    <Error Text="AtlasFile not found: $(AtlasFile)" />
+  </Target>
+
+  <ItemGroup>
+    <!-- DatDatabase (read-only dat reader), LandblockData, TerrainSampler -->
+    <ProjectReference Include="..\..\Shared\RynthCore.TerrainData\RynthCore.TerrainData.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- EnvCells (floors, walls, doorways, static objects) and model collision shapes, as TownNet reads them. -->
+    <Compile Include="..\RynthNav.TownNet\CellDat.cs" Link="Linked\CellDat.cs" />
+    <Compile Include="..\RynthNav.TownNet\Models.cs" Link="Linked\Models.cs" />
+    <Compile Include="..\RynthNav.TownNet\Geometry.cs" Link="Linked\Geometry.cs" />
+    <!-- The .nav reader/writer RynthAi itself uses. -->
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\LegacyUi\NavRouteParser.cs" Link="Linked\NavRouteParser.cs" />
+    <!-- A dungeon's baked navmesh file (dun_LLLL.tile). -->
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthNav\DungeonTileFile.cs" Link="Linked\DungeonTileFile.cs" />
+    <!-- The Dungeon Patrol as RynthAi builds it (PatrolBuilder.cs): the pathfinder, its dat geometry
+         and the doorway list its saved routes keep beside them. -->
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Raycasting\BoundingVolume.cs" Link="Linked\Patrol\BoundingVolume.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Raycasting\DungeonLOS.cs" Link="Linked\Patrol\DungeonLOS.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Raycasting\GeometryLoader.cs" Link="Linked\Patrol\GeometryLoader.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Raycasting\LandblockStructs.cs" Link="Linked\Patrol\LandblockStructs.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\Raycasting\ScatterSystem.cs" Link="Linked\Patrol\ScatterSystem.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\DungeonPathfinder*.cs" Link="Linked\Patrol\%(Filename).cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\DungeonGeometry.cs" Link="Linked\Patrol\DungeonGeometry.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\DungeonFloorMap.cs" Link="Linked\Patrol\DungeonFloorMap.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\DungeonPatrolOptions.cs" Link="Linked\Patrol\DungeonPatrolOptions.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\DungeonHazardSurfaces.cs" Link="Linked\Patrol\DungeonHazardSurfaces.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\DungeonHazardStore.cs" Link="Linked\Patrol\DungeonHazardStore.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\DunRouteSidecar.cs" Link="Linked\Patrol\DunRouteSidecar.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\PlacedSolid*.cs" Link="Linked\Patrol\%(Filename).cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\BuildingMap*.cs" Link="Linked\Patrol\%(Filename).cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthAi\OutdoorHunt*.cs" Link="Linked\Patrol\%(Filename).cs" />
+    <!-- Install-folder resolver (env, HKCU, HKLM, default C:\Games). Read only. -->
+    <Compile Include="..\..\Plugins\Shared\RynthInstallPaths.cs" Link="Linked\RynthInstallPaths.cs" />
+  </ItemGroup>
+
+</Project>

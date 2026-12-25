@@ -34,11 +34,42 @@ internal static class MetaSchedulerTests
         r.Add("metamgr: a /myquests typed seconds after our poll's echo shows", PlayerQueryRightAfterEcho);
         r.Add("metamgr: server has /myquests off: polling stops", ServerDisabled);
         r.Add("metamgr: settings file and panel snapshot are valid JSON", ConfigAndSnapshotJson);
+        r.Add("quest tracker (R-20261219-233500-58b4): a quiet refresh's /myquests reply is kept out of chat; a plain one shows", QuietRefreshEaten);
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────────
 
     /// <summary>A /myquests line exactly as ACE builds it (PlayerCommands.HandleQuests).</summary>
+    private static void QuietRefreshEaten()
+    {
+        const System.Reflection.BindingFlags Any = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+        RynthCore.RynthAiHostTests.Fakes.FakeHost.Reset();
+        RynthCore.RynthAiHostTests.Fakes.FakeHost.Create();
+        var p = new RynthAiPlugin();
+        typeof(RynthCore.PluginCore.RynthPluginBase).GetMethod("Attach", Any)!.Invoke(p, new object[] { RynthCore.RynthAiHostTests.Fakes.FakeHost.LastApi });
+        var host = (RynthCore.PluginSdk.RynthCoreHost)typeof(RynthCore.PluginCore.RynthPluginBase).GetProperty("Host", Any)!.GetValue(p)!;
+        var qt = new QuestTracker(host);
+        typeof(RynthAiPlugin).GetField("_questTracker", Any)!.SetValue(p, qt);
+        string line = Line("BlightLordLairWait1008", 3, 1759190400, "Blight Lord Lair", -1, 72000);
+
+        qt.Refresh(quiet: true);
+        int eat = 0;
+        p.OnChatWindowText(line, 0, ref eat);
+        Check.Eq(eat, 1, "a quiet refresh (login, a meta's refreshquests[]): the reply is eaten");
+        Check.True(qt.TryGetFlag("blightlordlairwait1008", out _), "and still read into the flags");
+
+        typeof(QuestTracker).GetMethod("Finish", Any)!.Invoke(qt, new object[] { "test", true });
+        qt.Refresh(quiet: false);
+        eat = 0;
+        p.OnChatWindowText(line, 0, ref eat);
+        Check.Eq(eat, 0, "a plain refresh (/ra refreshquests): the reply shows");
+
+        typeof(QuestTracker).GetMethod("Finish", Any)!.Invoke(qt, new object[] { "test", true });
+        eat = 0;
+        p.OnChatWindowText(line, 0, ref eat);
+        Check.Eq(eat, 0, "no refresh of ours: a /myquests line shows");
+    }
+
     private static string Line(string name, int solves, long lastUnix, string message, int maxSolves, long minDelta)
         => $"{name.ToLower()} - {solves} solves ({lastUnix})" + $"\"{message}\" {maxSolves} {minDelta}";
 
@@ -104,6 +135,12 @@ internal static class MetaSchedulerTests
         Check.Eq(MyQuestsParser.Parse("stipendtimer_monthly - 12 solves (1759276800)\"Monthly Stipend\" -1 2592000", out e),
             MyQuestsLineKind.Quest, "underscores in the name");
         Check.Eq(e.Name, "stipendtimer_monthly", "underscored name");
+
+        // A space between the timestamp and the message (some servers send it so).
+        Check.Eq(MyQuestsParser.Parse("stipendtimer_monthly - 12 solves (1759276800) \"Monthly Stipend\" -1 2592000", out e),
+            MyQuestsLineKind.Quest, "a space after the timestamp");
+        Check.Eq(e.Message, "Monthly Stipend", "message after the space");
+        Check.Eq(e.MinDeltaSeconds, 2592000L, "delta after the space");
 
         // The message may hold quotes and the line may carry the client's trailing newline.
         Check.Eq(MyQuestsParser.Parse("taskmoarsmenartifactswait - 1 solves (1759000000)\"Bring \"artifacts\" to Kanji\" -1 72000\n", out e),

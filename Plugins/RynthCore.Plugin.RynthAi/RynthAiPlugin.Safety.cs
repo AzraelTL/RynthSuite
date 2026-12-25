@@ -12,6 +12,8 @@ namespace RynthCore.Plugin.RynthAi;
 public sealed partial class RynthAiPlugin
 {
     private bool _deathSeen;
+    // Leave Game On Death: armed at the death edge (the macro was running), done at the respawn edge.
+    private bool _logOutOnRespawn;
     private readonly Queue<long> _noComponentFails = new();
     private long _packFullCheckedAt;
     private bool _packFull;
@@ -32,9 +34,10 @@ public sealed partial class RynthAiPlugin
             try { RecordDeathSpot(); }   // where the corpse will be (RynthAiPlugin.OwnCorpse.cs)
             catch (Exception ex) { Log($"[RynthAi] Death spot not recorded: {ex.Message}"); }
             ArmDeathRecall(s);           // before Stop Macro On Death: it reads whether the macro ran
+            _logOutOnRespawn = s.LeaveGameOnDeath is 1 or 2 && s.IsMacroRunning;   // the same: before the stop below
             if (s.StopMacroOnDeath && s.IsMacroRunning)
             {
-                HandleMacroRunCommand("stop", Array.Empty<string>());
+                HandleMacroRunCommand("stop", Array.Empty<string>(), "Stop Macro On Death");
                 ChatLine("[RynthAi] You died — macro stopped (Stop Macro On Death is on).");
             }
         }
@@ -44,8 +47,37 @@ public sealed partial class RynthAiPlugin
         }
     }
 
+    /// <summary>
+    /// The respawn edge with Leave Game On Death armed (R-20261202-160920-52c7): the macro stops, then the
+    /// client logs out (1: /rc logout, as /mt logout) or the game closes (2: /rc quit, as /mt quit). After the
+    /// respawn, not at the death: AC is in portal space to the lifestone until then. True when it left (or tried).
+    /// </summary>
+    private bool LogOutAfterDeath()
+    {
+        if (!_logOutOnRespawn) return false;
+        _logOutOnRespawn = false;
+        var s = _dashboard?.Settings;
+        if (s == null || s.LeaveGameOnDeath is not (1 or 2)) return false;
+        bool exit = s.LeaveGameOnDeath == 2;
+        _deathRecallArmed = false;
+        if (s.IsMacroRunning) HandleMacroRunCommand("stop", Array.Empty<string>(), "Leave Game On Death");
+        if (!Host.HasInvokeChatParser)
+        {
+            ChatLine($"[RynthAi] Leave Game On Death: this RynthCore can't {(exit ? "close the game" : "log out")} for you - macro stopped instead.");
+            return true;
+        }
+        ChatLine(exit ? "[RynthAi] You died - closing the game (Leave Game On Death: exit the game)."
+                      : "[RynthAi] You died - logging out (Leave Game On Death: log out).");
+        Log($"[RynthAi] Leave Game On Death: {(exit ? "/rc quit" : "/rc logout")} after the respawn.");
+        Host.InvokeChatParser(exit ? "/rc quit" : "/rc logout");   // AC has no /logout: the server answered "unknown command"
+        return true;
+    }
+
     private long _deathHoldUntil;
     private bool _deathHolding;
+    // When the character was last seen dead (TickCount64; 0 = not this session). The Dungeon Patrol
+    // doesn't follow the character into a dungeon it was sent to by a death (TickDunPatrolHazardReroute).
+    private long _lastDeathAt;
     private const long DeathSettleMs = 5_000;
 
     /// <summary>
@@ -78,7 +110,9 @@ public sealed partial class RynthAiPlugin
         if (portaling && !_wasPortalingForPacer)
         {
             RynthCore.Plugin.Shared.ActionPacer.Forget("portal space");
+            RynthCore.Plugin.Shared.ActionPacer.ForgetLootJump();   // out of the air: the teleport moved the character
             _buffManager?.ForgetPendingWield("portal space");
+            _petManager?.OnPortal();   // a pet never follows through a portal
         }
         _wasPortalingForPacer = portaling;
     }
@@ -91,7 +125,9 @@ public sealed partial class RynthAiPlugin
                     && maxHp > 0 && hp == 0;
         if (dead)
         {
+            if (_deathHoldUntil != long.MaxValue) _combatManager?.NotePlayerDeath();   // once per death: the off hand it goes back to
             _deathHoldUntil = long.MaxValue;
+            _lastDeathAt = now;
             _metaManager?.OnPlayerDeath();   // the meta's Death condition sees it after the hold
         }
         else if (_deathHoldUntil == long.MaxValue)
@@ -111,12 +147,18 @@ public sealed partial class RynthAiPlugin
                 _combatManager?.ReleaseHeldTurn();
                 _navigationEngine?.Stop();
                 RynthCore.Plugin.Shared.ActionPacer.Forget("death");   // the server dropped whatever was open
+                RynthCore.Plugin.Shared.ActionPacer.ForgetLootJump();     // no landing to wait for after a death
                 _buffManager?.CancelPendingRecall("death");                // no /lifestone or macro restart after the respawn
                 _buffManager?.ForgetPendingWield("death");                 // a swap the death cut short is not a failed swap
+                _petManager?.OnPlayerDeath();                              // the pet out is left behind with the corpse
+                // From the lifestone it would walk all the way back to where it started: off, or with Keep
+                // Hunting After Death paused until the character is back up (RynthAiPlugin.AfterDeath.cs).
+                PauseHuntForDeath();
             }
             else
             {
                 Log("[RynthAi] Respawned — resuming.");
+                if (LogOutAfterDeath()) return hold;   // Leave Game On Death: no recall, no corpse trip
                 try
                 {
                     // Recall On Death first; the corpse trip then starts from where it lands (EndDeathRecall).
@@ -142,7 +184,7 @@ public sealed partial class RynthAiPlugin
         if (_noComponentFails.Count < NoComponentFailsToStop) return;
 
         _noComponentFails.Clear();
-        HandleMacroRunCommand("stop", Array.Empty<string>());
+        HandleMacroRunCommand("stop", Array.Empty<string>(), "Stop Macro On No Components");
         ChatLine("[RynthAi] Out of spell components — macro stopped (Stop Macro On No Components is on).");
     }
 
@@ -168,7 +210,7 @@ public sealed partial class RynthAiPlugin
             var s = _dashboard?.Settings;
             if (s != null && s.StopMacroWhenPackFull && s.IsMacroRunning)
             {
-                HandleMacroRunCommand("stop", Array.Empty<string>());
+                HandleMacroRunCommand("stop", Array.Empty<string>(), "Stop Macro When Pack Full");
                 ChatLine("[RynthAi] Your packs are full — macro stopped (Stop Macro When Pack Full is on).");
             }
             else

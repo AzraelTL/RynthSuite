@@ -151,6 +151,10 @@ internal static class DataWriteGuard
     private const int HrCloudProviderNotRunning = unchecked((int)0x8007016A);
     private const int HrCloudNotInSync = unchecked((int)0x80070185);
     private const int HrUserMappedFile = unchecked((int)0x800704C8);
+    // File.Replace's own three for a file it can't move out of the way or into place: open in another program.
+    private const int HrUnableToRemoveReplaced = unchecked((int)0x80070497);
+    private const int HrUnableToMoveReplacement = unchecked((int)0x80070498);
+    private const int HrUnableToMoveReplacement2 = unchecked((int)0x80070499);
 
     /// <summary>What kind of failure <paramref name="ex"/> is, for a write of <paramref name="path"/>.</summary>
     public static WriteFailureKind Classify(Exception ex, string? path)
@@ -167,6 +171,9 @@ internal static class DataWriteGuard
                     case HrSharingViolation:
                     case HrLockViolation:
                     case HrUserMappedFile:
+                    case HrUnableToRemoveReplaced:
+                    case HrUnableToMoveReplacement:
+                    case HrUnableToMoveReplacement2:
                         return WriteFailureKind.InUse;
                     case HrDiskFull:
                     case HrHandleDiskFull:

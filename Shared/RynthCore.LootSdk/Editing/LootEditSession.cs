@@ -105,7 +105,9 @@ public sealed class LootEditSession
             _bom = bom;
             _crlf = text.Contains("\r\n", StringComparison.Ordinal);
             _finalNewline = finalNewline;
-            return Ok(reason.Length == 0 ? $"Opened {FileName(path)} ({RuleCount} rules)." : $"Opened {FileName(path)} ({RuleCount} rules), read-only.");
+            string opened = reason.Length == 0 ? $"Opened {FileName(path)} ({RuleCount} rules)." : $"Opened {FileName(path)} ({RuleCount} rules), read-only.";
+            foreach (string hint in LootRuleText.ProfileHints(profile.Rules)) opened += " " + hint;
+            return Ok(opened);
         }
         catch (Exception ex)
         {
@@ -286,7 +288,9 @@ public sealed class LootEditSession
                 if (cmd.Rule == null) { Fail("No rule in the update."); return Outcome.Refused; }
                 string? error = ApplyRule(rule, cmd.Rule);
                 if (error != null) { Fail(error); return Outcome.Refused; }
-                return Changed($"Updated \"{rule.Name}\" (not saved yet).", cmd.Index);
+                string updated = $"Updated \"{rule.Name}\" (not saved yet).";
+                foreach (string hint in LootRuleText.Hints(rule)) updated += " " + hint;
+                return Changed(updated, cmd.Index);
             }
         }
         Fail($"Unknown loot edit command '{cmd.Op}'.");
@@ -305,7 +309,7 @@ public sealed class LootEditSession
         var copy = new VTankLootRule
         {
             Name = src.Name, CustomExpression = src.CustomExpression, Priority = src.Priority,
-            Action = src.Action, KeepCount = src.KeepCount,
+            Action = src.Action, KeepCount = src.KeepCount, PerDayHours = src.PerDayHours,
         };
         foreach (VTankLootCondition c in src.Conditions)
             copy.Conditions.Add(new VTankLootCondition(c.NodeType, c.LengthCode, c.DataLines));
@@ -368,6 +372,8 @@ public sealed class LootEditSession
         rule.Name = name;
         rule.Action = action;
         rule.KeepCount = action == VTankLootAction.KeepUpTo ? dto.KeepCount : null;
+        // Keep # per day: an engine without the option sends no PerDayHours, which keeps the rule's.
+        rule.PerDayHours = action == VTankLootAction.KeepUpTo ? LootPerDay.Clamp(dto.PerDayHours ?? rule.PerDayHours) : 0;
         rule.Priority = dto.Priority;
         if (rule.CustomExpression != null || _utl!.FileVersion >= 1)
             rule.CustomExpression = OneLine(dto.CustomExpression ?? string.Empty);
@@ -660,6 +666,7 @@ public sealed class LootEditSession
                 {
                     Name = r.Name, Enabled = r.Enabled, Action = (int)r.Action, KeepCount = r.KeepCount ?? 0,
                     Summary = LootRuleText.Summary(r), Conditions = CountConditions(r),
+                    PerDayHours = r.Action == VTankLootAction.KeepUpTo ? r.PerDayHours : 0,
                 });
         }
         else if (_json != null)
@@ -670,6 +677,7 @@ public sealed class LootEditSession
                     Name = r.Name, Enabled = r.Enabled, Action = (int)JsonAction(r.Action), KeepCount = r.KeepCount,
                     Summary = r.Conditions.Count == 0 ? "Matches every item" : string.Join(" AND ", r.Conditions),
                     Conditions = r.Conditions.Count,
+                    PerDayHours = r.Action == LootAction.KeepUpTo ? LootPerDay.Clamp(r.PerDayHours) : 0,
                 });
         }
         return s;
@@ -693,6 +701,7 @@ public sealed class LootEditSession
             {
                 Index = index, Name = r.Name, Enabled = r.Enabled, Action = (int)r.Action, KeepCount = r.KeepCount ?? 0,
                 Priority = r.Priority, CustomExpression = r.CustomExpression,
+                PerDayHours = r.Action == VTankLootAction.KeepUpTo ? r.PerDayHours : 0,
             };
             foreach (VTankLootCondition c in r.Conditions)
                 dto.Conditions.Add(new LootEditCondition { NodeType = c.NodeType, LengthCode = c.LengthCode, Lines = new List<string>(c.DataLines) });
@@ -704,6 +713,7 @@ public sealed class LootEditSession
             var dto = new LootEditRule
             {
                 Index = index, Name = r.Name, Enabled = r.Enabled, Action = (int)JsonAction(r.Action), KeepCount = r.KeepCount,
+                PerDayHours = r.Action == LootAction.KeepUpTo ? LootPerDay.Clamp(r.PerDayHours) : 0,
             };
             foreach (LootCondition c in r.Conditions)
                 dto.Conditions.Add(new LootEditCondition { NodeType = -1, Lines = new List<string> { c.ToString() ?? string.Empty } });
@@ -756,6 +766,9 @@ public sealed class LootEditSession
         SetMessage(message, ok: false);
         return false;
     }
+
+    /// <summary>Shows <paramref name="message"/> in the editor's message line (a command the bridge handles itself).</summary>
+    public void Say(string message, bool ok) => SetMessage(message, ok);
 
     private void SetMessage(string message, bool ok)
     {

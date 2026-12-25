@@ -26,6 +26,8 @@ internal static class ManaStoneChoiceTests
         r.Add("mana charges: used up, the next charge of that name is found (retail: each use destroys one)", NextChargeFoundByName);
         r.Add("mana charges: never taken for the empty stone to drain loot into", ChargeIsNeverEmptyStone);
         r.Add("mana charges: refill gear even when ManaStone rules name only other stones", ChargesIgnoreStoneRules);
+        r.Add("mana stones (Drakkon 10-23): a mana kit typed ManaStone in Items is no stone rule: the ordinary stones still refill gear", KitIsNoStoneRule);
+        r.Add("mana tapping (Drakkon 10-24): mana kits are no empty stones: nothing looted for them; the item goes into the real stone", KitsAreNoEmptyStones);
         r.Add("mana stones: the server's 'low on Mana' refills gear whose read is stale-high", ServerLowRefills);
         r.Add("mana stones: worn gear is identified again, so a stale-high read follows the gear", GearReadRefreshed);
         r.Add("mana stones: worn means worn per the tracker - a packed item with a stale wield record takes no appraisals, gear it says is worn gets refilled", WornPerTracker);
@@ -36,10 +38,94 @@ internal static class ManaStoneChoiceTests
         r.Add("mana tapping: a drain that never completes keeps the item's place, tries the next stone, then gives up", FailedDrainKeepsPlace);
         r.Add("mana tapping: only a stone in the client's pack is used or counted (not one on a corpse, not a stale id)", StoneMustBeInPack);
         r.Add("mana tapping: a stone that failed two drains stays parked though it reads empty", FailedStoneStaysParked);
+        r.Add("mana tapping: in a fight the drain waits (holding no loot, taking no second item); after it, the drain goes", DrainWaitsForFight);
+        r.Add("mana stones: in a fight, worn gear that runs low is still refilled (armor without mana drops its spells)", RefillInFight);
+        r.Add("eternal charge: tapping is ignored while it is in the pack, and applies again when it leaves", EternalIgnoresTapping);
+        r.Add("eternal charge: a use with no answer is tried again in 20 s, not 5 minutes", EternalRetriesSoon);
+        r.Add("eternal charge (11-30): one only the pack walk has (not in the cache yet) refills worn gear, tapping on or off", EternalOnlyInPackWalk);
+        r.Add("mana tap with macro off (on by default): the macro stopped, stones still refill gear and drain tap loot", TapWithMacroOff);
+        r.Add("mana tap with macro off, unticked: nothing while the macro is stopped; it starts with the macro", NoTapWithMacroOffUnticked);
+    }
+
+    // 2026-11-19: mana tapping ran only while the macro ran. "Mana tap with macro off" (on by default) lets it
+    // work while you play by hand too; mana tapping itself is on by default for a new character.
+    private static void TapWithMacroOff()
+    {
+        var fresh = new LegacyUiSettings();
+        Check.True(fresh.ManaTapMacroOff, "Mana tap with macro off is on by default");
+        Check.True(fresh.EnableManaTapping, "and so is mana tapping");
+
+        using var refill = new Rig(tapping: true, new (uint, int?)[] { (StoneA, 3000) });   // the mace reads 0 of 5000
+        refill.S.IsMacroRunning = false;
+        refill.Run(1000);
+        Check.Eq(refill.OnPlayer.Count, 1, "macro off: the charged stone refills the worn mace");
+
+        using var drain = new Rig(tapping: true, new (uint, int?)[] { (StoneA, null) }, ringToDrain: true, maceMana: 5000);
+        drain.S.IsMacroRunning = false;
+        drain.Run(1000);
+        Check.Eq(drain.OnRing.Count, 1, "macro off: the ring looted for tapping is drained into the empty stone");
+    }
+
+    private static void NoTapWithMacroOffUnticked()
+    {
+        using var rig = new Rig(tapping: true, new (uint, int?)[] { (StoneA, 3000) });
+        rig.S.ManaTapMacroOff = false;
+        rig.S.IsMacroRunning = false;
+        rig.Run(3000);
+        Check.Eq(rig.OnPlayer.Count, 0, "unticked, macro off: no stone used");
+        rig.S.IsMacroRunning = true;
+        rig.Run(1000);
+        Check.Eq(rig.OnPlayer.Count, 1, "the macro starts: the stone goes on the player");
     }
 
     private const uint ChargeA = 0x80400031, ChargeB = 0x80400032, ChargeC = 0x80400033;
     private const string ManaCharge = "Great Mana Charge";
+    private const string EternalCharge = "Eternal Mana Charge";
+
+    private static void EternalIgnoresTapping()
+    {
+        using var rig = new Rig(tapping: true, new (uint, int?)[] { (StoneA, null), (ChargeA, null) }, ringToDrain: true, maceMana: 5000, contents: true,
+            before: _ => FakeHost.Names[ChargeA] = EternalCharge);
+        rig.Run(3000);
+        Check.True(rig.M.HasEternalChargeCached(), "the charge is seen");
+        Check.Eq(rig.OnRing.Count, 0, "no drain, with an empty stone and an item waiting");
+        Check.Eq(rig.M.FreeEmptyStoneSlots(), 0, "nothing looted to tap");
+        Check.False(rig.M.HoldsLootForDrain(), "the looter isn't held");
+        Check.True(rig.S.EnableManaTapping, "the setting itself is left alone");
+
+        rig.Destroy(ChargeA);
+        // The pack walk keeps its answer for a real second, and this test's clock runs faster than that.
+        System.Threading.Thread.Sleep(1100);
+        rig.Run(3000);
+        Check.False(rig.M.HasEternalChargeCached(), "the charge is gone");
+        Check.Eq(rig.OnRing.Count, 1, "tapping applies again: the item is drained");
+    }
+
+    // 11-30: gear at 30-46% for an hour with "eternal=True needs=True" and "no charged stone is known":
+    // the Eternal Mana Charge was in the client's pack lists but not in the cache, and the stone search
+    // read the cache alone.
+    private static void EternalOnlyInPackWalk()
+    {
+        foreach (bool tapping in new[] { true, false })
+        {
+            using var rig = new Rig(tapping, new (uint, int?)[] { (ChargeA, null) }, stoneName: EternalCharge, maceMana: 0, contents: true,
+                before: ids => ids.Remove(ChargeA));
+            Check.False(rig.C.AllKnownObjects().Any(o => o.Id == unchecked((int)ChargeA)), "the cache doesn't know the charge");
+            rig.Run(1000);
+            Check.Eq(rig.OnPlayer.Count, 1, $"tapping {(tapping ? "on" : "off")}: the charge goes on the gear");
+        }
+    }
+
+    private static void EternalRetriesSoon()
+    {
+        using var rig = new Rig(tapping: false, new (uint, int?)[] { (ChargeA, null) }, stoneName: EternalCharge, maceMana: 0);
+        rig.Run(1000);
+        Check.Eq(rig.OnPlayer.Count, 1, "the charge goes on the gear");
+        rig.Run(9000);     // no answer: the action times out at 8 s
+        Check.Eq(rig.OnPlayer.Count, 1, "parked after the timeout");
+        rig.Run(21_000);
+        Check.Eq(rig.OnPlayer.Count, 2, "tried again within 20 s of the timeout");
+    }
     private const string NeedMore = "The Mana Stone gives 1,000 points of mana to the following items: Khanda-handled Mace.\nYou need 2,000 more mana to fully charge your items.";
 
     // 2026-10-11 report: armor ran dry overnight with Mana Charges in the pack. The prime suspect
@@ -120,6 +206,39 @@ internal static class ManaStoneChoiceTests
         Check.False(m.IsRefillStone(W("Major Mana Stone")), "an unnamed stone still doesn't");
         s.EnableManaTapping = false;
         Check.True(m.IsRefillStone(W("Tiny Mana Charge")), "tapping off too");
+    }
+
+    // Drakkon 10-23: "Greater Mana Kit" (a kit for his own mana) was in Items typed ManaStone. As the only stone
+    // rule it switched the ordinary stones off: his Greater and Major Mana Stones were never used, his shirt ran
+    // dry, and RynthAi tried to drain his necklace into the kit ("Cannot use the Greater Mana Kit with the Necklace").
+    private static void KitIsNoStoneRule()
+    {
+        FakeHost.Reset();
+        var host = FakeHost.Create();
+        var cache = new WorldObjectCache(host);
+        var s = new LegacyUiSettings { EnableManaTapping = true };
+        s.ConsumableRules.Add(new ConsumableRule { Name = "Greater Mana Kit", Type = "ManaStone" });
+        var m = new ManaStoneManager(host, s, cache);
+        WorldObject W(string name, AcObjectClass cls = AcObjectClass.ManaStone) => new(0x60001000, name, cls);
+        Check.True(m.IsManaStone(W("Greater Mana Stone")) && m.IsManaStone(W("Major Mana Stone")), "the ordinary stones count again");
+        Check.True(m.IsRefillStone(W("Major Mana Stone")), "and refill worn gear");
+        Check.False(m.IsManaStone(W("Greater Mana Kit", AcObjectClass.HealingKit)), "the kit is no stone (nothing drained into it)");
+        Check.True(FakeHost.Logs.Count(l => l.Contains("'Greater Mana Kit' is in Items as a mana stone but is a kit")) == 1, "said once");
+        s.EnableManaTapping = false;
+        Check.True(m.IsRefillStone(W("Greater Mana Stone")), "tapping off: still refills gear");
+
+        // A real stone named in Items still means "only the named ones".
+        s.EnableManaTapping = true;
+        s.ConsumableRules.Add(new ConsumableRule { Name = "Major Mana Stone", Type = "ManaStone" });
+        Check.True(m.IsManaStone(W("Major Mana Stone")), "the named stone");
+        Check.False(m.IsManaStone(W("Greater Mana Stone")), "not the unnamed one");
+
+        // Adding one to Items types it ManaKit now, and a kit in the pack is no healing kit.
+        var detect = typeof(LegacyWeaponsUi).GetMethod("DetectConsumableType", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        Check.Eq((string)detect.Invoke(null, new object[] { W("Greater Mana Kit", AcObjectClass.HealingKit) })!, "ManaKit", "Items types a mana kit ManaKit");
+        Check.Eq((string)detect.Invoke(null, new object[] { W("Greater Mana Stone") })!, "ManaStone", "and a stone ManaStone");
+        Check.Eq(LegacyWeaponsUi.PackConsumableType(W("Greater Mana Kit", AcObjectClass.HealingKit)), "ManaKit", "a mana kit in the pack is not a healing kit");
+        Check.Eq(LegacyWeaponsUi.PackConsumableType(W("Treated Healing Kit", AcObjectClass.HealingKit)), "HealthKit", "a healing kit still is");
     }
 
     private static void ServerLowRefills()
@@ -355,6 +474,59 @@ internal static class ManaStoneChoiceTests
     // 2026-10-15: the pack filled with items looted to tap. A drain that never completed shelved
     // its item for 5 minutes and the item stopped counting against the empty stones, so the looter
     // took another in its place; and the looter went on opening corpses over the drain.
+    // Structural audit 2026-10-21, finding 3: a drain is optional work, and each UseObjectOn went out
+    // between melee swings (only the busy count gated it). It waits for the fight now.
+    private static void DrainWaitsForFight()
+    {
+        using var rig = new Rig(tapping: true, new (uint, int?)[] { (StoneA, null) }, ringToDrain: true, maceMana: 5000);
+        bool fight = true;
+        rig.M.FightIsOn = () => fight;
+        rig.Run(3000);
+        Check.Eq(rig.OnRing.Count, 0, "a fight is on: no drain");
+        Check.False(rig.M.HoldsLootForDrain(), "the waiting drain doesn't hold the looter");
+        Check.Eq(rig.M.FreeEmptyStoneSlots(), 0, "and no second item is looted to tap meanwhile");
+        Check.Eq(FakeHost.Logs.Count(l => l.Contains("ManaStone: a fight is on")), 1, "one log line for the fight");
+        fight = false;
+        rig.Run(1000);
+        Check.Eq(rig.OnRing.Count, 1, "the fight is over: the ring is drained");
+        Check.True(rig.M.HoldsLootForDrain(), "and the drain out holds the looter, as before");
+    }
+
+    private static void RefillInFight()
+    {
+        using var rig = new Rig(tapping: true, new (uint, int?)[] { (StoneA, 3000) });   // the mace reads 0 of 5000
+        rig.M.FightIsOn = () => true;
+        rig.Run(1000);
+        Check.Eq(rig.OnPlayer.Count, 1, "the charged stone goes on the player in the fight");
+        Check.Eq(rig.OnPlayer[0], StoneA, "stone A");
+    }
+
+    // Drakkon 10-23/24: with "Greater Mana Kit" typed ManaStone, his 5 kits were empty stones to RynthAi. It looted
+    // an item for each, every drain into a kit was refused, it gave up after 3 and looted the next: a hundred items.
+    // Tom: the stone first, then one item for it, drained, and the next only with another empty stone.
+    private static void KitsAreNoEmptyStones()
+    {
+        const uint KitA = 0x80400031, KitB = 0x80400032;
+        void Kits(List<uint> ids)
+        {
+            foreach (uint k in new[] { KitA, KitB }) { FakeHost.Names[k] = "Greater Mana Kit"; FakeHost.Containers[k] = Player; ids.Add(k); }
+        }
+        using (var rig = new Rig(tapping: true, Array.Empty<(uint, int?)>(), maceMana: 5000, before: Kits))
+        {
+            rig.S.ConsumableRules.Add(new ConsumableRule { Name = "Greater Mana Kit", Type = "ManaStone" });
+            Check.Eq(rig.M.CountEmptyStones(), 0, "kits only: no empty stone");
+            Check.Eq(rig.M.FreeEmptyStoneSlots(), 0, "so no item is looted to tap");
+        }
+        using (var rig = new Rig(tapping: true, new (uint, int?)[] { (StoneA, null) }, ringToDrain: true, stoneName: "Major Mana Stone", maceMana: 5000, before: Kits))
+        {
+            rig.S.ConsumableRules.Add(new ConsumableRule { Name = "Greater Mana Kit", Type = "ManaStone" });
+            Check.Eq(rig.M.CountEmptyStones(), 1, "one empty Major Mana Stone (the kits don't count)");
+            rig.Run(1600);
+            Check.True(rig.OnRing.Count == 1 && rig.OnRing[0] == StoneA, $"the ring is drained into the stone, never a kit ({string.Join(",", rig.OnRing.Select(x => $"0x{x:X8}"))})");
+            Check.Eq(rig.M.FreeEmptyStoneSlots(), 0, "and no second item while that drain is out");
+        }
+    }
+
     private static void OneTapItemAtATime()
     {
         using var rig = new Rig(tapping: true, new (uint, int?)[] { (StoneA, null), (StoneB, null), (StoneC, null) }, maceMana: 5000);
@@ -479,12 +651,23 @@ internal static class ManaStoneChoiceTests
         rig.Chat("The Mana Stone gives 2,000 points of mana to the following items: Khanda-handled Mace.\nYour items are fully charged.");
         rig.Run(60_000);
         Check.Eq(rig.OnPlayer.Count, 2, "fully charged: no stone for a while though the mace still reads 0%");
-        rig.Run(70_000);
-        Check.Eq(rig.OnPlayer.Count, 3, "after the hold the stale read is tried once more");
+        // R-20261201-171624-0bcf: the stale read asked for a stone every 2 minutes, each "fully charged".
+        rig.Run(600_000);
+        Check.Eq(rig.OnPlayer.Count, 2, "after the hold too: the server's 'fully charged' stands while the read is the same stale one");
+        Check.True(FakeHost.Logs.Any(l => l.Contains("fullPerServer=1")), "the gear check says so");
+        // A newer appraisal is real again: the mace really at 10%.
+        FakeHost.Ints[(Mace, CurManaKey)] = 500;
+        rig.Run(5000);
+        Check.Eq(rig.OnPlayer.Count, 3, "a newer read (10%) refills");
         Check.Eq(rig.OnPlayer[2], StoneC, "with stone C");
-        rig.Chat("You have no items equipped that need mana.");
-        rig.Run(60_000);
-        Check.Eq(rig.OnPlayer.Count, 3, "the server says nothing needs mana: held again, C kept");
+        rig.Chat("The Mana Stone gives 1,000 points of mana to the following items: Khanda-handled Mace.\nYour items are fully charged.");
+        rig.Run(600_000);
+        Check.Eq(rig.OnPlayer.Count, 3, "full again: nothing more though the read says 10%");
+        // The server's own word that the gear is low beats the kept read.
+        FakeHost.Ints[(StoneA, CurManaKey)] = 2900;   // stone A read again (a newer read): charged
+        rig.Chat("Your Khanda-handled Mace is low on Mana.");
+        rig.Run(5000);
+        Check.Eq(rig.OnPlayer.Count, 4, "'low on Mana': refilled whatever the kept read");
     }
 
     private static void UnreadableStoneIdentified()

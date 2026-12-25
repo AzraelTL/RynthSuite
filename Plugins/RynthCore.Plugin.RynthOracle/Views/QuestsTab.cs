@@ -31,7 +31,8 @@ internal sealed partial class OracleView
 {
     private const int QuestPageSize = 40;
     private const float QuestListHeightWithPanel = 300f;
-    private static readonly string[] QuestSorts = { "Flag", "Name", "Done first", "Not done first", "Ready soonest", "Most solves" };
+    private static readonly string[] QuestSorts = { "Flag", "Name", "Done first", "Not done first", "Ready soonest", "Most solves", "Recently completed" };
+    private const int SortRecent = 6;
     /// <summary>The kinds' names in <see cref="QuestKind"/> order (the Show filter).</summary>
     private static readonly string[] KindNames = { "Quests", "Legendary", "Markers" };
 
@@ -218,7 +219,8 @@ internal sealed partial class OracleView
             DoneMark(w, r.Done);
             w.SameLine(72f);
             w.Selectable(Cut(q.Label, 44), "q.r." + flag, IsSelected(r), () => SelectRow(r), 290f);
-            w.Tooltip(flag + "\nClick: opens it below and prints its texts in chat.");
+            string done = CompletedText(r, flags);
+            w.Tooltip(flag + (done.Length > 0 ? "\nLast completed " + done + " (your PC's time)" : "") + "\nClick: opens it below and prints its texts in chat.");
             w.SameLine(370f);
             TimerText(w, q, flags, now, r.Done);
             string solves = q.SolvesText(flags);
@@ -227,7 +229,8 @@ internal sealed partial class OracleView
                 w.SameLine(470f);
                 w.Text(solves);
             }
-            string reward = _c.Book.RewardText(flag);
+            // Sorted by when: the last column says when, in place of the rewards.
+            string reward = _questSort == SortRecent ? done : _c.Book.RewardText(flag);
             if (reward.Length > 0)
             {
                 w.SameLine(530f);
@@ -255,7 +258,12 @@ internal sealed partial class OracleView
                 if (left == null) w.TextColored(UiColors.Grey, "not done");
                 else if (left.Value <= TimeSpan.Zero) w.TextColored(UiColors.Green, "ready");
                 else w.TextColored(UiColors.Yellow, TimeText.Friendly(left.Value));
-                if (l.Luminance > 0)
+                if (_questSort == SortRecent)
+                {
+                    w.SameLine(530f);
+                    w.Text(CompletedText(r, flags));
+                }
+                else if (l.Luminance > 0)
                 {
                     w.SameLine(530f);
                     w.TextDisabled(TimeText.Number(l.Luminance) + " lum");
@@ -396,6 +404,24 @@ internal sealed partial class OracleView
                 _selKey = r.Key;
                 break;
         }
+    }
+
+    /// <summary>
+    /// Shows the Quests tab with a quest opened below the list and its name in Search (the Ask tab's answers).
+    /// False when the list has no such flag.
+    /// </summary>
+    internal bool ShowQuestFlag(string flag, string name)
+    {
+        if (!_c.Catalog.TryGet(flag, out Quest q)) return false;
+        _questSearch = name.Length > 0 ? name : flag;
+        _questPage = 0;
+        _selKey = "";
+        _questStopIdx = 0;
+        _questNavStatus = "";
+        _selKind = QuestKind.Quest;
+        OpenQuest(q);
+        Tab = TabQuests;
+        return true;
     }
 
     /// <summary>Opens a quest below the list with its reward editor.</summary>
@@ -686,8 +712,9 @@ internal sealed partial class OracleView
                 bool done = q.IsComplete(flags);
                 if (_qDone != _qNotDone && done != _qDone) continue;
                 if (_qRepeatable != _qOneTime && q.IsRepeatable(flags) != _qRepeatable) continue;
-                if (!MatchesAll(q.Flag + " " + q.DisplayName, terms)) continue;
-                _questRows.Add(new QuestRow { Kind = QuestKind.Quest, Key = q.Flag, Label = q.DisplayName, Done = done, Q = q });
+                // The info and hint too: "Diemos" finds the Gladiator Diemos token timer, whose name is "Colosseum Bosses".
+                if (!MatchesAll(q.Flag + " " + q.Label + " " + q.Info + " " + q.Hint, terms)) continue;
+                _questRows.Add(new QuestRow { Kind = QuestKind.Quest, Key = q.Flag, Label = q.Label, Done = done, Q = q });
             }
         }
 
@@ -728,6 +755,9 @@ internal sealed partial class OracleView
                 break;
             case 5:
                 _questRows.Sort((a, b) => Then(RowSolves(b, flags).CompareTo(RowSolves(a, flags)), a, b));
+                break;
+            case SortRecent:   // problem report R 560b
+                _questRows.Sort((a, b) => Then(CompletedAt(b, flags).CompareTo(CompletedAt(a, flags)), a, b));
                 break;
             default:
                 _questRows.Sort((a, b) => Then(0, a, b));
@@ -774,6 +804,20 @@ internal sealed partial class OracleView
 
     /// <summary>Most solves: a repeatable quest's solves.</summary>
     private static int RowSolves(QuestRow r, QuestFlagStore flags) => r.Kind == QuestKind.Quest ? Solves(r.Q!, flags) : 0;
+
+    /// <summary>Recently completed: when the row's flag was last stamped (a Legendary quest's latest); never = MinValue, last.</summary>
+    private static DateTime CompletedAt(QuestRow r, QuestFlagStore flags)
+    {
+        DateTime at = DateTime.MinValue;
+        if (r.Kind == QuestKind.Quest) return flags.TryGet(r.Q!.Flag, out QuestFlag f) ? f.CompletedOnUtc : at;
+        if (r.L != null)
+            foreach (string flag in r.L.Flags)
+                if (flags.TryGet(flag, out QuestFlag lf) && lf.CompletedOnUtc > at) at = lf.CompletedOnUtc;
+        return at;
+    }
+
+    private static string CompletedText(QuestRow r, QuestFlagStore flags) =>
+        CompletedAt(r, flags) is var at && at > DateTime.UnixEpoch ? at.ToLocalTime().ToString("MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture) : "";
 
     /// <summary>Held repeatables by time left (ready ones first); everything else after them.</summary>
     private static double ReadyKey(Quest q, QuestFlagStore flags, DateTime now) =>

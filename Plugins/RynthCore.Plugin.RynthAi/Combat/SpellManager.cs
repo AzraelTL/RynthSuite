@@ -62,6 +62,10 @@ public class SpellManager
         { "Rejuvenation", new[] { "Unflinching Persistence", "Unfinching Persistance" } },
         { "Heal", new[] { "Adja's Intervention" } },
         { "Revitalize", new[] { "Robustification" } },
+        // Heal Others (BuffManager.HealOthers.cs): level 7 of the Other vitals.
+        { "Heal Other", new[] { "Adja's Gift" } },
+        { "Revitalize Other", new[] { "Replenish" } },
+        { "Infuse Mana Other", new[] { "Gift of Essence" } },
         { "Stamina to Mana", new[] { "Meditative Trance" } },
         { "Stamina to Health", new[] { "Rushed Recovery" } },
         { "Monster Attunement", new[] { "Topheron's Blessing" } },
@@ -122,7 +126,7 @@ public class SpellManager
             _nameToIds = SpellDatabase.BuildNameToIdsMap();
             // ACECustom catalog: school/level/target for the Spells window and buff profiles.
             SpellCatalog.EnsureLoaded(msg => _host.WriteToChat(msg, 2));
-            _host.WriteToChat($"[RynthAi] Magic System Online: {SpellDictionary.Count} spells loaded.", 1);
+            RoutineChat.Diagnostic(_host, $"[RynthAi] Magic System Online: {SpellDictionary.Count} spells loaded.");
         }
         catch (Exception ex)
         {
@@ -190,8 +194,9 @@ public class SpellManager
         BaseNameAliases.TryGetValue(cleanBase, out string? alias);
         for (int tier = maxTier + 1; tier <= 8; tier++)
         {
-            if (TryGetTierId(cleanBase, tier, out int id)) return id;
-            if (alias != null && TryGetTierId(alias, tier, out int idAlias)) return idAlias;
+            // A level the server refused for components is no better than none.
+            if (TryGetTierId(cleanBase, tier, out int id) && !LacksComponents(id)) return id;
+            if (alias != null && TryGetTierId(alias, tier, out int idAlias) && !LacksComponents(idAlias)) return idAlias;
         }
         return 0;
     }
@@ -265,6 +270,43 @@ public class SpellManager
     public void MarkSpellUnresolvable(int spellId)
     {
         if (spellId > 0) _unresolvableSpellIds.Add(spellId);
+    }
+
+    // Spells the server refused for missing components ("You don't have all the components for
+    // this spell."). The character KNOWS them, so the unresolvable set above can't hold them: every
+    // known-spell refresh purges known ids from it, and with a warm spellbook the pickers never read
+    // it, so combat cast the same refused attack again and again. Combat (TrySpellByName), the vital
+    // and buff pickers and the above-tier heal pass a spell here over (the next lower level goes
+    // instead) until it expires or the pack gains scarabs or tapers. It goes on the server's answer,
+    // never a check of the pack: portal.dat's scarab names don't match ACE's inventory names
+    // (CombatManager.EnablePredictiveComponentGate). Spotted by SilentKelpie (rynth PR #12).
+    private readonly Dictionary<int, DateTime> _noComponentsUntil = new();
+    private int _lastScarabs = -1, _lastTapers = -1;
+
+    /// <summary>How long a spell the server refused for components is passed over.</summary>
+    public const double NoComponentsSec = 600.0;
+
+    /// <summary>The server refused <paramref name="spellId"/> for missing components: pass it over for <see cref="NoComponentsSec"/>.</summary>
+    public void MarkNoComponents(int spellId)
+    {
+        if (spellId > 0) _noComponentsUntil[spellId] = RynthClock.Now.AddSeconds(NoComponentsSec);
+    }
+
+    /// <summary>True while <paramref name="spellId"/> is passed over for missing components.</summary>
+    public bool LacksComponents(int spellId)
+        => _noComponentsUntil.TryGetValue(spellId, out DateTime until) && RynthClock.Now < until;
+
+    /// <summary>
+    /// The pack's scarab and taper counts (the plugin's inventory scan): more of either than last
+    /// time (bought, looted, handed over) lets every spell refused for components be tried again.
+    /// The first reading only sets the base.
+    /// </summary>
+    public void NoteComponentCounts(int scarabs, int tapers)
+    {
+        bool more = (_lastScarabs >= 0 && scarabs > _lastScarabs) || (_lastTapers >= 0 && tapers > _lastTapers);
+        _lastScarabs = scarabs;
+        _lastTapers = tapers;
+        if (more && _noComponentsUntil.Count > 0) _noComponentsUntil.Clear();
     }
 
     /// <summary>Persisted by BuffManager so the tier-7→6 drop is learned once

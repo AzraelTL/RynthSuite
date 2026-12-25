@@ -58,6 +58,14 @@ internal static unsafe class FakeHost
     /// engine's EquipmentTracker: item -> EquipMask). <see cref="EquippedNotReady"/> answers -1.</summary>
     public static bool EquippedCalls;
     public static bool EquippedNotReady;
+    /// <summary>Opt-in (set before Create): v93 GetMonsterHealth answering <see cref="PlateHealth"/> (the
+    /// engine monster plates' last server reading: id -> ratio, age in ms). <see cref="PlateHealthVersion"/>
+    /// non-zero sets the table's Version (e.g. 92: the slot is there but the engine is too old).
+    /// Calls are counted in <see cref="PlateHealthQueries"/>.</summary>
+    public static bool PlateHealthCalls;
+    public static uint PlateHealthVersion;
+    public static readonly Dictionary<uint, (float Ratio, uint AgeMs)> PlateHealth = new();
+    public static int PlateHealthQueries;
     public static readonly Dictionary<uint, uint> Equipped = new();
     /// <summary>Item id -> the creature wielding it (GetObjectOwnershipInfo's wielder). Entries here
     /// also install GetObjectOwnershipInfo; an id in neither map reads as unknown ownership.</summary>
@@ -83,6 +91,10 @@ internal static unsafe class FakeHost
     /// <summary>The player's facing, 0 = north, clockwise (read back through the pose quaternion).</summary>
     public static double HeadingDeg;
     public static readonly Dictionary<uint, uint> Wcids = new();
+    /// <summary>An object's height in metres (v105 GetObjectBody); an id not in it isn't known.</summary>
+    public static readonly Dictionary<uint, float> Heights = new();
+    /// <summary>The character's second option word (v105 GetCharacterOptions), or null: the engine doesn't know.</summary>
+    public static uint? Options2;
     /// <summary>The character's spellbook as ReadKnownSpells returns it (empty = snapshot cold).</summary>
     public static readonly List<uint> Spellbook = new();
     /// <summary>Only used when Create(playerId: ...) installs GetPlayerId (see the class note).</summary>
@@ -91,16 +103,22 @@ internal static unsafe class FakeHost
     // ── What tested code sent to the engine ───────────────────────────────────
     public static readonly List<string> Logs = new();
     public static readonly List<string> Chat = new();
+    /// <summary>The chat type (colour) of each <see cref="Chat"/> line, in the same order.</summary>
+    public static readonly List<int> ChatTypes = new();
     public static readonly List<string> ChatCommands = new();
     /// <summary>Every SetAutoRun call, in order; AutoRun is the last value sent.</summary>
     public static readonly List<bool> AutoRunCalls = new();
     public static bool AutoRun;
+    /// <summary>An engine without SetAutoRun and TurnToHeading (the back-away's jump fallback).</summary>
+    public static bool NoTurnOrAutoRun;
     public static int Jumps;
     /// <summary>Runs inside CastSpell, after the cast is recorded (a UseDone that lands during the send).</summary>
     public static Action? AfterCastSpell;
     /// <summary>Opt-in: wires TapJump (the keyboard jump, 0xF61B); calls land in <see cref="TapJumps"/>.</summary>
     public static bool TapJumpCalls;
     public static int TapJumps;
+    /// <summary>Jumps and item moves in the order they were called ("tapjump", "jump", "move:XXXXXXXX").</summary>
+    public static readonly List<string> Order = new();
     /// <summary>TapJump returns 0 (the client refused the jump); the call still counts in TapJumps.</summary>
     public static bool TapJumpRefuse;
     public static int Turns;
@@ -126,6 +144,12 @@ internal static unsafe class FakeHost
     public static bool AttackSendCalls;
     /// <summary>Every melee or missile attack (kind, target, height, power), in order (opt-in with <see cref="AttackSendCalls"/>).</summary>
     public static readonly List<(string Kind, uint Target, int Height, float Power)> AttackCalls = new();
+    /// <summary>Opt-in (set before Create): wires NativeAttack and SelectItem; a native attack lands in
+    /// <see cref="AttackCalls"/> as ("native", the selected item, height, power).</summary>
+    public static bool NativeAttackCalls;
+    /// <summary>Opt-in (set before Create): wires CancelAttack; calls are counted in <see cref="CancelAttacks"/>.</summary>
+    public static bool CancelAttackCalls;
+    public static int CancelAttacks;
     /// <summary>Opt-in: wires SetMotion; calls land in <see cref="MotionCalls"/>.</summary>
     public static bool SetMotionCalls;
     /// <summary>Every SetMotion (motion, on), in order (opt-in with <see cref="SetMotionCalls"/>).</summary>
@@ -192,6 +216,10 @@ internal static unsafe class FakeHost
     /// <summary>Opt-in (set before Create): WieldItem (a wield into a named slot, API v70+). The
     /// host then reports API version 73, so only tests that ask for it see the newer calls.</summary>
     public static bool WieldCalls;
+    /// <summary>Opt-in (set before Create): v80 PutItemInContainer (the raw move packet), recorded in <see cref="Puts"/>.</summary>
+    public static bool PutCalls;
+    /// <summary>Every PutItemInContainer (item, container, placement), in order (opt-in with <see cref="PutCalls"/>).</summary>
+    public static readonly List<(uint Id, uint Container, int Placement)> Puts = new();
     /// <summary>Every WieldItem (item, EquipMask slot), in order (opt-in with <see cref="WieldCalls"/>).</summary>
     public static readonly List<(uint Id, uint Mask)> Wields = new();
     /// <summary>Opt-in (set before Create): UseObject, MoveItemExternal, the salvage panel
@@ -228,6 +256,8 @@ internal static unsafe class FakeHost
     public static uint GroundContainer;
     /// <summary>The item selected in the game (GetSelectedItemId); 0 = none.</summary>
     public static uint SelectedItem;
+    /// <summary>Which way an object faces (compass degrees, GetObjectHeading); one not listed has no heading.</summary>
+    public static readonly Dictionary<uint, float> ObjectHeadings = new();
     /// <summary>Opt-in (set before Create): UseObjectOn (an item used on another, e.g. a spirit on a
     /// pet essence); every call lands in <see cref="UsesOn"/>.</summary>
     public static bool UseOnCalls;
@@ -247,8 +277,12 @@ internal static unsafe class FakeHost
     public static bool PluginCommandCalls;
     /// <summary>What SendPluginCommand answers: true = delivered (the target plugin is loaded).</summary>
     public static bool PluginCommandDelivered = true;
+    /// <summary>When set, answers each SendPluginCommand (plugin, action, value) instead of <see cref="PluginCommandDelivered"/>.</summary>
+    public static Func<string, string, string, bool>? PluginCommandAnswer;
     /// <summary>Every SendPluginCommand (plugin, action, value), in order.</summary>
     public static readonly List<(string Plugin, string Action, string Value)> PluginCommands = new();
+    /// <summary>For each <see cref="PluginCommands"/> entry, how many chat lines were written before it (call order).</summary>
+    public static readonly List<int> PluginCommandChatCounts = new();
     /// <summary>Opt-in (set before Create): ForceResetBusyCount (counted in <see cref="ForceResets"/>)
     /// and GetBusyState (answering <see cref="BusyStateValue"/>).</summary>
     public static bool BusyCalls;
@@ -286,6 +320,7 @@ internal static unsafe class FakeHost
     public static void Reset()
     {
         EquippedCalls = false; EquippedNotReady = false; Equipped.Clear();
+        PlateHealthCalls = false; PlateHealthVersion = 0; PlateHealth.Clear(); PlateHealthQueries = 0;
 #if !RYNTHILT_TESTS
         RynthCore.Plugin.RynthAi.EquippedState.Invalidate();
 #endif
@@ -297,9 +332,9 @@ internal static unsafe class FakeHost
         Containers.Clear(); ContentsExtra.Clear(); Wielders.Clear(); Bitfields.Clear();
         ServerTime = 0; Vitae = 1.0f; Portaling = false; PlayerPose = default; HasPose = true;
         Vitals = default; BaseVitals = default; WorldName = ""; AccountName = "";
-        HeadingDeg = 0; Wcids.Clear(); Spellbook.Clear(); PlayerIdValue = 0;
-        Logs.Clear(); Chat.Clear(); ChatCommands.Clear(); AfterCastSpell = null;
-        AutoRunCalls.Clear(); AutoRun = false; Jumps = 0; TapJumpCalls = false; TapJumps = 0; TapJumpRefuse = false; Turns = 0; Casts.Clear(); CastRefused = false; CastsRefused = 0; StopCalls = false; Stops = 0; SetMotionCalls = false; MotionCalls.Clear(); AttackSendCalls = false; AttackCalls.Clear(); Sent.Clear(); GiveCalls = false; Gives.Clear(); GiveLands = true; GiveHandler = null;
+        HeadingDeg = 0; Wcids.Clear(); Heights.Clear(); Options2 = null; Spellbook.Clear(); PlayerIdValue = 0;
+        Logs.Clear(); Chat.Clear(); ChatTypes.Clear(); ChatCommands.Clear(); AfterCastSpell = null;
+        AutoRunCalls.Clear(); AutoRun = false; NoTurnOrAutoRun = false; Jumps = 0; TapJumpCalls = false; TapJumps = 0; TapJumpRefuse = false; Order.Clear(); Turns = 0; Casts.Clear(); CastRefused = false; CastsRefused = 0; StopCalls = false; Stops = 0; SetMotionCalls = false; MotionCalls.Clear(); AttackSendCalls = false; AttackCalls.Clear(); NativeAttackCalls = false; CancelAttackCalls = false; CancelAttacks = 0; Sent.Clear(); GiveCalls = false; Gives.Clear(); GiveLands = true; GiveHandler = null;
         Uses.Clear(); IdRequests.Clear(); TargetCalls = false; HealthQueries.Clear(); IdTimes.Clear(); Moves.Clear(); Appraised.Clear(); WeaponCalls = false; ContentsCalls = false; CombatModeValue = 1;
         RequestIdAccepts = true; RefusedIdRequests = 0; UseObjectAccepts = true;
         VTankFlags = -1; VTankSeq = 0; LogCostMicros = 0;
@@ -310,14 +345,15 @@ internal static unsafe class FakeHost
         // the PC doesn't change results; the mana reserve tests set their own costs.
         RynthCore.Plugin.RynthAi.BuffManager.ManaCostOverride = _ => 0;
 #endif
-        WieldCalls = false; Wields.Clear();
+        WieldCalls = false; Wields.Clear(); PutCalls = false; Puts.Clear();
         SalvageCalls = false; ExternalMoves.Clear(); SalvageAdds.Clear(); SalvageExecutes.Clear();
         RefuseSalvageAdd.Clear(); OnSalvageExecute = null; Wielded.Clear(); _panelItems.Clear();
         SalvageDirectCalls = false; SalvageDirects.Clear(); SalvageDirectAnswer = null; OnSalvageDirect = null;
         CloseContainerCalls = false; Closes.Clear(); GroundContainer = 0;
         SelectedItem = 0;
+        ObjectHeadings.Clear();
         UseOnCalls = false; UsesOn.Clear();
-        PluginCommandCalls = false; PluginCommandDelivered = true; PluginCommands.Clear();
+        PluginCommandCalls = false; PluginCommandDelivered = true; PluginCommandAnswer = null; PluginCommands.Clear(); PluginCommandChatCounts.Clear();
         TradeVendorCalls = false; TradeActions.Clear(); VendorSells.Clear(); VendorBuys.Clear();
         CombatModeCalls = false; CombatModeRequests.Clear(); CombatModeRefuse = false; CombatModeRefusals = 0;
         BusyCalls = false; ForceResets = 0; BusyStateValue = 0;
@@ -369,8 +405,11 @@ internal static unsafe class FakeHost
             api.GetObjectStateFn = (IntPtr)(delegate* unmanaged[Cdecl]<uint, uint*, int>)&GetObjectState;
         if (InstanceIds.Count > 0)
             api.GetObjectInstanceIdPropertyFn = (IntPtr)(delegate* unmanaged[Cdecl]<uint, uint, uint*, int>)&GetObjectInstanceIdProperty;
-        api.SetAutoRunFn            = (IntPtr)(delegate* unmanaged[Cdecl]<int, int>)&SetAutoRun;
-        api.TurnToHeadingFn         = (IntPtr)(delegate* unmanaged[Cdecl]<float, int>)&TurnToHeading;
+        if (!NoTurnOrAutoRun)
+        {
+            api.SetAutoRunFn        = (IntPtr)(delegate* unmanaged[Cdecl]<int, int>)&SetAutoRun;
+            api.TurnToHeadingFn     = (IntPtr)(delegate* unmanaged[Cdecl]<float, int>)&TurnToHeading;
+        }
         api.GetPlayerHeadingFn      = (IntPtr)(delegate* unmanaged[Cdecl]<float*, int>)&GetPlayerHeading;
         api.JumpNonAutonomousFn     = (IntPtr)(delegate* unmanaged[Cdecl]<float, int>)&JumpNonAutonomous;
         if (TapJumpCalls)
@@ -385,9 +424,14 @@ internal static unsafe class FakeHost
             api.MeleeAttackFn       = (IntPtr)(delegate* unmanaged[Cdecl]<uint, int, float, int>)&MeleeAttack;
             api.MissileAttackFn     = (IntPtr)(delegate* unmanaged[Cdecl]<uint, int, float, int>)&MissileAttack;
         }
+        if (NativeAttackCalls)
+        {
+            api.NativeAttackFn      = (IntPtr)(delegate* unmanaged[Cdecl]<int, float, int>)&NativeAttack;
+            api.SelectItemFn        = (IntPtr)(delegate* unmanaged[Cdecl]<uint, int>)&SelectItem;
+        }
         if (Nav3DCalls)
         {
-            api.Nav3DClearFn       = (IntPtr)(delegate* unmanaged[Cdecl]<void>)&Nav3DClear;
+            api.Nav3DClearFn      = (IntPtr)(delegate* unmanaged[Cdecl]<void>)&Nav3DClear;
             api.Nav3DAddRingFn     = (IntPtr)(delegate* unmanaged[Cdecl]<float, float, float, float, float, uint, void>)&Nav3DAddRing;
             api.Nav3DAddLineFn     = (IntPtr)(delegate* unmanaged[Cdecl]<float, float, float, float, float, float, float, uint, void>)&Nav3DAddLine;
             api.Nav3DAddTriangleFn = (IntPtr)(delegate* unmanaged[Cdecl]<float, float, float, float, float, float, float, float, float, uint, void>)&Nav3DAddTriangle;
@@ -423,6 +467,8 @@ internal static unsafe class FakeHost
         }
         if (CombatModeCalls)
             api.ChangeCombatModeFn  = (IntPtr)(delegate* unmanaged[Cdecl]<int, int>)&ChangeCombatMode;
+        if (CancelAttackCalls)
+            api.CancelAttackFn      = (IntPtr)(delegate* unmanaged[Cdecl]<int>)&CancelAttack;
         if (TargetVitals.Count > 0)
             api.GetTargetVitalsFn   = (IntPtr)(delegate* unmanaged[Cdecl]<uint, uint*, uint*, uint*, uint*, uint*, uint*, int>)&GetTargetVitals;
         if (LiveObjectsCalls)
@@ -459,8 +505,16 @@ internal static unsafe class FakeHost
             api.Version     = 73;
             api.WieldItemFn = (IntPtr)(delegate* unmanaged[Cdecl]<uint, uint, int>)&WieldItem;
         }
+        if (PutCalls)
+        {
+            api.Version = Math.Max(api.Version, 80u);
+            api.PutItemInContainerFn = (IntPtr)(delegate* unmanaged[Cdecl]<uint, uint, int, int>)&PutItemInContainer;
+        }
         api.GetObjectWcidFn         = (IntPtr)(delegate* unmanaged[Cdecl]<uint, uint>)&GetObjectWcid;
+        api.GetObjectBodyFn         = (IntPtr)(delegate* unmanaged[Cdecl]<uint, uint*, float*, float*, int>)&GetObjectBody;
+        api.GetCharacterOptionsFn   = (IntPtr)(delegate* unmanaged[Cdecl]<uint*, uint*, int>)&GetCharacterOptions;
         api.GetSelectedItemIdFn     = (IntPtr)(delegate* unmanaged[Cdecl]<uint>)&GetSelectedItemId;
+        api.GetObjectHeadingFn      = (IntPtr)(delegate* unmanaged[Cdecl]<uint, float*, int>)&GetObjectHeading;
         api.ReadKnownSpellsFn       = (IntPtr)(delegate* unmanaged[Cdecl]<uint*, int, int>)&ReadKnownSpells;
         api.LogFn                   = (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, void>)&Log;
         api.WriteToChatFn           = (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, int, int>)&WriteToChat;
@@ -523,6 +577,11 @@ internal static unsafe class FakeHost
         ConfigureApi?.Invoke(ref api);
         LastApi = api;
         if (EquippedCalls) api.Version = Math.Max(api.Version, 87u);   // v87 GetWieldedItems
+        if (PlateHealthCalls)
+        {
+            api.GetMonsterHealthFn = (IntPtr)(delegate* unmanaged[Cdecl]<uint, float*, uint*, int>)&GetMonsterHealth;
+            api.Version = PlateHealthVersion != 0 ? PlateHealthVersion : Math.Max(api.Version, 93u);   // v93
+        }
         return new RynthCoreHost(api);
     }
 
@@ -599,13 +658,15 @@ internal static unsafe class FakeHost
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    private static int WriteToChat(IntPtr text, int type) { Chat.Add(Marshal.PtrToStringUni(text) ?? ""); return 1; }
+    private static int WriteToChat(IntPtr text, int type) { Chat.Add(Marshal.PtrToStringUni(text) ?? ""); ChatTypes.Add(type); return 1; }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static int SendPluginCommand(IntPtr plugin, IntPtr action, IntPtr value)
     {
         PluginCommands.Add((Marshal.PtrToStringAnsi(plugin) ?? "", Marshal.PtrToStringAnsi(action) ?? "", Marshal.PtrToStringAnsi(value) ?? ""));
-        return PluginCommandDelivered ? 1 : 0;
+        PluginCommandChatCounts.Add(Chat.Count);
+        var (p, a, v) = PluginCommands[^1];
+        return (PluginCommandAnswer?.Invoke(p, a, v) ?? PluginCommandDelivered) ? 1 : 0;
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -640,6 +701,16 @@ internal static unsafe class FakeHost
         *wielder = w;
         *location = 0;
         return 1;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static int GetMonsterHealth(uint id, float* ratio, uint* ageMs)
+    {
+        PlateHealthQueries++;
+        bool ok = PlateHealth.TryGetValue(id, out var h);
+        if (ratio != null) *ratio = ok ? h.Ratio : -1f;
+        if (ageMs != null) *ageMs = ok ? h.AgeMs : uint.MaxValue;
+        return ok ? 1 : 0;
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -855,12 +926,26 @@ internal static unsafe class FakeHost
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static uint GetSelectedItemId() => SelectedItem;
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static int GetObjectHeading(uint id, float* deg)
+    {
+        if (!ObjectHeadings.TryGetValue(id, out float h)) return 0;
+        *deg = h;
+        return 1;
+    }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static int SetAutoRun(int on) { AutoRun = on != 0; AutoRunCalls.Add(AutoRun); Sent.Add(AutoRun ? "autorun on" : "autorun off"); return 1; }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static int CancelAttack() { CancelAttacks++; return 1; }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static int MeleeAttack(uint target, int height, float power) { AttackCalls.Add(("melee", target, height, power)); return 1; }
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static int NativeAttack(int height, float power) { AttackCalls.Add(("native", SelectedItem, height, power)); return 1; }
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static int SelectItem(uint id) { SelectedItem = id; return 1; }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static int MissileAttack(uint target, int height, float power) { AttackCalls.Add(("missile", target, height, power)); return 1; }
@@ -883,10 +968,10 @@ internal static unsafe class FakeHost
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    private static int JumpNonAutonomous(float extent) { Jumps++; return 1; }
+    private static int JumpNonAutonomous(float extent) { Jumps++; Order.Add("jump"); return 1; }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    private static int TapJump() { TapJumps++; return TapJumpRefuse ? 0 : 1; }
+    private static int TapJump() { TapJumps++; Order.Add("tapjump"); return TapJumpRefuse ? 0 : 1; }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static int CastSpell(uint target, int spellId) { if (CastRefused) { CastsRefused++; return 0; } Casts.Add((target, spellId)); Sent.Add($"cast {spellId}"); AfterCastSpell?.Invoke(); return 1; }
@@ -974,13 +1059,16 @@ internal static unsafe class FakeHost
     private static int WieldItem(uint id, uint mask) { Wields.Add((id, mask)); return 1; }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static int PutItemInContainer(uint id, uint container, int placement) { Puts.Add((id, container, placement)); return 1; }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static int CloseContainer(uint id) { Closes.Add(id); return 1; }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static uint GetGroundContainerId() => GroundContainer;
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    private static int MoveItemExternal(uint id, uint target, int amount) { ExternalMoves.Add((id, target, amount)); return 1; }
+    private static int MoveItemExternal(uint id, uint target, int amount) { ExternalMoves.Add((id, target, amount)); Order.Add($"move:{id:X8}"); return 1; }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static int SalvagePanelOpen(uint tool) => 1;
@@ -1043,6 +1131,16 @@ internal static unsafe class FakeHost
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static uint GetObjectWcid(uint id) => Wcids.TryGetValue(id, out uint w) ? w : 0;
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static int GetObjectBody(uint id, uint* setup, float* height, float* radius)
+    {
+        *setup = 0; *radius = 0;
+        return Heights.TryGetValue(id, out *height) ? 1 : 0;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static int GetCharacterOptions(uint* one, uint* two) { *one = 0; *two = Options2 ?? 0; return Options2 != null ? 1 : 0; }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static int ReadKnownSpells(uint* buf, int max)

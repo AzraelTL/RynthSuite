@@ -208,6 +208,10 @@ public sealed partial class RynthAiPlugin
         if (_busyCount > 0 && _lastLootActionAt != 0 && now - _lastLootActionAt < OwnCorpseBusyWaitMs)
             return;
 
+        // A cram or stack move still out: the client would drop this pickup.
+        if (HoldForItemMove(next.Id, string.IsNullOrWhiteSpace(next.Name) ? $"0x{(uint)next.Id:X8}" : next.Name))
+            return;
+
         // Still animating: right after a pickup's answer that is its Return, and ACE queues one
         // move that arrives then (see TickOpenCorpseLooting); anything else, wait.
         bool pipelined = false;
@@ -227,7 +231,7 @@ public sealed partial class RynthAiPlugin
         int errSeqAtSend = LastWeenieErrorSeq();
         bool stackable = IsStackAtSend(next.Id);
         LootPickupResult pickup = SendLootPickup(next.Id, name, corpseId);
-        if (pickup == LootPickupResult.NoRoom || pickup == LootPickupResult.Refused)
+        if (pickup is LootPickupResult.NoRoom or LootPickupResult.Refused or LootPickupResult.MainPackFull)
             return;   // SendLootPickup paused the corpse / left the item
         if (pickup != LootPickupResult.Moved && pickup != LootPickupResult.Used)
         {
@@ -247,6 +251,7 @@ public sealed partial class RynthAiPlugin
         _currentLootItemPipelined       = pipelined;
         _currentLootItemStackable       = stackable;
         _currentLootItemErrSeqAtSend    = errSeqAtSend;
+        NoteLootMoveSent();
         _currentLootItemActionLabel     = "Recover";
         _currentLootItemName            = name;
         _currentLootItemIsSalvage       = false;   // never salvage your own things
@@ -454,13 +459,14 @@ public sealed partial class RynthAiPlugin
         string sub = parts.Length >= 3 ? parts[2].Trim().ToLowerInvariant() : string.Empty;
         if (sub == "stop")
         {
-            if (_ownCorpseTravel == OwnCorpseTravelState.None) ChatLine("[RynthAi] Own corpse: not travelling.");
+            if (_ownCorpseTravel == OwnCorpseTravelState.None) ReplyOk("[RynthAi] Own corpse: not travelling.");
             else EndOwnCorpseTravel("stopped by /ra owncorpse stop");
             return;
         }
         if (sub == "go")
         {
-            StartOwnCorpseTravel(manual: true);
+            if (s == null) { ReplyFail("[RynthAi] Own corpse: settings not ready (log in first)."); return; }
+            StartOwnCorpseTravel(manual: true);   // says where it goes, or why not
             return;
         }
 

@@ -7,10 +7,13 @@ using System.Text.Json;
 namespace RynthCore.Plugin.RynthLua;
 
 /// <summary>
-/// Resume after a hot reload (design doc §8 decision 3). Shutdown writes resume.json with the
+/// Resume after a hot reload (design doc §8 decision 3). Shutdown writes resume.{pid}.json with the
 /// scripts the player started by hand (from a file, no autostart); the next Initialize keeps
 /// that list only when the file comes from this same process and is under 60 s old, which
 /// means a reload, not a new client; OnLoginComplete starts them after autostart.
+/// One file per client (2026-12-20): every client on the install shares the DataFolder, and with a
+/// single resume.json the last client to shut down overwrote the others' lists, so a reload that
+/// came to all of them within seconds lost the scripts of all but one.
 /// Utf8JsonWriter / JsonDocument only (no serialized types), every file step in try/catch.
 /// </summary>
 public sealed partial class RynthLuaPlugin
@@ -23,10 +26,19 @@ public sealed partial class RynthLuaPlugin
 
     private List<string>? _resumePending;
     private long _resumePendingAt;
-    /// <summary>Offline tests only: stands in for DataFolder\resume.json when set.</summary>
+    /// <summary>Resume files of other clients (and the old shared resume.json) older than this are removed.</summary>
+    private static readonly TimeSpan ResumeStaleAfter = TimeSpan.FromHours(1);
+
+    /// <summary>Offline tests only: stands in for DataFolder\resume.{pid}.json when set.</summary>
     private string? ResumeFileOverride { get; set; }
 
-    private string ResumeFile => ResumeFileOverride ?? Path.Combine(DataFolder, "resume.json");
+    /// <summary>One file per client process: clients share the DataFolder, so one shared file lost scripts.</summary>
+    internal static string ResumeFileName(int pid) => "resume." + pid + ".json";
+
+    /// <summary>The shared file builds before 2026-12-20 wrote; read once, on the way over, never written.</summary>
+    internal const string LegacyResumeFileName = "resume.json";
+
+    private string ResumeFile => ResumeFileOverride ?? Path.Combine(DataFolder, ResumeFileName(Environment.ProcessId));
 
     // ── Shutdown ────────────────────────────────────────────────────────────
 
@@ -77,7 +89,7 @@ public sealed partial class RynthLuaPlugin
         }
         catch (Exception ex)
         {
-            log("[RynthLua] can't write resume.json: " + ex.Message);
+            log("[RynthLua] can't write " + Path.GetFileName(path) + ": " + ex.Message);
             try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
             return false;
         }
@@ -86,8 +98,10 @@ public sealed partial class RynthLuaPlugin
     /// <summary>
     /// Reads and deletes the file. Returns the scripts when it is from process <paramref name="pid"/>
     /// and 0-60 s old, otherwise null (a new client, a stale or bad file, or no file).
+    /// With <paramref name="leaveOthers"/> a file that is another client's stays where it is (the old
+    /// shared resume.json: its owner may not have read it yet).
     /// </summary>
-    internal static List<string>? ReadResumeFile(string path, int pid, long nowUtcMs, Action<string> log)
+    internal static List<string>? ReadResumeFile(string path, int pid, long nowUtcMs, Action<string> log, bool leaveOthers = false)
     {
         byte[] bytes;
         try
@@ -96,18 +110,20 @@ public sealed partial class RynthLuaPlugin
             bytes = File.ReadAllBytes(path);
         }
         catch { return null; }
-        finally
-        {
-            try { if (File.Exists(path)) File.Delete(path); } catch { }
-        }
 
+        bool keepFile = false;
         try
         {
             using JsonDocument doc = JsonDocument.Parse(bytes);
             JsonElement root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object) return null;
-            if (!root.TryGetProperty("pid", out JsonElement p) || p.ValueKind != JsonValueKind.Number || !p.TryGetInt32(out int filePid) || filePid != pid)
+            if (!root.TryGetProperty("pid", out JsonElement p) || p.ValueKind != JsonValueKind.Number || !p.TryGetInt32(out int filePid))
                 return null;
+            if (filePid != pid)
+            {
+                keepFile = leaveOthers;
+                return null;
+            }
             if (!root.TryGetProperty("savedAtUtcMs", out JsonElement t) || t.ValueKind != JsonValueKind.Number || !t.TryGetInt64(out long savedAt))
                 return null;
             long age = nowUtcMs - savedAt;
@@ -126,16 +142,63 @@ public sealed partial class RynthLuaPlugin
         }
         catch (Exception ex)
         {
-            log("[RynthLua] ignoring a bad resume.json: " + ex.Message);
+            log("[RynthLua] ignoring a bad " + Path.GetFileName(path) + ": " + ex.Message);
             return null;
+        }
+        finally
+        {
+            try { if (!keepFile && File.Exists(path)) File.Delete(path); } catch { }
         }
     }
 
     // ── Initialize ──────────────────────────────────────────────────────────
 
+    /// <summary>
+    /// Removes resume files that nobody will read: the old shared resume.json and the files of clients
+    /// that closed, once they are older than <see cref="ResumeStaleAfter"/>. This client's own file
+    /// (<paramref name="keepPath"/>) and anything newer stay. Returns how many were removed.
+    /// </summary>
+    internal static int PruneResumeFiles(string dir, string keepPath, DateTime nowUtc, Action<string> log)
+    {
+        int removed = 0;
+        try
+        {
+            if (!Directory.Exists(dir)) return 0;
+            string keep = Path.GetFullPath(keepPath);
+            foreach (string pattern in new[] { "resume*.json", "resume*.json.tmp" })
+            {
+                foreach (string f in Directory.EnumerateFiles(dir, pattern))
+                {
+                    try
+                    {
+                        if (string.Equals(Path.GetFullPath(f), keep, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (nowUtc - File.GetLastWriteTimeUtc(f) <= ResumeStaleAfter) continue;
+                        File.Delete(f);
+                        removed++;
+                    }
+                    catch { }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            log("[RynthLua] can't tidy the old resume files: " + ex.Message);
+        }
+        return removed;
+    }
+
     private void LoadResume()
     {
-        List<string>? list = ReadResumeFile(ResumeFile, Environment.ProcessId, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), s => Log(s));
+        int pid = Environment.ProcessId;
+        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        List<string>? list = ReadResumeFile(ResumeFile, pid, now, s => Log(s));
+        if (ResumeFileOverride == null)
+        {
+            // The generation that reloaded into this one may be the old build, which wrote the one shared resume.json
+            // on its way out: take it when it is ours, leave it when it is another client's.
+            list ??= ReadResumeFile(Path.Combine(DataFolder, LegacyResumeFileName), pid, now, s => Log(s), leaveOthers: true);
+            PruneResumeFiles(DataFolder, ResumeFile, DateTime.UtcNow, s => Log(s));
+        }
         if (list == null || list.Count == 0) return;
         _resumePending = list;
         _resumePendingAt = Environment.TickCount64;

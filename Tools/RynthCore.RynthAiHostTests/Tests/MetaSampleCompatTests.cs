@@ -87,6 +87,7 @@ internal static class MetaSampleCompatTests
             FakeHost.Create(playerId: 0x50000F31);
             typeof(RynthPluginBase).GetMethod("Attach", Any)!.Invoke(P, new object[] { FakeHost.LastApi });
             var dash = (LegacyDashboardRenderer)RuntimeHelpers.GetUninitializedObject(typeof(LegacyDashboardRenderer));
+            typeof(LegacyDashboardRenderer).GetField("_profileLoaded", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(dash, true);   // a stand-in with its profile in memory
             typeof(LegacyDashboardRenderer).GetField("_settings", Any)!.SetValue(dash, new LegacyUiSettings());
             Set("_dashboard", dash);
             Set("_initialized", true);
@@ -105,7 +106,7 @@ internal static class MetaSampleCompatTests
         FakeHost.GroundContainer = 0x80F00001;
         w.Ub("/ub close corpse");
         Check.True(FakeHost.Closes.Contains(0x80F00001), "closes the open container");
-        Check.False(FakeHost.Chat.Any(c => c.Contains("Unrecognized")), "never 'Unrecognized /ub command'");
+        Check.False(FakeHost.Chat.Any(c => c.Contains("Unrecognized") || c.Contains("Unknown /ub command")), "never 'Unknown /ub command'");
     }
 
     private static void UbExpression()

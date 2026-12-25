@@ -58,6 +58,7 @@ internal sealed class RynthRadarUi
 
     // PublicWeenieDesc._bitfield flags (as ExpressionEngine.ResolveEffectiveObjectClass).
     private const uint BfPlayer = 0x8, BfAttackable = 0x10, BfVendor = 0x200;
+    private const uint BfPlayerKiller = 0x20, BfPkLite = 0x2000000;
     private const uint TypeCreature = 0x10u, TypePortal = 0x10000u, TypeLifeStone = 0x10000000u;
     private const uint STypeLongDesc = 16u;
 
@@ -74,6 +75,26 @@ internal sealed class RynthRadarUi
 
     internal void SetMapData(DungeonMapUi mapData) => _mapData = mapData;
     public void SetWorldObjectCache(WorldObjectCache cache) => _objectCache = cache;
+
+    /// <summary>
+    /// The share (0..1) of the dungeon's flat floor the radar has painted as visited this visit, for
+    /// /ra dunroute where; null when the radar hasn't drawn this landblock (its snapshot drives the
+    /// painting, so a closed radar knows nothing). Pump thread, as the snapshot.
+    /// </summary>
+    internal double? ExploredShare(uint landblock)
+    {
+        var map = _mapData;
+        if (map?._floorCells is null || map._cachedLandblock != landblock || _visitedLandblock != landblock) return null;
+        int total = 0, seen = 0;
+        foreach (var (_, cells) in map._floorCells)
+            foreach (var ((gx, gy), ctype) in cells)
+            {
+                if (ctype != DungeonMapUi.CellType.Flat) continue;
+                total++;
+                if (_visitedCells.Contains((gx, gy))) seen++;
+            }
+        return total == 0 ? null : (double)seen / total;
+    }
 
     // ── Visited strip cache ─────────────────────────────────────────────
 
@@ -497,9 +518,14 @@ internal sealed class RynthRadarUi
         // Fellowship membership changes while you stand there: asked live (a cached id lookup).
         if (kind == KindPlayer && IsFellowId?.Invoke(wo.Id) == true)
             kind = KindFellow;
+        // Changes while they stand there too (a death takes it off for a while): asked live.
+        bool pk = kind == KindPlayer && _host.HasGetObjectBitfield
+            && _host.TryGetObjectBitfield((uint)wo.Id, out uint pbf) && (pbf & (BfPlayerKiller | BfPkLite)) != 0;
         payload.Markers.Add(new RadarMarker
         {
             Kind = kind,
+            Pk = pk,
+            Ally = kind == KindPlayer && Allegiance.Same(_host, _host.GetPlayerId(), (uint)wo.Id),   // people swear and break: asked live
             X = x, Y = y, Z = z,
             Label = wo.Name, // Dungeon Map labels; the Radar's hover tooltip
             Id = (uint)wo.Id,

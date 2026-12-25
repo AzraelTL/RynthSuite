@@ -74,6 +74,10 @@ internal sealed class RadarVisitedLayer
 internal sealed class RadarMarker
 {
     [JsonPropertyName("kind")]  public byte    Kind  { get; set; }
+    // With KindPlayer: a player killer (PK or PK Lite). Engines before 2026-12-21 skip it.
+    [JsonPropertyName("pk")]    public bool    Pk    { get; set; }
+    // With KindPlayer: a member of your allegiance. Engines before 2026-12-22 skip it.
+    [JsonPropertyName("ally")]  public bool    Ally  { get; set; }
     [JsonPropertyName("x")]     public float   X     { get; set; } // world-space
     [JsonPropertyName("y")]     public float   Y     { get; set; }
     [JsonPropertyName("z")]     public float   Z     { get; set; }

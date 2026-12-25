@@ -52,11 +52,19 @@ internal static class BuffTests
         r.Add("rebuff: permanent, expired, and two enchantments in one family", RebuffPermanentAndDuplicates);
         r.Add("rebuff: a higher tier is only chased above the tier that has landed", RebuffTierUpgrade);
         r.Add("rebuff: a chat-confirmed item spell counts as on", ItemSpellFromChat);
+        r.Add("item timers: a cast on one worn piece does not refresh the rest", OnePieceKeepsTheRest);
+        r.Add("item timers: a cast on something not worn is not your armor", NotWornIsNotArmor);
+        r.Add("item timers: 'surpassed by' records nothing and the spell rests", SurpassedRecordsNothing);
+        r.Add("item timers: a failed recast keeps the earlier cast's timer", FailedRecastKeepsTimer);
+        r.Add("item timers: an empty first read is only believed if it lasts", EmptyFirstReadWaits);
         r.Add("rebuff: our own lower tier under an expiring higher one counts as on", RebuffUnderExpiringHigherTier);
         r.Add("rebuff: cast over item-granted buffs (CastBuffsOverItemBuffs on)", RebuffOverItemBuffs);
         r.Add("rebuff: CastBuffsOverItemBuffs defaults on, loads, saves, bridges", OverItemBuffsSetting);
         r.Add("buff toggles: by default every prot and bane is cast", TogglesDefaultAllOn);
         r.Add("buff toggles: an unticked prot or bane is never cast and never holds NeedsAnyBuff", UntickedSkipped);
+        r.Add("buff lists: Extra Buff Spells join the list in use, one per family, no heals", ExtraBuffSpells);
+        r.Add("buff lists: a blacklisted family is never cast and never holds NeedsAnyBuff", BlacklistedFamilies);
+        r.Add("buff lists: both lists save, load, copy and bridge; absent = unchanged", BuffListsSetting);
         r.Add("buff toggles: an old profile loads all on; the list saves, copies and bridges", TogglesSetting);
 
         r.Add("buff order: Creature Enchantment, Focus, Willpower, Life Magic come first", PriorityOrder);
@@ -78,6 +86,7 @@ internal static class BuffTests
         r.Add("buff timers: tier-8 weapon auras last 90 minutes", TierEightAuras);   // was a known failure; fixed by 9a317a8
         r.Add("buff chat: another player's speech can't record a buff timer", SpeechIsNotACast);   // was a known failure; fixed by 0e384d2
         r.Add("buff school: Armor Tinkering Expertise is a Creature Enchantment spell", ArmorTinkeringSchool);   // was a known failure
+        r.Add("mana floor: under Get Mana At with nothing to refill mana, buffs go on while a heal's mana is kept (R-20261029-103248-ce48)", ManaFloorNoRefill);
         r.Add("buff upgrade: in a force run, the priority buffs go first, then the families cast before the skill rose are recast a level higher", UpgradeInRun);
         r.Add("buff upgrade: the next pass recasts every buff a level higher once the skill allows it; equal level or a lower skill casts nothing", UpgradeNextPass);
         r.Add("buff upgrade: a higher level learned from a scroll is cast at once (the spellbook is read again)", UpgradeAfterScroll);
@@ -100,6 +109,13 @@ internal static class BuffTests
         r.Add("buff upgrade: a confirmed upgrade resets the no-show count", UpgradeConfirmedResetsNoShows);
         r.Add("buff upgrade: Cancel Buffing ends the pending upgrade", UpgradeCancelEndsPending);
         r.Add("buff upgrade: an upgrade that would leave mana under the reserve waits for Stamina to Mana, then goes", UpgradeWaitsForManaReserve);
+
+        // Spotted by SilentKelpie (rynth PR #12); re-implemented here.
+        r.Add("no components: a buff refused for components drops a level, not the buff; none left leaves it out", NoComponentsBuffDropsALevel);
+        r.Add("no components: more scarabs or tapers lift the list; the first reading only sets the base", NoComponentsLiftedByRestock);
+        r.Add("no components: a refusal after a later cast (combat's) leaves the pending buff alone", NoComponentsRefusalForTheLastCast);
+        r.Add("no components: the warning shows once per spell per 2 min, closes on OK or after 30 s, and not with the setting off", NoComponentsWarningHud);
+        r.Add("no components: Show No Components Warning defaults on, copies with the profile, is in the settings map", NoComponentsWarningSetting);
     }
 
     // ── Rig ───────────────────────────────────────────────────────────────────
@@ -633,6 +649,7 @@ internal static class BuffTests
         Check.True(payload != null && payload.CastBuffsOverItemBuffs == null, "an older engine's payload has no value");
         var s = new LegacyUiSettings { CastBuffsOverItemBuffs = false };
         var dash = (LegacyDashboardRenderer)RuntimeHelpers.GetUninitializedObject(typeof(LegacyDashboardRenderer));
+        typeof(LegacyDashboardRenderer).GetField("_profileLoaded", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(dash, true);   // a stand-in with its profile in memory
         typeof(LegacyDashboardRenderer).GetField("_settings", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(dash, s);
         typeof(LegacyDashboardRenderer).GetField("_advancedSettingsUi", BindingFlags.NonPublic | BindingFlags.Instance)!
             .SetValue(dash, new LegacyAdvancedSettingsUi(s));   // BuildSettingsJson reads its crafting state
@@ -756,6 +773,7 @@ internal static class BuffTests
         var s = new LegacyUiSettings();
         s.SetBuffEnabled("Frost Bane", false);
         var dash = (LegacyDashboardRenderer)RuntimeHelpers.GetUninitializedObject(typeof(LegacyDashboardRenderer));
+        typeof(LegacyDashboardRenderer).GetField("_profileLoaded", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(dash, true);   // a stand-in with its profile in memory
         typeof(LegacyDashboardRenderer).GetField("_settings", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(dash, s);
         typeof(LegacyDashboardRenderer).GetField("_advancedSettingsUi", BindingFlags.NonPublic | BindingFlags.Instance)!
             .SetValue(dash, new LegacyAdvancedSettingsUi(s));
@@ -765,6 +783,113 @@ internal static class BuffTests
         Check.True(s.IsBuffDisabled("Frost Bane"), "a save without the list leaves it alone");
         dash.ApplySettingsJson("{\"DisabledBuffs\":[]}");
         Check.Eq(s.DisabledBuffs.Count, 0, "a save with an empty list ticks everything");
+    }
+
+    // ── Extra Buff Spells and Blacklisted Buff Families (the Classic Buffs tab) ──
+
+    private static int CatalogId(string name) => SpellCatalog.GetByName(name)!.Id;
+    private static int CatalogFamily(string name) => SpellCatalog.GetByName(name)!.FamilyId;
+
+    private static void ExtraBuffSpells()
+    {
+        SpellCatalog.EnsureLoaded();
+        // A profile of one prot; the extras add a bane on top of it.
+        var rig = ProtBaneRig();
+        var profile = new BuffProfile { Name = "prot only" };
+        profile.Entries.Add(BuffProfileStore.EntryFor(SpellCatalog.Get(CatalogId("Fire Protection Self VI"))!));
+        rig.B.ApplyBuffProfile(profile);
+        Check.Eq(string.Join(",", rig.B.BuildDynamicBuffList()), "Fire Protection Self", "the profile alone");
+
+        rig.S.ExtraBuffSpellIds = new List<int>
+        {
+            CatalogId("Frost Bane I"),             // a bane the profile doesn't name: added
+            CatalogId("Fire Protection Self III"), // the family the profile already casts: left out
+            CatalogId("Frost Bane IV"),            // the same line twice: once
+            CatalogId("Heal Self I"),              // a heal, not a buff: left out
+        };
+        Check.Eq(string.Join(",", rig.B.BuildDynamicBuffList()), "Fire Protection Self,Frost Bane", "the extra bane joins the end, once");
+        Check.Eq(rig.B.SkillFor("Frost Bane"), AcSkillType.ItemEnchantment, "the extra spell's school picks the casting skill");
+        rig.Live(("Strength Self I", 3000));
+        var cast = CastAll(rig, out bool done);
+        Check.Eq(string.Join(", ", cast), "Fire Protection Self VI, Frost Bane VI", "both cast, at the best level known");
+        Check.True(done, "then nothing is left");
+
+        // The built-in list already holds every prot and bane: an extra of one adds nothing.
+        var built = ProtBaneRig();
+        int before = built.B.BuildDynamicBuffList().Count;
+        built.S.ExtraBuffSpellIds = new List<int> { CatalogId("Flame Bane II") };
+        Check.Eq(built.B.BuildDynamicBuffList().Count, before, "an extra already in the built-in list adds nothing");
+        built.S.ExtraBuffSpellIds = new List<int>();
+        Check.Eq(built.B.ExtraBuffKeys.Count, 0, "an emptied list is noticed");
+    }
+
+    private static void BlacklistedFamilies()
+    {
+        SpellCatalog.EnsureLoaded();
+        var rig = ProtBaneRig();
+        rig.S.BlacklistedBuffFamilies = new List<int> { CatalogFamily("Fire Protection Self I"), CatalogFamily("Flame Bane I") };
+        var list = rig.B.BuildDynamicBuffList();
+        Check.False(list.Contains("Fire Protection Self"), "a blacklisted prot leaves the built-in list");
+        Check.False(list.Contains("Flame Bane"), "a blacklisted bane leaves the built-in list");
+        Check.True(list.Contains("Cold Protection Self") && list.Contains("Frost Bane"), "the others stay");
+        Check.Eq(rig.B.FindBestSpellId("Fire Protection Self", AcSkillType.LifeMagic), 0, "a blacklisted family never resolves to a spell");
+        rig.Live(("Strength Self I", 3000));
+        var cast = CastAll(rig, out bool done);
+        Check.Eq(string.Join(", ", cast), "Cold Protection Self VI, Frost Bane VI", "only the others are cast");
+        Check.True(done, "the batch can finish with the blacklisted ones off");
+
+        var idle = ProtBaneRig();
+        idle.S.BlacklistedBuffFamilies = new List<int> { CatalogFamily("Fire Protection Self I"), CatalogFamily("Flame Bane I") };
+        idle.Live(("Cold Protection Self VI", 3000));
+        idle.B.OnChatWindowText("You cast Frost Bane VI on Rune Robe", 7);
+        Check.False(idle.B.NeedsAnyBuff(), "blacklisted and off doesn't hold Buffing");
+
+        // It wins over a buff profile and over Extra Buff Spells too.
+        var prof = ProtBaneRig();
+        var profile = new BuffProfile { Name = "both" };
+        profile.Entries.Add(BuffProfileStore.EntryFor(SpellCatalog.Get(CatalogId("Cold Protection Self VI"))!));
+        profile.Entries.Add(BuffProfileStore.EntryFor(SpellCatalog.Get(CatalogId("Flame Bane VI"))!));
+        prof.B.ApplyBuffProfile(profile);
+        prof.S.ExtraBuffSpellIds = new List<int> { CatalogId("Frost Bane I") };
+        prof.S.BlacklistedBuffFamilies = new List<int> { CatalogFamily("Flame Bane I"), CatalogFamily("Frost Bane I") };
+        Check.Eq(string.Join(",", prof.B.BuildDynamicBuffList()), "Cold Protection Self", "a profile spell and an extra of a blacklisted family both leave");
+    }
+
+    private static void BuffListsSetting()
+    {
+        var old = JsonSerializer.Deserialize("{\"EnableBuffing\":true}", RynthAiJsonContext.Default.LegacyUiSettings);
+        Check.True(old != null && old.ExtraBuffSpellIds.Count == 0 && old.BlacklistedBuffFamilies.Count == 0, "a profile saved before the lists: both empty");
+        var nul = JsonSerializer.Deserialize("{\"ExtraBuffSpellIds\":null,\"BlacklistedBuffFamilies\":null}", RynthAiJsonContext.Default.LegacyUiSettings);
+        Check.True(nul != null && nul.ExtraBuffSpellIds.Count == 0 && nul.BlacklistedBuffFamilies.Count == 0, "null lists: empty");
+        var some = new LegacyUiSettings { ExtraBuffSpellIds = new List<int> { 1523, 20 }, BlacklistedBuffFamilies = new List<int> { 170 } };
+        var back = JsonSerializer.Deserialize(JsonSerializer.Serialize(some, RynthAiJsonContext.Default.LegacyUiSettings),
+            RynthAiJsonContext.Default.LegacyUiSettings);
+        Check.True(back != null && back.ExtraBuffSpellIds.SequenceEqual(new[] { 1523, 20 }) && back.BlacklistedBuffFamilies.SequenceEqual(new[] { 170 }),
+            "both lists save and load");
+
+        var copy = typeof(LegacyDashboardRenderer).GetMethod("CopySettings", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var dst = new LegacyUiSettings();
+        var dirty = new LegacyUiSettings { ExtraBuffSpellIds = new List<int> { 20, 0, 20, -3, 1523 }, BlacklistedBuffFamilies = new List<int> { 170, 170 } };
+        copy.Invoke(null, new object[] { dirty, dst });
+        Check.True(dst.ExtraBuffSpellIds.SequenceEqual(new[] { 20, 1523 }) && dst.BlacklistedBuffFamilies.SequenceEqual(new[] { 170 }),
+            "a profile load keeps each id once, positive only");
+        copy.Invoke(null, new object[] { old!, dst });
+        Check.True(dst.ExtraBuffSpellIds.Count == 0 && dst.BlacklistedBuffFamilies.Count == 0, "an old profile loads them empty");
+
+        // Engine Settings face: sent out; an engine without the fields leaves them alone.
+        var s = new LegacyUiSettings { ExtraBuffSpellIds = new List<int> { 1523 }, BlacklistedBuffFamilies = new List<int> { 170 } };
+        var dash = (LegacyDashboardRenderer)RuntimeHelpers.GetUninitializedObject(typeof(LegacyDashboardRenderer));
+        typeof(LegacyDashboardRenderer).GetField("_profileLoaded", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(dash, true);
+        typeof(LegacyDashboardRenderer).GetField("_settings", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(dash, s);
+        typeof(LegacyDashboardRenderer).GetField("_advancedSettingsUi", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .SetValue(dash, new LegacyAdvancedSettingsUi(s));
+        var sent = JsonSerializer.Deserialize(dash.BuildSettingsJson(), RynthAiJsonContext.Default.SettingsBridgePayload);
+        Check.True(sent?.ExtraBuffSpellIds != null && sent.ExtraBuffSpellIds.SequenceEqual(new[] { 1523 })
+                   && sent.BlacklistedBuffFamilies != null && sent.BlacklistedBuffFamilies.SequenceEqual(new[] { 170 }), "sent to the engine");
+        dash.ApplySettingsJson("{\"PatrolOnLogin\":false}");
+        Check.True(s.ExtraBuffSpellIds.Count == 1 && s.BlacklistedBuffFamilies.Count == 1, "a save without them leaves them alone");
+        dash.ApplySettingsJson("{\"ExtraBuffSpellIds\":[20,1523],\"BlacklistedBuffFamilies\":[]}");
+        Check.True(s.ExtraBuffSpellIds.SequenceEqual(new[] { 20, 1523 }) && s.BlacklistedBuffFamilies.Count == 0, "a save with them replaces them");
     }
 
     private static BuffRig ArmorRig()
@@ -795,6 +920,102 @@ internal static class BuffTests
         dead.Live(("Strength Self I", 600));   // some player enchantment ...
         dead.Live();                           // ... then the registry drops to zero: a death
         Check.True(dead.B.NeedsAnyBuff(), "after a death wipes the registry, item spells are recast too");
+    }
+
+    private const uint Robe = 0x80000501, Helm = 0x80000502;
+
+    /// <summary>ArmorRig wearing a Rune Robe and a Rune Helm, on a clock the test moves.</summary>
+    private static (BuffRig Rig, Action<double> At) WornRig()
+    {
+        var rig = ArmorRig();
+        foreach (var (id, name, slot) in new[] { (Robe, "Rune Robe", 0x200), (Helm, "Rune Helm", 0x1) })
+        {
+            FakeHost.Names[id] = name;
+            FakeHost.ItemTypes[id] = 0x2;
+            FakeHost.Ints[(id, 9)] = slot;    // where it can be worn
+            FakeHost.Ints[(id, 10)] = slot;   // where it is worn
+        }
+        rig.B.SetWorldObjectCache(FakeHost.MakeCache(rig.Host, Player, new[] { Robe, Helm }));
+        DateTime t0 = new(2026, 12, 22, 12, 0, 0), now = t0;
+        RynthClock.TestNow = () => now;
+        return (rig, seconds => now = t0.AddSeconds(seconds));
+    }
+
+    private static DateTime[] ItemExpiries(BuffRig rig) =>
+        Fld<System.Collections.IDictionary>(rig.B, "_itemSpellTimers").Values.Cast<object>()
+            .Select(v => (DateTime)v.GetType().GetField("ExpiresAt")!.GetValue(v)!).ToArray();
+
+    private static void OnePieceKeepsTheRest()
+    {
+        try
+        {
+            var (rig, at) = WornRig();
+            rig.B.OnChatWindowText("You cast Impenetrability VI on Rune Robe", 7);
+            rig.B.OnChatWindowText("You cast Impenetrability VI on Rune Helm", 7);
+            DateTime first = ItemExpiries(rig).Single();
+            at(1800);
+            rig.B.OnChatWindowText("You cast Impenetrability VI on Rune Robe", 7);   // by hand, the robe only
+            Check.True(ItemExpiries(rig).Single() == first, "the helm's cast still sets the time");
+            rig.B.OnChatWindowText("You cast Impenetrability VI on Rune Helm", 7);
+            Check.True(ItemExpiries(rig).Single() == first.AddSeconds(1800), "both recast: the timer moves");
+        }
+        finally { RynthClock.TestNow = null; }
+    }
+
+    private static void NotWornIsNotArmor()
+    {
+        try
+        {
+            var (rig, _) = WornRig();
+            rig.B.OnChatWindowText("You cast Impenetrability VI on Borrowed Breastplate", 7);
+            Check.Eq(ItemExpiries(rig).Length, 0, "not on anything worn");
+            Check.True(rig.B.NeedsAnyBuff(), "so your armor still needs it");
+        }
+        finally { RynthClock.TestNow = null; }
+    }
+
+    private static void SurpassedRecordsNothing()
+    {
+        try
+        {
+            var (rig, at) = WornRig();
+            rig.B.OnChatWindowText("You cast Impenetrability VI on Rune Robe, but it is surpassed by Impenetrability VII", 7);
+            Check.Eq(ItemExpiries(rig).Length, 0, "nothing recorded");
+            Check.False(rig.B.NeedsAnyBuff(), "resting, not cast again and again");
+            at(660);
+            Check.True(rig.B.NeedsAnyBuff(), "tried again after the rest");
+            rig.B.OnChatWindowText("You cast Impenetrability VI on Rune Robe, but it is surpassed by Impenetrability VII", 7);
+            rig.B.OnChatWindowText("You cast Impenetrability VI on Rune Helm", 7);
+            Check.Eq(ItemExpiries(rig).Length, 1, "a piece that took it is recorded");
+        }
+        finally { RynthClock.TestNow = null; }
+    }
+
+    private static void FailedRecastKeepsTimer()
+    {
+        var rig = ArmorRig();
+        rig.B.OnChatWindowText("You cast Impenetrability VI on Rune Robe", 7);
+        foreach (string failure in new[] { "Your spell fizzled.", "You're too busy!", "You don't have enough Mana to cast this spell." })
+        {
+            SetFld(rig.B, "_pendingSpellId", Id("Impenetrability VI"));
+            rig.B.OnChatWindowText(failure, 7);
+            Check.Eq(ItemExpiries(rig).Length, 1, "still on after: " + failure);
+        }
+    }
+
+    private static void EmptyFirstReadWaits()
+    {
+        try
+        {
+            var (rig, at) = WornRig();
+            rig.B.OnChatWindowText("You cast Impenetrability VI on Rune Robe", 7);
+            rig.Live();   // the first read of the session, maybe before the registry is filled
+            Check.Eq(ItemExpiries(rig).Length, 1, "not believed yet");
+            at(25);
+            rig.Live();
+            Check.Eq(ItemExpiries(rig).Length, 0, "still empty: a death, recast");
+        }
+        finally { RynthClock.TestNow = null; }
     }
 
     private static void SpeechIsNotACast()
@@ -1217,6 +1438,85 @@ internal static class BuffTests
         Check.Eq(Show(up), "Incantation of Strength Self", "recast to reach the cap again");
         var line = FakeHost.Logs.LastOrDefault(l => l.Contains("[Buff] upgrade:")) ?? "";
         Check.True(line.Contains("level 6 -> 7 (Incantation of Strength Self)"), "the line says 6 -> 7, the level counted: " + line);
+    }
+
+    // A report (DreamWeave, 2026-10-29: "Buffing seems to be getting stuck"): logged in at
+    // 209/207 mana, the first buffs took max mana to 536, the same 209 read 39% under Get Mana At
+    // 40%, and with no Stamina to Mana known and no mana potion every buff after waited on regen.
+    private static BuffRig FloorRig(bool knowStaminaToMana, uint mana, uint stamina = 383)
+    {
+        FakeHost.Reset();
+        foreach (var row in SpellTable.Rows)
+            if (knowStaminaToMana || !row.Name.StartsWith("Stamina to Mana", StringComparison.Ordinal))
+                FakeHost.Spellbook.Add((uint)row.Id);
+        FakeHost.Skills[(Player, STypeCreature)] = (300, 2);
+        FakeHost.Skills[(Player, STypeLife)] = (300, 2);
+        FakeHost.Skills[(Player, STypeItem)] = (300, 2);
+        FakeHost.WeaponCalls = true;
+        FakeHost.CombatModeValue = CombatMode.Magic;
+        var rig = new BuffRig();
+        rig.B.SetWorldObjectCache(FakeHost.MakeCache(rig.Host, Player, Array.Empty<uint>()));
+        BuffManager.ManaCostOverride = id => LevelOf(id) * 10;
+        rig.S.IsMacroRunning = true;
+        rig.S.SpellCastIntervalMs = 0;
+        rig.S.GetManaAt = 40; rig.S.TopOffMana = 40;
+        rig.S.HealAt = 0; rig.S.TopOffHP = 0; rig.S.EmergencyHealAt = 0; rig.S.StaminaToHealthAt = 0;
+        rig.S.RestamAt = 0; rig.S.TopOffStam = 0; rig.S.UsePotions = false;
+        rig.V.MaxHealth = 400; rig.V.CurrentHealth = 400;
+        rig.V.MaxStamina = 383; rig.V.CurrentStamina = stamina;
+        rig.V.MaxMana = 536; rig.V.CurrentMana = mana;
+        var at = FakeClock(rig);
+        at(0);
+        rig.B.MarkLiveBuffsReadyForTests();
+        rig.Live(("Strength Self I", 3000));
+        rig.B.ForceFullRebuff();
+        return rig;
+    }
+
+    private static int FloorBeats(BuffRig rig, int n)
+    {
+        int before = FakeHost.Casts.Count;
+        for (int i = 0; i < n; i++)
+        {
+            rig.B.OnHeartbeat();
+            if (FakeHost.Casts.Count > before)
+            {
+                int id = FakeHost.Casts.Last().SpellId;
+                rig.B.OnChatWindowText($"You cast {NameOf(id)} on {(BuffManager.IsItemEnchantment(NameOf(id)) ? "Rune Robe" : "yourself")}", 7);
+                SetFld(rig.B, "_lastCastAttempt", DateTime.Now.AddSeconds(-10));
+                SetFld(rig.B, "_lastSelfBuffPollAt", DateTime.MinValue);
+            }
+        }
+        return FakeHost.Casts.Count - before;
+    }
+
+    private static void ManaFloorNoRefill()
+    {
+        // The report: 209/536 (39%), Get Mana At 40%, no Stamina to Mana, no potion. Buffs go.
+        var r = FloorRig(knowStaminaToMana: false, mana: 209);
+        int keep = r.B.ManaFloorHealReserve();
+        Check.True(keep > 0, $"a heal's mana is kept ({keep})");
+        int sent = FloorBeats(r, 6);
+        Check.True(sent > 0, $"buffs are cast under the floor (sent {sent}, last skip: {r.B.LastBuffSkipReason})");
+        Check.True(FakeHost.Casts.All(c => !NameOf(c.SpellId).StartsWith("Stamina to Mana", StringComparison.Ordinal)), "no Stamina to Mana (none is known)");
+        Check.True(FakeHost.Logs.Count(l => l.Contains("nothing can refill it") && l.Contains("buffing goes on")) == 1, "logged once");
+
+        // Down near the heal reserve: buffing waits, and the line names every source's reason.
+        var low = FloorRig(knowStaminaToMana: false, mana: (uint)(keep + 10));
+        Check.Eq(FloorBeats(low, 6), 0, "under a heal's mana plus a buff: buffing waits");
+        string line = FakeHost.Logs.LastOrDefault(l => l.Contains("buffing waits: mana")) ?? "";
+        Check.True(line.Contains("Stamina to Mana: no known") && line.Contains("mana potion: Use Potions is off") && line.Contains("for healing"),
+            "the line gives each reason: " + line);
+
+        // Stamina to Mana known, stamina under its line: the floor still refills first, as before
+        // (Revitalize for stamina, then Stamina to Mana); no buff goes while it can refill.
+        var s2m = FloorRig(knowStaminaToMana: true, mana: 209, stamina: 20);
+        FloorBeats(s2m, 6);
+        var sentNames = FakeHost.Casts.Select(c => NameOf(c.SpellId)).ToList();
+        Check.True(sentNames.Count > 0 && sentNames.All(n => n.StartsWith("Revitalize", StringComparison.Ordinal) || n.StartsWith("Stamina to Mana", StringComparison.Ordinal)
+                                                         || n.Contains("Revitalize") || n.Contains("Stamina to Mana")),
+            "Stamina to Mana known: only refills go, no buff: " + string.Join(", ", sentNames));
+        Check.Eq(FakeHost.Logs.Count(l => l.Contains("buffing goes on")), 0, "the no-refill path isn't taken");
     }
 
     private static T Fld<T>(BuffManager b, string name) => (T)typeof(BuffManager).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(b)!;
@@ -1677,7 +1977,8 @@ internal static class BuffTests
         var list = rig.B.BuildDynamicBuffList();
         Check.Eq(string.Join(", ", list.Take(4)), string.Join(", ", Head), "Creature Enchantment, Focus, Willpower, Life Magic first");
         int strength = list.IndexOf("Strength Self"), heavy = list.IndexOf("Heavy Weapon Mastery"), armor = list.IndexOf("Armor Self");
-        Check.True(strength == 4, $"everything else follows, Strength next (at {strength})");
+        Check.Eq(list.IndexOf("Mana Conversion Mastery"), 4, "Mana Conversion Mastery right after the head (R-20261119-195743-1993)");
+        Check.True(strength == 5, $"everything else follows, Strength next (at {strength})");
         Check.True(strength < heavy && heavy < armor, "and keeps its old order (attributes, masteries, prots)");
         Check.True(list.IndexOf("Blood Drinker Self") > armor, "weapon auras stay after the prots");
 
@@ -2060,6 +2361,7 @@ internal static class BuffTests
         Check.True(payload != null && payload.SkipUnusableBuffs == null, "an older engine's payload has no value");
         var s = new LegacyUiSettings { SkipUnusableBuffs = false };
         var dash = (LegacyDashboardRenderer)RuntimeHelpers.GetUninitializedObject(typeof(LegacyDashboardRenderer));
+        typeof(LegacyDashboardRenderer).GetField("_profileLoaded", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(dash, true);   // a stand-in with its profile in memory
         typeof(LegacyDashboardRenderer).GetField("_settings", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(dash, s);
         typeof(LegacyDashboardRenderer).GetField("_advancedSettingsUi", BindingFlags.NonPublic | BindingFlags.Instance)!
             .SetValue(dash, new LegacyAdvancedSettingsUi(s));
@@ -2077,5 +2379,159 @@ internal static class BuffTests
         Check.Eq(entry.Get(), "1", "reads on");
         entry.Set("0");
         Check.False(live.SkipUnusableBuffs, "and sets off");
+    }
+
+    // ── Missing components (Spotted by SilentKelpie, rynth PR #12; re-implemented here) ──
+
+    private const string NoComps = "You don't have all the components for this spell.";
+
+    /// <summary>Tier 6 Creature Enchantment in Magic stance, knowing Strength Self IV to VI and nothing else.</summary>
+    private static BuffRig StrengthRig()
+    {
+        FakeHost.Reset();
+        Know("Strength Self IV", "Strength Self V", "Strength Self VI");
+        FakeHost.Skills[(Player, STypeCreature)] = (300, 2);
+        FakeHost.WeaponCalls = true;
+        FakeHost.CombatModeValue = CombatMode.Magic;
+        var rig = new BuffRig();
+        rig.S.SpellCastIntervalMs = 0;
+        rig.Live(("Fire Protection Self I", 3000));   // a registry read, with none of ours on
+        return rig;
+    }
+
+    /// <summary>One pass of the buff loop (a few tries); the spell it cast, or null.</summary>
+    private static string? CastOnce(BuffRig rig)
+    {
+        for (int i = 0; i < 30; i++)
+        {
+            int before = FakeHost.Casts.Count;
+            CastSelfBuffs.Invoke(rig.B, null);
+            if (FakeHost.Casts.Count > before) return NameOf(FakeHost.Casts[^1].SpellId);
+            System.Threading.Thread.Sleep(20);
+        }
+        return null;
+    }
+
+    private static void NoComponentsBuffDropsALevel()
+    {
+        var rig = StrengthRig();
+        Check.Eq(CastOnce(rig), "Strength Self VI", "the top level the skill allows");
+        rig.B.OnChatWindowText(NoComps, 0);
+        Check.True(rig.Sm.LacksComponents(Id("Strength Self VI")), "that level is passed over");
+        Check.True(FakeHost.Chat.Any(c => c.Contains("No components for Strength Self VI: buffing with a lower level")), "chat says so");
+        Check.False(FakeHost.Chat.Any(c => c.Contains("Skipping Strength Self VI")), "the buff is not parked");
+        Check.Eq(NameOf(rig.B.FindBestSpellId("Strength Self", AcSkillType.CreatureEnchantment)), "Strength Self V", "the picker drops a level");
+        Check.Eq(CastOnce(rig), "Strength Self V", "and the next pass casts it");
+
+        rig.B.OnChatWindowText(NoComps, 0);
+        Check.Eq(NameOf(rig.B.FindBestSpellId("Strength Self", AcSkillType.CreatureEnchantment)), "Strength Self IV", "refused again: one more level down");
+        rig.Sm.MarkNoComponents(Id("Strength Self IV"));
+        Check.Eq(rig.B.FindBestSpellId("Strength Self", AcSkillType.CreatureEnchantment), 0, "no castable level left: the buff is left out");
+
+        // The other refusals still park the buff as before.
+        var other = StrengthRig();
+        Check.Eq(CastOnce(other), "Strength Self VI", "control: cast");
+        other.B.OnChatWindowText("You must specify a target for this spell.", 0);
+        Check.False(other.Sm.LacksComponents(Id("Strength Self VI")), "not a components refusal: no level is passed over");
+        Check.True(FakeHost.Chat.Any(c => c.Contains("Skipping Strength Self VI") && c.Contains("the server refused it")), "it is parked, as before");
+    }
+
+    private static void NoComponentsLiftedByRestock()
+    {
+        var rig = StrengthRig();
+        int vi = Id("Strength Self VI");
+        rig.Sm.NoteComponentCounts(20, 10);   // the base
+        rig.Sm.MarkNoComponents(vi);
+        rig.Sm.NoteComponentCounts(20, 10);
+        Check.True(rig.Sm.LacksComponents(vi), "the same counts: still passed over");
+        rig.Sm.NoteComponentCounts(19, 9);
+        Check.True(rig.Sm.LacksComponents(vi), "fewer (spent): still passed over");
+        rig.Sm.NoteComponentCounts(19, 10);
+        Check.False(rig.Sm.LacksComponents(vi), "a taper more: lifted");
+        rig.Sm.MarkNoComponents(vi);
+        rig.Sm.NoteComponentCounts(25, 10);
+        Check.False(rig.Sm.LacksComponents(vi), "scarabs more: lifted");
+        Check.Eq(NameOf(rig.B.FindBestSpellId("Strength Self", AcSkillType.CreatureEnchantment)), "Strength Self VI", "the top level again");
+
+        var fresh = StrengthRig();
+        fresh.Sm.MarkNoComponents(vi);
+        fresh.Sm.NoteComponentCounts(50, 50);
+        Check.True(fresh.Sm.LacksComponents(vi), "the first reading is only the base");
+        Check.Eq(SpellManager.NoComponentsSec, 600.0, "ten minutes");
+    }
+
+    private static void NoComponentsRefusalForTheLastCast()
+    {
+        var rig = StrengthRig();
+        Check.Eq(CastOnce(rig), "Strength Self VI", "the buff goes out");
+        int vi = Id("Strength Self VI");
+        Check.Eq(rig.B.PendingSpellId, vi, "and is pending");
+        // Combat sends an attack after it; the refusal that follows answers the attack.
+        Check.True(RynthCore.Plugin.Shared.ActionPacer.CastSpellFor(rig.Host, 0x50000F00, Id("Flame Bolt VI"), "Combat", "Flame Bolt VI"), "an attack goes out after it");
+        rig.B.OnChatWindowText(NoComps, 0);
+        Check.Eq(rig.B.PendingSpellId, vi, "the buff is still pending");
+        Check.False(rig.Sm.LacksComponents(vi), "the buff's level is not passed over");
+        Check.True(FakeHost.Logs.Any(l => l.Contains("refusal is for the last cast sent (Flame Bolt VI)")), "logged whose it is");
+    }
+
+    private static void NoComponentsWarningHud()
+    {
+        long now = 1_000_000;
+        bool on = true;
+        var hud = new RynthCore.Plugin.RynthAi.Huds.CastWarningHud(() => on, () => now);
+        Check.True(hud.Current() == null, "nothing up at first");
+        hud.Post("Strength Self VI", "RynthAi buffs with a lower level of it instead.");
+        Check.Eq(hud.Current()?.Spell, "Strength Self VI", "up, naming the spell");
+        now += 10_000;
+        hud.Post("Strength Self VI", "again");
+        Check.Eq(hud.Current()?.Body, "RynthAi buffs with a lower level of it instead.", "the same spell within 2 min changes nothing");
+        hud.Dismiss();
+        Check.True(hud.Current() == null, "OK closes it");
+        hud.Post("Strength Self VI", "again");
+        Check.True(hud.Current() == null, "and the same spell doesn't bring it back within 2 min");
+        hud.Post("Flame Bolt VI", "RynthAi attacks with a lower level of it instead.");
+        Check.Eq(hud.Current()?.Spell, "Flame Bolt VI", "another spell shows");
+        now += RynthCore.Plugin.RynthAi.Huds.CastWarningHud.ShownForMs + 1;
+        Check.True(hud.Current() == null, "it closes by itself after 30 s");
+        now += RynthCore.Plugin.RynthAi.Huds.CastWarningHud.RepeatSameMs;
+        hud.Post("Strength Self VI", "later");
+        Check.Eq(hud.Current()?.Body, "later", "after 2 min the same spell shows again");
+        on = false;
+        Check.True(hud.Current() == null, "turning the setting off closes it");
+        hud.Post("Focus Self VI", "x");
+        Check.True(hud.Current() == null, "and nothing shows while off");
+    }
+
+    private static void NoComponentsWarningSetting()
+    {
+        Check.True(new LegacyUiSettings().ShowNoComponentsWarning, "a new profile: on");
+        var old = JsonSerializer.Deserialize("{\"EnableBuffing\":true}", RynthAiJsonContext.Default.LegacyUiSettings);
+        Check.True(old != null && old.ShowNoComponentsWarning, "a profile saved before the setting: on");
+        var copy = typeof(LegacyDashboardRenderer).GetMethod("CopySettings", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var dst = new LegacyUiSettings();
+        copy.Invoke(null, new object[] { new LegacyUiSettings { ShowNoComponentsWarning = false }, dst });
+        Check.False(dst.ShowNoComponentsWarning, "a profile with it off loads off");
+
+        var payload = JsonSerializer.Deserialize("{\"PatrolOnLogin\":false}", RynthAiJsonContext.Default.SettingsBridgePayload);
+        Check.True(payload != null && payload.ShowNoComponentsWarning == null, "an older engine's payload has no value");
+        var s = new LegacyUiSettings { ShowNoComponentsWarning = false };
+        var dash = (LegacyDashboardRenderer)RuntimeHelpers.GetUninitializedObject(typeof(LegacyDashboardRenderer));
+        typeof(LegacyDashboardRenderer).GetField("_profileLoaded", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(dash, true);
+        typeof(LegacyDashboardRenderer).GetField("_settings", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(dash, s);
+        typeof(LegacyDashboardRenderer).GetField("_advancedSettingsUi", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .SetValue(dash, new LegacyAdvancedSettingsUi(s));
+        var sent = JsonSerializer.Deserialize(dash.BuildSettingsJson(), RynthAiJsonContext.Default.SettingsBridgePayload);
+        Check.True(sent != null && sent.ShowNoComponentsWarning == false, "sent to the engine face");
+        dash.ApplySettingsJson("{\"PatrolOnLogin\":false}");
+        Check.False(s.ShowNoComponentsWarning, "a save without the field leaves it off");
+        dash.ApplySettingsJson("{\"ShowNoComponentsWarning\":true}");
+        Check.True(s.ShowNoComponentsWarning, "a save with it on turns it on");
+
+        var live = new LegacyUiSettings();
+        var map = ExpressionTests.Engine(settings: live).BuildSettingsMapPublic();
+        Check.True(map.TryGetValue("ShowNoComponentsWarning", out var entry), "in the settings map");
+        Check.Eq(entry.Get(), "1", "reads on");
+        entry.Set("0");
+        Check.False(live.ShowNoComponentsWarning, "and sets off");
     }
 }

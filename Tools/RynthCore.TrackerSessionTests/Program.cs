@@ -96,8 +96,20 @@ internal static partial class Program
         unsafe
         {
             Eq(RynthCore.Plugin.Shared.RynthAiHubApiV1.BaseStructSize, (uint)(8 + 10 * sizeof(nint)), "the hub table's base size (10 functions)");
-            Eq((uint)sizeof(RynthCore.Plugin.Shared.RynthAiHubApiV1), RynthCore.Plugin.Shared.RynthAiHubApiV1.BaseStructSize + (uint)sizeof(nint),
-               "SessionStatsMore appended right after the base");
+            // Append-only: each field added after the base sits at the offset readers check it by
+            // (VaultedDungeonsEnabled, BackAwayFrom and SetPlayerCounter came after SessionStatsMore).
+            RynthCore.Plugin.Shared.RynthAiHubApiV1 t = default;
+            byte* at = (byte*)&t;
+            Eq((int)((byte*)&t.SessionStatsMore - at), RynthCore.Plugin.Shared.RynthAiHubApiV1.SessionStatsMoreOffset, "SessionStatsMore appended right after the base");
+            Eq((int)((byte*)&t.VaultedDungeonsEnabled - at), RynthCore.Plugin.Shared.RynthAiHubApiV1.VaultedDungeonsEnabledOffset, "VaultedDungeonsEnabled next");
+            Eq((int)((byte*)&t.BackAwayFrom - at), RynthCore.Plugin.Shared.RynthAiHubApiV1.BackAwayFromOffset, "BackAwayFrom next");
+            Eq((int)((byte*)&t.SetPlayerCounter - at), RynthCore.Plugin.Shared.RynthAiHubApiV1.SetPlayerCounterOffset, "SetPlayerCounter next");
+            // LootActions, VendorSells and TradeGives (2026-11-26, RynthSort's pack jobs) came after SetPlayerCounter.
+            Eq((int)((byte*)&t.LootActions - at), RynthCore.Plugin.Shared.RynthAiHubApiV1.LootActionsOffset, "LootActions next");
+            Eq((int)((byte*)&t.VendorSells - at), RynthCore.Plugin.Shared.RynthAiHubApiV1.VendorSellsOffset, "VendorSells next");
+            Eq((int)((byte*)&t.TradeGives - at), RynthCore.Plugin.Shared.RynthAiHubApiV1.TradeGivesOffset, "TradeGives next");
+            Eq((uint)sizeof(RynthCore.Plugin.Shared.RynthAiHubApiV1), (uint)(RynthCore.Plugin.Shared.RynthAiHubApiV1.TradeGivesOffset + sizeof(nint)),
+               "TradeGives is the last field (a new one appends here, with its own offset check)");
         }
     }
 
@@ -128,6 +140,12 @@ internal static partial class Program
         BankIncome = 9_000,
         OwnSinceBank = 4_000,
         RecentLum = { (Now.AddMinutes(-2).Ticks, 300), (Now.AddMinutes(-1).Ticks, 700) },
+        DeathCountBase = 17,
+        DeathOpen = true,
+        BankSource = 2,
+        BankDead = true,
+        BankMovedUtcTicks = Now.AddMinutes(-7).Ticks,
+        OwnSinceMove = 1_234,
     };
 
     private static void SameState(TrackerSessionState a, TrackerSessionState b, string what)
@@ -157,6 +175,12 @@ internal static partial class Program
         Eq(a.BankIncome, b.BankIncome, what + " bankincome");
         Eq(a.OwnSinceBank, b.OwnSinceBank, what + " ownsincebank");
         Eq(string.Join(";", a.RecentLum), string.Join(";", b.RecentLum), what + " recentlum");
+        Eq(a.DeathCountBase, b.DeathCountBase, what + " deathsbase");
+        Eq(a.DeathOpen, b.DeathOpen, what + " deathopen");
+        Eq(a.BankSource, b.BankSource, what + " banksource");
+        Eq(a.BankDead, b.BankDead, what + " bankdead");
+        Eq(a.BankMovedUtcTicks, b.BankMovedUtcTicks, what + " bankmoved");
+        Eq(a.OwnSinceMove, b.OwnSinceMove, what + " ownsincemove");
     }
 
     // First read is the baseline; rises count; a drop only moves the baseline.
@@ -187,6 +211,8 @@ internal static partial class Program
         var s = Sample();
         s.XpBase = null; s.LumBase = null; s.RadBase = null; s.BankedBase = null; s.DrawnBase = null;
         s.BankLumBase = null;
+        s.DeathCountBase = null;
+        s.DeathOpen = false;
         s.RecentLum.Clear();
         s.MaxLevel = false;
         Check(TrackerSessionStore.TryParse(TrackerSessionStore.Serialize(s), out var back), "null baselines parse");
@@ -241,6 +267,21 @@ internal static partial class Program
         Eq(oldBack.RecentLum.Count, 0, "older save: no recent luminance");
         Check(!TrackerSessionStore.TryParse(good.Replace("lumown=5000", "lumown=x"), out _), "malformed new key rejected");
         Check(!TrackerSessionStore.TryParse(good.Replace("recentlum=", "recentlum=12"), out _), "malformed recent luminance rejected");
+
+        // A save written before the 2026-10-30 death keys (the live release's) carries on too.
+        string preDeaths = good;
+        foreach (string key in new[] { "deathsbase", "deathopen" })
+        {
+            int at = preDeaths.IndexOf("\n" + key + "=", StringComparison.Ordinal);
+            int end = preDeaths.IndexOf('\n', at + 1);
+            preDeaths = preDeaths.Remove(at, end - at);
+        }
+        Check(TrackerSessionStore.TryParse(preDeaths, out var preBack), "save without the 2026-10-30 keys parses");
+        Eq(preBack.DeathsTotal, Sample().DeathsTotal, "older save keeps its deaths");
+        Eq(preBack.DeathCountBase, (long?)null, "older save: no death counter baseline (its first read is one)");
+        Check(!preBack.DeathOpen, "older save: no death waiting for its counter");
+        Check(!TrackerSessionStore.TryParse(good.Replace("deathsbase=17", "deathsbase=?"), out _), "malformed death counter baseline rejected");
+        Check(!TrackerSessionStore.TryParse(good.Replace("deathopen=1", "deathopen=yes"), out _), "malformed death flag rejected");
     }
 
     private static void TestShouldRestore()

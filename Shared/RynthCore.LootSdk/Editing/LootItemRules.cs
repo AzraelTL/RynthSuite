@@ -35,10 +35,22 @@ public sealed class LootItemFacts
     /// <summary>The plugin knows it for a summoning essence (by WCID, icon, use requirement; added 2026-10-18).</summary>
     public bool IsPetEssence { get; set; }
 
+    /// <summary>
+    /// The item's description and use text (LongDesc, Use), for values only the text carries; empty when
+    /// unknown (added 2026-11-27: the slayer bonus, <see cref="SlayerText"/>).
+    /// </summary>
+    public string ItemText { get; set; } = string.Empty;
+
     public bool Stackable => MaxStackSize > 1 || StackSize > 1;
 
     public int Int(int key) => Ints.TryGetValue(key, out int v) ? v : 0;
-    public double Double(int key) => Doubles.TryGetValue(key, out double v) ? v : 0;
+
+    /// <summary>A float property; the slayer bonus (138) falls back to the item text when none was sent.</summary>
+    public double Double(int key)
+    {
+        double v = Doubles.TryGetValue(key, out double d) ? d : 0;
+        return SlayerText.Resolve(key, v, () => new string?[] { ItemText });
+    }
 }
 
 /// <summary>How the rule recognises the item.</summary>

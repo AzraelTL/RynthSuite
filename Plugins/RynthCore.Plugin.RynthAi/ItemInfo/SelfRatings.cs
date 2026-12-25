@@ -10,10 +10,14 @@ namespace RynthCore.Plugin.RynthAi.ItemInfo;
 /// in through a reader, so the tests format it without a client.
 ///
 /// Where the numbers come from (ACE / ACECustom, nothing server-specific):
-///   * Totals (PropertyInt 307-316, 323, 331, 350, 351, 381, 382) are what the server resolves
+///   * Totals (PropertyInt 307-316, 323, 331, 350, 351, 379, 381, 382) are what the server resolves
 ///     into an identify of a creature (AppraiseInfo.AddRatings): base + gear + augmentations +
 ///     buffs, the same numbers the client's Ratings page shows. They arrive only with an identify,
 ///     so the plugin asks for one on itself first (they are AssessmentProperty, not SendOnLogin).
+///   * Vitality (PropertyInt 379, GearMaxHealth) is the sum of the worn gear's Vitality: the
+///     server adds it to max health (CreatureVital) and puts it in the identify with the totals.
+///     On the ratings line as "Vit" (2026-12-11, a Discord question: "is there someplace that
+///     shows my vitality?").
 ///   * Luminance augmentations (333-338, 341, 342) are SendOnLogin: always on the player.
 /// Zero or absent ratings are left out (the server omits zeros too). Plain ASCII.
 /// </summary>
@@ -22,7 +26,7 @@ internal static class SelfRatings
     /// <summary>One rating: the property id, the Item Info tag and a readable name.</summary>
     internal readonly record struct Rating(uint Stype, string Tag, string Name);
 
-    /// <summary>The combat totals, in Item Info's rating order (D, DR, C, CD, CR, CDR).</summary>
+    /// <summary>The ratings line: the combat totals in Item Info's rating order (D, DR, C, CD, CR, CDR), then Vitality.</summary>
     internal static readonly Rating[] Combat =
     {
         new(307, "D",   "Damage"),
@@ -31,6 +35,7 @@ internal static class SelfRatings
         new(314, "CD",  "Crit Damage"),
         new(315, "CR",  "Crit Resist"),
         new(316, "CDR", "Crit Damage Resist"),
+        new(379, "Vit", "Vitality"),
     };
 
     /// <summary>Healing and resistance totals.</summary>

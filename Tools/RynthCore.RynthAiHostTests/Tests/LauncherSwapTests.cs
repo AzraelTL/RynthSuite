@@ -15,6 +15,10 @@ namespace RynthCore.RynthAiHostTests.Tests;
 // for Missile mode while the bow (or its arrows) wasn't on, and each step waited the swap gate's
 // full 3 s. Now no stance request goes out until the launcher and its ammo are on, and the
 // launcher goes 400 ms after the quarrels read off.
+//
+// R-20261208-144857-31e2: in a combat mode such a swap (the ammo changes) now asks for peace mode
+// first, and the quarrels, the bow and the arrows change there (ACE makes no stance change in peace);
+// then one Missile request. Rig.Peace() is that first step.
 internal static class LauncherSwapTests
 {
     private const uint Player = 0x50000C01;
@@ -45,6 +49,7 @@ internal static class LauncherSwapTests
         var rig = new Rig(CombatMode.Missile);
         rig.Lock(Monster, wasSwitch: false);
         Check.False(rig.Tick(0), "fresh lock 0 ms ago: the swap starts");
+        rig.Peace(50);
         Check.True(FakeHost.Moves.Count == 1 && FakeHost.Moves[0].Id == Quarrels, "the quarrels go into the pack at once");
         Check.False(FakeHost.Logs.Any(l => l.Contains("not swapping")), "no settle hold logged");
 
@@ -53,25 +58,40 @@ internal static class LauncherSwapTests
         Check.False(rig.Tick(0), "switched 0 ms ago: the attack waits for the target to settle");
         Check.Eq(FakeHost.Moves.Count, 0, "nothing of the swap started");
         Check.Eq(FakeHost.Uses.Count, 0, "no bow wield");
+        Check.Eq(FakeHost.CombatModeRequests.Count, 0, "no peace request either");
         Check.True(FakeHost.Logs.Any(l => l.Contains("not swapping") && l.Contains("target switched")), "the hold says why");
 
         rig.S.WeaponSwapSettleMs = 0;
         rig.Tick(100);
+        rig.Peace(150);
         Check.True(FakeHost.Moves.Count == 1 && FakeHost.Moves[0].Id == Quarrels, "setting 0: the swap starts");
     }
 
     /// <summary>WeaponSwapMinHealthPct: no swap starts onto a target at 25% or less.</summary>
     private static void LowHealthKeepsLauncher()
     {
+        // The player's own pick goes in however low it is (R-20261222-235438-f4ab).
+        var pick = new Rig(CombatMode.Missile);
+        pick.Cache.OnUpdateHealth(Monster, 0.2f);
+        pick.Tick(0);
+        pick.Peace(50);
+        Check.True(FakeHost.Moves.Count == 1 && FakeHost.Moves[0].Id == Quarrels, "target at 20%, the bow picked for it: the swap starts");
+
+        // An automatic choice (here a rule's element) keeps the crossbow.
         var rig = new Rig(CombatMode.Missile);
+        rig.Store.SetManualWeapon(Wcid, 0);
+        rig.S.ItemRules[1].Element = "Fire"; rig.S.ItemRules[1].ElementSource = WeaponList.SourceSet;
+        rig.S.MonsterRules.Add(new MonsterRule { Name = "Test Dummy", DamageType = "Fire" });
         rig.Cache.OnUpdateHealth(Monster, 0.2f);
         Check.True(rig.Tick(0), "target at 20%: fight on with the crossbow");
         Check.Eq(FakeHost.Moves.Count, 0, "the quarrels stay on");
         Check.Eq(FakeHost.Uses.Count, 0, "no bow wield");
+        Check.Eq(FakeHost.CombatModeRequests.Count, 0, "no peace request");
         Check.True(FakeHost.Logs.Any(l => l.Contains("not swapping") && l.Contains("20% health")), "the hold is logged");
 
         rig.S.WeaponSwapMinHealthPct = 0;
         rig.Tick(100);
+        rig.Peace(150);
         Check.True(FakeHost.Moves.Count == 1 && FakeHost.Moves[0].Id == Quarrels, "setting off: the swap starts");
     }
 
@@ -84,14 +104,14 @@ internal static class LauncherSwapTests
         var rig = new Rig(CombatMode.Missile);
         rig.C.AmmoOffSettleMs = 0;
         Check.False(rig.Tick(0), "full health: the swap starts");
+        rig.Peace(50);
         Check.True(FakeHost.Moves.Count == 1 && FakeHost.Moves[0].Id == Quarrels, "the quarrels go into the pack");
 
         rig.Cache.OnUpdateHealth(Monster, 0.1f);
         Rig.Unwield(Quarrels);
-        FakeHost.CombatModeValue = CombatMode.NonCombat;
         Check.False(rig.Tick(500), "quarrels off, target at 10%: still not ready");
         Check.Eq(FakeHost.Uses.LastOrDefault(), Bow, "the bow goes on anyway");
-        Check.Eq(FakeHost.CombatModeRequests.Count, 0, "no Missile request until the bow and arrows are on");
+        Check.Eq(FakeHost.CombatModeRequests.Count(m => m == CombatMode.Missile), 0, "no Missile request until the bow and arrows are on");
 
         rig.Landed(Bow, Crossbow, MissileSlot);
         rig.Tick(1000);
@@ -175,8 +195,21 @@ internal static class LauncherSwapTests
         {
             const BindingFlags F = BindingFlags.Instance | BindingFlags.NonPublic;
             typeof(CombatManager).GetField("_lockedTargetId", F)!.SetValue(C, unchecked((int)target));
-            typeof(CombatManager).GetField("_targetLockedAt", F)!.SetValue(C, DateTime.Now);
+            typeof(CombatManager).GetField("_targetLockedAt", F)!.SetValue(C, RynthClock.Now);
             typeof(CombatManager).GetField("_lockWasSwitch", F)!.SetValue(C, wasSwitch);
+        }
+
+        /// <summary>
+        /// The swap's first step in a combat mode (R-20261208-144857-31e2): one peace request and nothing
+        /// else; the server answers, and the next tick (at <paramref name="atMs"/>) goes on in peace.
+        /// </summary>
+        public void Peace(long atMs)
+        {
+            Check.True(FakeHost.CombatModeRequests.SequenceEqual(new[] { CombatMode.NonCombat }), "peace mode asked for first: " + string.Join(",", FakeHost.CombatModeRequests));
+            Check.Eq(FakeHost.Moves.Count, 0, "nothing moved before peace");
+            Check.Eq(FakeHost.Uses.Count, 0, "nothing wielded before peace");
+            FakeHost.CombatModeValue = CombatMode.NonCombat;
+            Tick(atMs);
         }
 
         public void Landed(uint weapon, uint old, int slot)
@@ -195,26 +228,28 @@ internal static class LauncherSwapTests
         rig.C.AmmoOffSettleMs = 0;
 
         Check.False(rig.Tick(0), "tick 1: not ready");
-        Check.True(FakeHost.Moves.Count == 1 && FakeHost.Moves[0].Id == Quarrels, "the quarrels go into the pack first");
+        rig.Tick(20);
+        Check.Eq(FakeHost.CombatModeRequests.Count, 1, "the peace request in flight: not sent again");
+        rig.Peace(50);
+        Check.True(FakeHost.Moves.Count == 1 && FakeHost.Moves[0].Id == Quarrels, "in peace: the quarrels go into the pack first");
         Check.Eq(FakeHost.Uses.Count, 0, "no bow wield with the quarrels on");
 
-        // The server takes the quarrels and drops the character to peace mode.
+        // The server takes the quarrels (peace mode stays).
         Rig.Unwield(Quarrels);
-        FakeHost.CombatModeValue = CombatMode.NonCombat;
         Check.False(rig.Tick(500), "quarrels off: the bow wield goes out");
         Check.Eq(FakeHost.Uses.LastOrDefault(), Bow, "UseObject(bow)");
-        Check.Eq(FakeHost.CombatModeRequests.Count, 0, "no Missile request with the bow not on (was the flicker)");
+        Check.Eq(FakeHost.CombatModeRequests.Count, 1, "no Missile request with the bow not on (was the flicker)");
         for (int i = 1; i <= 3; i++) rig.Tick(500 + i * 100);
-        Check.Eq(FakeHost.CombatModeRequests.Count, 0, "none while the bow's wield is in flight");
+        Check.Eq(FakeHost.CombatModeRequests.Count, 1, "none while the bow's wield is in flight");
 
         rig.Landed(Bow, Crossbow, MissileSlot);
         Check.False(rig.Tick(1000), "bow in hand: the arrows go on");
         Check.Eq(FakeHost.Uses.LastOrDefault(), Arrows, "UseObject(arrows)");
-        Check.Eq(FakeHost.CombatModeRequests.Count, 0, "no Missile request before the arrows are on");
+        Check.Eq(FakeHost.CombatModeRequests.Count, 1, "no Missile request before the arrows are on");
 
         Rig.Wield(Arrows, AmmoSlot);
         Check.False(rig.Tick(1500), "bow and arrows: the stance goes out");
-        Check.True(FakeHost.CombatModeRequests.SequenceEqual(new[] { CombatMode.Missile }), "exactly one Missile request, after the arrows");
+        Check.True(FakeHost.CombatModeRequests.SequenceEqual(new[] { CombatMode.NonCombat, CombatMode.Missile }), "peace, then exactly one Missile request, after the arrows");
         FakeHost.CombatModeValue = CombatMode.Missile;
         Check.True(rig.Tick(2500), "in Missile mode: ready to shoot");
     }
@@ -223,10 +258,10 @@ internal static class LauncherSwapTests
     {
         var rig = new Rig(CombatMode.Missile);
         rig.Tick(0);
+        rig.Peace(50);
         Check.True(FakeHost.Moves.Count == 1 && FakeHost.Moves[0].Id == Quarrels, "the quarrels go into the pack");
 
         Rig.Unwield(Quarrels);
-        FakeHost.CombatModeValue = CombatMode.NonCombat;
         rig.Tick(150);
         Check.Eq(FakeHost.Uses.Count, 0, "just read off: the 400 ms settle");
 

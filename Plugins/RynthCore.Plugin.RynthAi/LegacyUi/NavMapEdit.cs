@@ -16,6 +16,7 @@
 // when RynthAi understands these commands. Older RynthAi builds ignore unknown commands.
 // The logic is static over the settings so the host tests can run it without a renderer.
 using System;
+using System.Collections.Generic;
 
 namespace RynthCore.Plugin.RynthAi.LegacyUi;
 
@@ -79,6 +80,17 @@ internal static class NavMapEdit
     {
         if (addMode == 0 || count == 0 || insertAt < 0) return count;
         return addMode == 1 ? Math.Min(insertAt, count) : Math.Min(insertAt + 1, count);
+    }
+
+    /// <summary>
+    /// The step whose place a new pause takes: the one it goes after or before, else the route's last; the nearest
+    /// earlier one with a map position when that one has none. Null: no such step, so where the player stands.
+    /// </summary>
+    internal static NavPoint? PauseAnchor(IReadOnlyList<NavPoint> points, int addMode, int insertAt)
+    {
+        int i = addMode != 0 && insertAt >= 0 && insertAt < points.Count ? insertAt : points.Count - 1;
+        while (i >= 0 && points[i].NS == 0 && points[i].EW == 0) i--;
+        return i >= 0 ? points[i] : null;
     }
 
     private static bool ValidCoords(double ns, double ew, double z, out string status)

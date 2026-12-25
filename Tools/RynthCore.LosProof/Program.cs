@@ -18,17 +18,18 @@ namespace RynthCore.LosProof;
 // all 625 EnvCells; delete it and run again to rebuild it.
 //
 // Run: dotnet run -c Release [-- <AC folder>] [-- --sweep]    exit 0 = pass, 1 = fail
-internal static class Program
+internal static partial class Program
 {
     private static GeometryLoader _geo = null!;
     private static TargetingFSM _fsm = null!;
     private static int _fails;
+    private static HashSet<Pair> _throughObject = new();
     private static readonly Vector3 Chest = new Vector3(0, 0, 1.0f);
     private const uint Lb = 0x6346;
 
     private static int Main(string[] args)
     {
-        string acDir = args.FirstOrDefault(a => !a.StartsWith("--")) ?? @"C:\Turbine\Asheron's Call";
+        string acDir = args.FirstOrDefault(a => a.Contains('\\')) ?? @"C:\Turbine\Asheron's Call";
         _geo = new GeometryLoader();
         if (!_geo.Initialize(acDir))
         {
@@ -37,6 +38,18 @@ internal static class Program
         }
         _fsm = new TargetingFSM(_geo, new BlacklistManager());
         Console.WriteLine("Dats: " + _geo.StatusMessage);
+
+        if (args.Contains("--explain"))
+            return Explain.Run(_geo, args);
+
+        if (args.Contains("--close"))
+            return Close.Run(_geo, args);
+
+        if (args.Contains("--models"))
+            return Models.Run(_geo);
+
+        if (args.Contains("--walls"))
+            return Walls.Run(_geo, args);
 
         if (args.Contains("--sweep"))
             return Sweep();
@@ -72,6 +85,15 @@ internal static class Program
             Console.WriteLine($"  pairs: {pairs.Count} built and written to {fixture}");
         }
 
+        // The fixture's "nothing between" was judged on the walls alone. Since the 2026-11-18 loader the
+        // cells' placed objects are in LOS as AC collides with them, so an open, same-cell or ramp line
+        // whose chest-height line crosses one (0x0200028F, the 1.5 m pillars in the room centres; the
+        // 0x02000B3A/0x02000B3B poles) is its own row, expected blocked, and out of rows 4, 5 and 7.
+        var statics = _geo.GetStaticCollision(Lb);
+        _throughObject = pairs.Where(p => (p.Kind == 'O' || p.Kind == 'M' || p.Kind == 'R') && statics.Any(s => s.Parts.Any(part =>
+            RaycastEngine.IsLinearPathBlocked(p.A + Chest, p.B + Chest, new List<BoundingVolume> { part }, false)))).ToHashSet();
+        Console.WriteLine($"  placed objects: {statics.Count}; open, same-cell and ramp lines through one: {_throughObject.Count}");
+
         // Builds before the melee type existed tested melee as Linear.
         var melee = Enum.TryParse("Melee", out TargetingFSM.AttackType m) ? m : TargetingFSM.AttackType.Linear;
         Console.WriteLine($"\n=== Melee (Lucy): AttackType.{melee} ===");
@@ -82,7 +104,17 @@ internal static class Program
         // Arc spells (2026-10-04): the arc ACE flies (40 m/s across the ground, from the head).
         MagicArcShortPairs(pairs);
         MagicArcLongLines(polys);
+        HeightsInDungeon(pairs, polys.Where(p => !p.IsPortal).Select(Tris).ToList());
+        _fails += Undrawn.Check(_fsm);
+        _fails += FortWall.Check(_fsm, _geo);
+        _fails += OutOfBuilding.Check(_fsm, _geo);
+        _fails += Ground.Check(_geo);
+        _fails += Unread.Check(_fsm, _geo);
         MagicArcOutdoors();
+        HeightsOutdoors();
+        OutdoorWallPieces();
+        TumerokHills();
+        NeftetRocks();
 
         var ex = pairs.Where(p => p.Kind == 'W' && cells.TryGetValue(p.Cell, out var ca) && ca.Struct != 0)
                       .OrderBy(p => (p.B - p.A).Length()).FirstOrDefault();
@@ -106,7 +138,7 @@ internal static class Program
 
         void Row(char kind, string what, bool expectBlocked, double limitPct)
         {
-            var set = pairs.Where(p => p.Kind == kind).ToList();
+            var set = pairs.Where(p => kind == 'P' ? _throughObject.Contains(p) : p.Kind == kind && !_throughObject.Contains(p)).ToList();
             int blocked = set.Count(Blocked);
             Console.WriteLine($"  {what}: blocked {blocked} / {set.Count}");
             if (limitPct < 0) return;
@@ -121,6 +153,7 @@ internal static class Program
         Row('M', "5. monster 1.5 m away, same cell, nothing between", false, openLimitPct < 0 ? -1 : 0);
         Row('D', "6. in view through a doorway at an angle     ", false, openLimitPct < 0 ? -1 : 10);
         Row('R', "7. up or down a ramp or step, nothing between", false, openLimitPct);
+        Row('P', "8. a placed object on the line (pillar, pole)", true, openLimitPct < 0 ? -1 : 0);
     }
 
     // ── Arc spells ───────────────────────────────────────────────────────────────
@@ -242,6 +275,135 @@ internal static class Program
                           $"(arc only: {arcOnly}); highest rise above the line {maxApex:0.00} m");
         Expect(tested > 20, "found outdoor lines to test");
         Expect(arcOnly * 100 <= Math.Max(1, tested) * 5, "outdoors an arc is clear wherever the line is (at most 5% clip a tree or roof)");
+    }
+
+    /// <summary>
+    /// R-20261119-114214-b9ed (2026-11-19): in landblock 0xB64A, wall panel 0x02001C33 (24 x 0.4 m) and the
+    /// drawing-only 0x02001C39 stand every 24 m along the landblock edge. They have no collision spheres or
+    /// cylinders, so each got its first part's render sphere (28 m and 13 m round), which filled the corner
+    /// cell: a monster 1.5 m away kept dropping out of sight. Now the parts' physics polygons stand for them
+    /// (GeometryLoader.PartsPhysicsMesh): the corner is open, and the panels block (with both ends inside
+    /// the old sphere, a line through a panel crossed no sphere surface and read as clear).
+    /// </summary>
+    private static void OutdoorWallPieces()
+    {
+        const uint lb = 0xB64A;
+        uint cell = (lb << 16) | 0x0040;
+        float bx = (lb >> 8) * 192f, by = (lb & 0xFF) * 192f;
+        Console.WriteLine($"\n=== Outdoor wall pieces, landblock 0x{lb:X4} cell 0x0040 ===");
+        var geometry = _geo.GetLandblockGeometry(cell);
+        int bigSpheres = geometry.Count(v => v.Type == BoundingVolume.VolumeType.Sphere && v.Dimensions.X > 8f
+            && v.Max.X >= bx + 166 && v.Min.X <= bx + 194 && v.Max.Y >= by + 166 && v.Min.Y <= by + 194);
+        Vector3 At(float x, float y) => new Vector3(bx + x, by + y, _geo.GetTerrainZWorld(bx + x, by + y));
+        var rnd = new Random(1);
+        int n = 0, blocked = 0;
+        for (int i = 0; i < 4000; i++)
+        {
+            float x = 168 + (float)rnd.NextDouble() * 22, y = 168 + (float)rnd.NextDouble() * 22;
+            double a = rnd.NextDouble() * Math.PI * 2;
+            n++;
+            if (_fsm.IsPathBlocked(cell, At(x, y), At(x + (float)(1.5 * Math.Cos(a)), y + (float)(1.5 * Math.Sin(a))), TargetingFSM.AttackType.Linear, out _))
+                blocked++;
+        }
+        Console.WriteLine($"  spheres over 8 m reaching the corner: {bigSpheres}; 1.5 m lines in the corner blocked: {blocked} of {n}");
+        Expect(bigSpheres == 0, "no render sphere stands in for the wall pieces");
+        Expect(blocked * 100 <= n * 2, "a monster 1.5 m away in the corner is in sight (at most 2% blocked; it was 4.3%)");
+        bool wallsBlock = new[] { ((188f, 180f), (196f, 180f)), ((188f, 160f), (196f, 160f)), ((180f, 188f), (180f, 196f)) }
+            .All(l => _fsm.IsPathBlocked(cell, At(l.Item1.Item1, l.Item1.Item2), At(l.Item2.Item1, l.Item2.Item2), TargetingFSM.AttackType.Linear, out _));
+        Expect(wallsBlock, "a line through a wall panel on the landblock edge is blocked");
+    }
+
+    /// <summary>
+    /// R-20261122-203611-ff3d (2026-11-22): on the Withered Tumerok hills (landblock 0x1C13) a caster in
+    /// cell 0x3F cast Blade Arc after Blade Arc at Tumeroks 56-68 m off and 11 m up the hill (cells
+    /// 0x2E/0x2F), each "stopped short of the target": the verdict didn't test the ground. Lines the
+    /// landscape cuts are now blocked; ones over it stay clear.
+    /// </summary>
+    private static void TumerokHills()
+    {
+        const uint lb = 0x1C13;
+        uint cell = (lb << 16) | 0x003F;
+        float bx = (lb >> 8) * 192f, by = (lb & 0xFF) * 192f;
+        Console.WriteLine($"\n=== Hills, landblock 0x{lb:X4} cell 0x003F -> cells 0x2E/0x2F ===");
+        Vector3 At(float x, float y) => new Vector3(bx + x, by + y, _geo.GetTerrainZWorld(bx + x, by + y));
+        var rnd = new Random(4);
+        int n = 0, cut = 0, plugin = 0, pluginArc = 0, agree = 0;
+        for (int i = 0; i < 3000 && n < 400; i++)
+        {
+            var a = At(168 + (float)rnd.NextDouble() * 24, 144 + (float)rnd.NextDouble() * 24);
+            var b = At(120 + (float)rnd.NextDouble() * 24, 120 + (float)rnd.NextDouble() * 48);
+            float d = (b - a).Length();
+            if (d < 50 || d > 70) continue;
+            n++;
+            bool ground = TerrainBetween(a + Chest, b + Chest);   // this tool's own 0.25 m samples
+            bool line = _fsm.IsPathBlocked(cell, a, b, TargetingFSM.AttackType.Linear, out _);
+            bool arc = _fsm.IsMagicArcPathBlocked(cell, a, b, out _);
+            if (ground) cut++;
+            if (line) plugin++;
+            if (arc) pluginArc++;
+            if (!ground || line) agree++;
+        }
+        Console.WriteLine($"  {n} lines 50-70 m: the ground cuts {cut}; the plugin blocks {plugin} straight, {pluginArc} as arcs; every ground-cut line blocked: {(agree == n ? "yes" : $"no ({n - agree} missed)")}");
+        Expect(n > 100, "found lines to test");
+        Expect(cut > 0 && n - agree <= cut / 20, "a line the ground cuts is blocked (at most 5% missed: 1.5 m samples vs 0.25 m)");
+        Expect(pluginArc <= plugin, "an arc, flying higher, is never blocked where the straight line is clear");
+    }
+
+    /// <summary>
+    /// R-20261120-203229-771e (2026-11-20): Neftet's rock spires and mesas (landblocks 0x8764/0x8864) are
+    /// GfxObjs placed on their own, and each got its sorting sphere, 9-75 m round. A character and
+    /// monsters 50 m off behind a spire stood inside the same spheres, so the line read as clear and every
+    /// cast went into the rock. Now their physics polygons stand for them.
+    /// </summary>
+    private static void NeftetRocks()
+    {
+        const uint lb = 0x8764;
+        uint cell = (lb << 16) | 0x0034;
+        float bx = (lb >> 8) * 192f, by = (lb & 0xFF) * 192f;
+        Console.WriteLine($"\n=== Neftet rocks, landblock 0x{lb:X4} cell 0x0034 ===");
+        var geometry = _geo.GetLandblockGeometry(cell);
+        int bigSpheres = geometry.Count(v => v.Type == BoundingVolume.VolumeType.Sphere && v.Dimensions.X > 8f);
+        Vector3 At(float x, float y) => new Vector3(bx + x, by + y, _geo.GetTerrainZWorld(bx + x, by + y));
+        var rnd = new Random(2);
+        int n = 0, blocked = 0;
+        for (int i = 0; i < 2000; i++)
+        {
+            var a = At(144 + (float)rnd.NextDouble() * 24, 72 + (float)rnd.NextDouble() * 24);
+            var b = At(192 + (float)rnd.NextDouble() * 24, 96 + (float)rnd.NextDouble() * 24);
+            float d = (b - a).Length();
+            if (d < 44 || d > 56) continue;
+            n++;
+            if (_fsm.IsPathBlocked(cell, a, b, TargetingFSM.AttackType.Linear, out _)) blocked++;
+        }
+        rnd = new Random(3);
+        // Spots inside a spire (34 m wide, over this cell) aren't open ground: a line from or to one, or through
+        // a spire's own polygons, is left out. Those lines read as clear until 2026-12-21.
+        var rocks = geometry.Where(v => v.MeshTriangles != null).Select(v => new { v.Min, v.Max, Tris = v.MeshTriangles }).ToList();
+        bool Meets(Vector3 o, Vector3 dir, float len) => rocks.Any(r =>
+        {
+            var e = o + dir * len;
+            if (Math.Max(o.X, e.X) < r.Min.X || Math.Min(o.X, e.X) > r.Max.X || Math.Max(o.Y, e.Y) < r.Min.Y || Math.Min(o.Y, e.Y) > r.Max.Y) return false;
+            for (int k = 0; k + 2 < r.Tris.Length; k += 3)
+                if (Tri(o, dir, r.Tris[k], r.Tris[k + 1], r.Tris[k + 2], out float t) && t >= 0 && t <= len) return true;
+            return false;
+        });
+        int m = 0, shortBlocked = 0, inRock = 0;
+        for (int i = 0; i < 1000; i++)
+        {
+            float x = 146 + (float)rnd.NextDouble() * 20, y = 74 + (float)rnd.NextDouble() * 20;
+            double a2 = rnd.NextDouble() * Math.PI * 2;
+            Vector3 from = At(x, y), to = At(x + (float)(3 * Math.Cos(a2)), y + (float)(3 * Math.Sin(a2)));
+            Vector3 up = new Vector3(0, 0, 1), line = to - from;
+            float len = line.Length();
+            if (Meets(from + Chest, up, 200f) || Meets(to + Chest, up, 200f) || Meets(from + Chest, line / len, len)) { inRock++; continue; }
+            m++;
+            if (_fsm.IsPathBlocked(cell, from, to, TargetingFSM.AttackType.Linear, out _))
+                shortBlocked++;
+        }
+        Console.WriteLine($"  spheres over 8 m: {bigSpheres}; 44-56 m lines from the player's cell to the monsters' (0x88640005): blocked {blocked} of {n}; 3 m lines on open ground in the player's cell: blocked {shortBlocked} of {m} ({inRock} more in or through a spire)");
+        Expect(bigSpheres == 0, "no render sphere stands in for a rock");
+        Expect(n > 100 && blocked * 100 >= n * 80, "the spires between the two cells block the lines through them (at least 80%; it was 10%)");
+        Expect(m > 300 && shortBlocked * 100 <= m * 5, "short lines on the open ground around the player stay clear (at most 5%; it was 8.2%)");
     }
 
     private static bool TerrainBetween(Vector3 a, Vector3 b)

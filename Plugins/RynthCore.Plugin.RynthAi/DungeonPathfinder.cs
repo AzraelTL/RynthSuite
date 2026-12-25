@@ -40,6 +40,16 @@ internal sealed class DungeonNavNode
     public double     NS, EW;
     public float      Z;
     public List<uint> Neighbors = new(); // portal-connected cells only
+    /// <summary>
+    /// The cells seen from this one (cell.dat's visible-cell list, full cell ids; this one not in it), null when
+    /// not read (a hand-built graph). Never walking adjacency: it is what the server sends the client from
+    /// (ACE ObjectMaint.GetVisibleObjects: an indoor cell's objects and its visible cells' objects), so an
+    /// object in one of these cells is known to the client (a patrol's remembered portals, PortalShouldBeKnown).
+    /// </summary>
+    public uint[]? Visible;
+    /// <summary>A cell of the floor map's graph (DungeonPathfinder.FloorPatrol.cs): its neighbours are the cells its floor
+    /// joins, so none of them is a drop, whatever the two origins' heights say.</summary>
+    public bool OnFloor;
 }
 
 internal static partial class DungeonPathfinder
@@ -58,8 +68,9 @@ internal static partial class DungeonPathfinder
     //     same scale as Z.
     //   - atan2(|dZ|, dHoriz) > DropAngleDeg → drop.
     // Near-zero horizontal distance (rooms stacked vertically) is always a drop.
-    private static bool IsDropEdge(DungeonNavNode a, DungeonNavNode b)
+    internal static bool IsDropEdge(DungeonNavNode a, DungeonNavNode b)
     {
+        if (a.OnFloor && b.OnFloor) return false;   // the floor map joined them
         double dZ = Math.Abs(b.Z - a.Z);
         if (dZ < 0.5) return false; // trivially flat
 
@@ -85,12 +96,18 @@ internal static partial class DungeonPathfinder
         return _cachedGraph;
     }
 
+    /// <summary>Another landblock's graph without touching the cache (the current dungeon's stays):
+    /// /ra dunroute info on a route made elsewhere.</summary>
+    internal static Dictionary<uint, DungeonNavNode> GraphOf(uint landblockKey, DatDatabase cellDat)
+        => _cachedLandblockKey == landblockKey && _cachedGraph != null ? _cachedGraph : BuildGraph(landblockKey, cellDat);
+
     public static void InvalidateCache()
     {
         _cachedGraph        = null;
         _cachedLandblockKey = 0;
         _cachedGeometry     = null;
         _geoLandblock       = 0;
+        _ledgesClosedOn     = null;
     }
 
     // ── Graph construction ──────────────────────────────────────────────────
@@ -114,7 +131,7 @@ internal static partial class DungeonPathfinder
     ///     ushort otherPortalId
     ///   ushort[numVisibleCells]              ← skipped
     /// </summary>
-    private static Dictionary<uint, DungeonNavNode> BuildGraph(uint landblockKey, DatDatabase cellDat)
+    internal static Dictionary<uint, DungeonNavNode> BuildGraph(uint landblockKey, DatDatabase cellDat)
     {
         var nodes = new Dictionary<uint, DungeonNavNode>();
 
@@ -168,6 +185,22 @@ internal static partial class DungeonPathfinder
                         neighbors.Add(nid);
                 }
 
+                // The visible-cell list (ushort low words), right after the portal records: what the server sends the
+                // client from this cell (DungeonNavNode.Visible). Not adjacency: kept apart from Neighbors.
+                uint[]? visible = null;
+                if (ms.Position + numVisibleCells * 2L <= ms.Length)
+                {
+                    var vis = new List<uint>(numVisibleCells);
+                    for (int i = 0; i < numVisibleCells; i++)
+                    {
+                        ushort lo = reader.ReadUInt16();
+                        if (lo < 0x0100 || lo > 0xFFFD) continue;
+                        uint vid = (landblockKey << 16) | lo;
+                        if (vid != cellId) vis.Add(vid);
+                    }
+                    visible = vis.ToArray();
+                }
+
                 // worldX = lbX × 192 + posX  →  EW = (worldX/24 − 1019.5) / 10
                 double ew = ((posX + gx) / 24.0 - 1019.5) / 10.0;
                 double ns = ((posY + gy) / 24.0 - 1019.5) / 10.0;
@@ -178,7 +211,8 @@ internal static partial class DungeonPathfinder
                     NS        = ns,
                     EW        = ew,
                     Z         = posZ,
-                    Neighbors = neighbors
+                    Neighbors = neighbors,
+                    Visible   = visible,
                 };
             }
             catch { /* malformed cell — skip */ }
@@ -359,6 +393,7 @@ internal static partial class DungeonPathfinder
         DungeonGeometry? geo = null, IReadOnlySet<uint>? hazardCells = null,
         double startNS = double.NaN, double startEW = double.NaN, double startZ = 0, double destZ = 0)
     {
+        using var holes = CountHoles();
         var route = new NavRouteParser { RouteType = NavRouteType.Once };
 
         // With the dungeon map geometry: straight on through doorways, straight across rooms.
@@ -521,6 +556,44 @@ internal static partial class DungeonPathfinder
     /// <summary>Dead-end areas this small (all their cells, from where they leave the rest of the
     /// dungeon) are left out of the patrol by default (Settings: Skip Dead Ends Up To).</summary>
     internal const int PatrolMaxDeadEndCells = DungeonPatrolOptions.MaxDeadEndCellsDefault;
+
+    /// <summary>
+    /// The lava/acid floor cells (<paramref name="floorCells"/>, the floor textures) shut the patrol in:
+    /// it stands on one, or keeping out of <paramref name="hazards"/> leaves under half of the cells
+    /// the dungeon's openings join to where it is. DreamWeave Thread 0x0199 (2026-11-16): it arrived on
+    /// lava, 14 of its cells were reachable round 9 lava cells, the explore was "done" with 8 of 75
+    /// rooms in 6 s and stopped. <paramref name="reachable"/> / <paramref name="joined"/>: the counts.
+    /// </summary>
+    internal static bool HazardFloorsShutIn(Dictionary<uint, DungeonNavNode> graph, uint start, IReadOnlySet<uint>? hazards,
+                                            IReadOnlyCollection<uint>? floorCells, out int reachable, out int joined)
+    {
+        reachable = joined = 0;
+        if (floorCells == null || floorCells.Count == 0 || hazards == null || hazards.Count == 0 || !graph.ContainsKey(start)) return false;
+        joined = Reach(graph, start, null);
+        reachable = Reach(graph, start, hazards);
+        bool onOne = false;
+        foreach (uint c in floorCells) if (c == start) { onOne = true; break; }
+        return onOne || reachable * 2 < joined;
+    }
+
+    // Cells reached from start through the openings, not into a cell of `keepOut` (the start always counts).
+    private static int Reach(Dictionary<uint, DungeonNavNode> graph, uint start, IReadOnlySet<uint>? keepOut)
+    {
+        var seen = new HashSet<uint> { start };
+        var queue = new Queue<uint>();
+        queue.Enqueue(start);
+        while (queue.Count > 0)
+        {
+            uint c = queue.Dequeue();
+            if (!graph.TryGetValue(c, out var n)) continue;
+            foreach (uint nb in n.Neighbors)
+            {
+                if (!graph.ContainsKey(nb) || (keepOut != null && keepOut.Contains(nb)) || !seen.Add(nb)) continue;
+                queue.Enqueue(nb);
+            }
+        }
+        return seen.Count;
+    }
 
     /// <summary>
     /// The hazard cells the patrol keeps out of: <paramref name="all"/> (the live set: floor
@@ -795,15 +868,57 @@ internal static partial class DungeonPathfinder
     /// of a loop and backtracking the way it came. Only true dead-ends and bridges are
     /// re-tread (the unavoidable in-and-out), via the shortest reconnecting path. The walk is
     /// closed back to the start so the Circular route returns home.
+    ///
+    /// <paramref name="portals"/> (the landblock's live portals): the patrol keeps out of their
+    /// circles, turning round before a portal it can't get past (DungeonPathfinder.Portals.cs;
+    /// what it did about each: <see cref="LastPortalAvoidance"/>). <paramref name="startAt"/>
+    /// (world): where the character stands, so a portal that splits its room leaves it the part it
+    /// is in.
     /// </summary>
     public static NavRouteParser BuildPatrolRoute(
         Dictionary<uint, DungeonNavNode> graph,
         uint startCell,
         IReadOnlySet<uint>? hazardCells = null,
         DungeonGeometry? geo = null,
-        DungeonPatrolOptions? options = null)
+        DungeonPatrolOptions? options = null,
+        IReadOnlyList<PatrolPortal>? portals = null,
+        (double X, double Y, double Z)? startAt = null)
     {
+        // One build: every walk round of it counts (HolesWalkedRound / HolesLeft), and the patrol's notes say so.
+        using var holes = CountHoles();
+        bool outermost = _holeCountDepth == 1;
+        // On the floor map (DungeonPathfinder.FloorPatrol.cs); on the cells and their openings, below, only without one.
+        if (outermost && geo != null)
+        {
+            LastPortalAvoidance = null;
+            var onFloor = BuildFloorPatrol(graph, startCell, hazardCells, geo, (options ?? DungeonPatrolOptions.Default).Clamped(), portals, startAt);
+            if (onFloor != null) return onFloor;
+        }
+        var route = BuildPatrolRouteCore(graph, startCell, hazardCells, geo, options, portals, startAt);
+        // The cells' heights are guesses (halfway between two origins), and a point off its level is never reached
+        // (NavigationEngine.OtherLevel): the floor's own height under each.
+        if (outermost && geo?.FloorMap is { } floor)
+            foreach (var p in route.Points)
+                if (floor.SpotNear(DungeonGeometry.NavToWorld(p.EW), DungeonGeometry.NavToWorld(p.NS), p.Z * 240.0) is >= 0 and int spot)
+                    p.Z = RouteZ(floor.At(spot).Z) / 240.0;
+        if (outermost && PointLog != null && (HolesWalkedRound > 0 || HolesLeft > 0))
+            MainRouteNote = (MainRouteNote == null ? "" : MainRouteNote + "; ")
+                          + $"objects and holes: {HolesWalkedRound} leg(s) walked round" + (HolesLeft > 0 ? $", {HolesLeft} with no way round" : "");
+        return route;
+    }
+
+    private static NavRouteParser BuildPatrolRouteCore(
+        Dictionary<uint, DungeonNavNode> graph,
+        uint startCell,
+        IReadOnlySet<uint>? hazardCells,
+        DungeonGeometry? geo,
+        DungeonPatrolOptions? options,
+        IReadOnlyList<PatrolPortal>? portals,
+        (double X, double Y, double Z)? startAt)
+    {
+        LastPortalAvoidance = null;
         var o = (options ?? DungeonPatrolOptions.Default).Clamped();
+        if (portals is { Count: > 0 }) return BuildPatrolRouteAroundPortals(graph, startCell, hazardCells, geo, o, portals, startAt);
         // Dead ends are judged room by room when the rooms can be made (the room patrol below).
         var rooms = geo != null && geo.DoorwayCount > 0 ? BuildRooms(graph, geo, hazardCells) : null;
         var mainRoute = GetMainRouteNodes(graph, startCell, hazardCells, o, rooms);
@@ -905,9 +1020,93 @@ internal static partial class DungeonPathfinder
         // The map geometry is there but the room patrol found nothing to walk (the start is cut
         // off from every doorway): the cell walk's points still keep off the walls.
         if (geo != null)
+        {
             foreach (var p in route.Points)
                 PushOffWalls(geo, Tag(p, "cell-walk"), null, CornerPushMax, o.WallClearance);
+            // And round what the cells place, as the room patrol's walks are (EmitSteps): with the loader's posts,
+            // pillars and spheres on the map (2026-11-18), Thread 0x0169's cell walk went through 20 of them, every
+            // one with a way round on the floor. A cell's centre under one (a pillar in the middle of a room) goes
+            // out of it first: the walk round goes from point to point.
+            KeepPointsOutOfObjects(geo, route.Points, closed: true, o.WallClearance, graph);
+            WalkRoundObjectsOf(geo, route.Points, closed: true);
+        }
         return route;
+    }
+
+    /// <summary>
+    /// The straight walk a-b at a body's height on the dungeon map: on the floor all the way (LegOnFloor, the hole
+    /// rule's test, which also stops at a placed object on the floor it follows) and through nothing the cells place
+    /// (ThroughPlaced). A sight line at eye height doesn't say that: one that raises the eye 1.2 m and looks from
+    /// 1.45 m up, so a 1 m altar or a 0.9 m table (0x0190's 0x020002FB) never blocked it, and the line of sight to a
+    /// later waypoint skipped the corners laid round one (2026-11-18). The patrol's first
+    /// waypoint go by it. An end up on something placed is judged from where the leg leaves it; an end the map can't
+    /// place clear of what is there leaves the walk to the sight line (true).
+    /// </summary>
+    internal static bool StraightWalkClear(DungeonGeometry geo, NavPoint a, NavPoint b)
+    {
+        if (geo.PlacedCount > 0 && !(FromWhereItStands(geo, ref a, b) && FromWhereItStands(geo, ref b, a))) return true;
+        return LegOnFloor(geo, a, b) && !LegMeetsPlaced(geo, X(a), Y(a), a.Z * 240.0, X(b), Y(b), b.Z * 240.0);
+    }
+
+    // One end of the walk test. The leg tests measure from the map's floor under a point, so a character standing on a
+    // dais, half way up a ramp or on a platform read as inside it, and every leg failed at its first sample: a patrol
+    // started from there went for waypoint 0, across the room behind a pillar maybe (the "runs into a wall on login" the
+    // first-waypoint pick is there for) (review of wf/obst-int). An end up
+    // on something placed (DungeonGeometry.OnTopOfPlaced) is moved along the leg to where it leaves what is under it: that
+    // stretch is the walk across its top. False, the walk not judged, for an end inside something at its own height too
+    // (wedged against it where the footprint is a little big), or a leg that never leaves what it stands on.
+    private static bool FromWhereItStands(DungeonGeometry geo, ref NavPoint end, NavPoint other)
+    {
+        double ex = X(end), ey = Y(end), ez = end.Z * 240.0;
+        if (!geo.TryFloorHeight(ex, ey, ez, HoleStartBand, out double zf)) zf = ez;
+        if (!geo.InsidePlaced(ex, ey, zf)) return true;
+        if (!geo.OnTopOfPlaced(ex, ey, ez, zf)) return false;
+        double ox = X(other), oy = Y(other), oz = other.Z * 240.0;
+        double dx = ox - ex, dy = oy - ey, len = Math.Sqrt(dx * dx + dy * dy);
+        int n = (int)Math.Ceiling(len / PlacedFineStep);
+        for (int s = 1; s <= n; s++)
+        {
+            double t = (double)s / n, x = ex + dx * t, y = ey + dy * t;
+            if (geo.TryFloorHeight(x, y, zf, HoleStep, out double h) || geo.TryFloorHeight(x, y, ez + (oz - ez) * t, HoleStep, out h)) zf = h;
+            if (geo.InsidePlaced(x, y, zf)) continue;
+            end = new NavPoint { Type = NavPointType.Point, EW = DungeonGeometry.WorldToNav(x), NS = DungeonGeometry.WorldToNav(y), Z = zf / 240.0 };
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>The straight walk a-b goes through something the cells place, on the floor it follows: ThroughPlaced,
+    /// or a crossing between its samples (CrossesPlaced).</summary>
+    internal static bool LegMeetsPlaced(DungeonGeometry geo, double ax, double ay, double az, double bx, double by, double bz)
+        => ThroughPlaced(geo, ax, ay, az, bx, by, bz) || CrossesPlaced(geo, ax, ay, az, bx, by, bz);
+
+    // ThroughPlaced looks every 0.5 m, and a rail (0x020003B3 is 0.13 m across), a post or a narrow end of a bench fits
+    // between two looks: a leg across one was taken as clear and went on as laid. This looks at the solid models' own
+    // spacing (0.1 m); the floor is found every HoleSample as ThroughPlaced finds it, the looks between at the last
+    // floor found. Samples with no floor are left out as there.
+    private const double PlacedFineStep = 0.1;
+
+    internal static bool CrossesPlaced(DungeonGeometry geo, double ax, double ay, double az, double bx, double by, double bz)
+    {
+        if (geo.PlacedCount == 0) return false;
+        double dx = bx - ax, dy = by - ay, len = Math.Sqrt(dx * dx + dy * dy);
+        if (len < 2 * PlacedFineStep) return false;
+        if (!geo.TryFloorHeight(ax, ay, az, HoleStartBand, out double zf)) zf = az;
+        int n = (int)Math.Ceiling(len / PlacedFineStep);
+        bool floor = true;
+        double nextFloorAt = 0;
+        for (int s = 1; s < n; s++)
+        {
+            double t = (double)s / n, d = t * len, x = ax + dx * t, y = ay + dy * t;
+            if (d >= nextFloorAt)
+            {
+                floor = geo.TryFloorHeight(x, y, zf, HoleStep, out double h) || geo.TryFloorHeight(x, y, az + (bz - az) * t, HoleStep, out h);
+                if (floor) zf = h;
+                nextFloorAt = d + HoleSample;
+            }
+            if (floor && geo.InsidePlaced(x, y, zf)) return true;
+        }
+        return false;
     }
 
     // Canonical undirected-edge key (order-independent).

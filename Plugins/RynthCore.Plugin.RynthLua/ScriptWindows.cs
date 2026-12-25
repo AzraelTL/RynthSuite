@@ -527,12 +527,20 @@ public sealed partial class RynthLuaPlugin
 
         _recorder.Begin(hud, _maxOps, _maxBytes);
         string? error = null;
+        long alloc0 = LuaScriptHost.AllocationMark();
         try
         {
-            DynValue co = s.CreateCoroutine(runner);
+            // A pooled worker (LuaScriptHost: a new coroutine is ~1 MB) when the host has them.
+            LuaScriptHost host = hud.Ctx.Host;
+            DynValue? worker = host.RentWorker();
+            DynValue co = worker ?? s.CreateCoroutine(runner);
             co.Coroutine.AutoYieldCounter = PassInstructionCap;
-            DynValue r = co.Coroutine.Resume(DynValue.NewTable(list));
-            if (co.Coroutine.State != CoroutineState.Dead)
+            DynValue r = worker != null
+                ? co.Coroutine.Resume(host.WorkerArgs(runner, new[] { DynValue.NewTable(list) }))
+                : co.Coroutine.Resume(DynValue.NewTable(list));
+            if (worker != null && host.IsWorkerDone(r))
+                host.ReturnWorker(co);   // the pass ran to its end; anything else drops the worker
+            else if (co.Coroutine.State != CoroutineState.Dead)
             {
                 error = r.Type == DataType.YieldRequest
                     ? $"OnRender ran too long (over {PassInstructionCap} instructions); the last good frame stays"
@@ -541,7 +549,19 @@ public sealed partial class RynthLuaPlugin
             }
         }
         catch (InterpreterException ex) { error = ex.DecoratedMessage ?? ex.Message; }
+        catch (OutOfMemoryException) { error = "the game ran out of memory"; }
         catch (Exception ex) { error = ex.Message; }
+
+        // The memory guard (LuaScriptHost.ChargeAllocation): a pass that used too much stops the script.
+        if (error == "the game ran out of memory")
+            hud.Ctx.Host.StopForMemory("the game ran out of memory during its hud pass", "the game ran out of memory in a hud pass");
+        else
+            hud.Ctx.Host.ChargeAllocation(LuaScriptHost.AllocationMark() - alloc0, $"hud pass ({hud.Name})");
+        if (!hud.Ctx.Host.Loaded)
+        {
+            _recorder.Abort();
+            return;
+        }
 
         if (error != null)
         {
@@ -793,16 +813,17 @@ public sealed partial class RynthLuaPlugin
                 string arg = p.Length > 1 ? p[1].Trim() : "";
                 if (arg.Equals("off", StringComparison.OrdinalIgnoreCase) || arg.Equals("stop", StringComparison.OrdinalIgnoreCase))
                 {
-                    ChatLine(StopScript(BenchScript) ? "Bench stopped." : "The bench isn't running.");
+                    if (StopScript(BenchScript)) ChatLine("Bench stopped.");
+                    else ChatFail("The bench isn't running.");
                     break;
                 }
                 if (!int.TryParse(arg, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) || n < 1)
                 {
-                    ChatLine("Usage: /lua hud bench <widgets 1-1500> | /lua hud bench off");
+                    ChatFail("Usage: /lua hud bench <widgets 1-1500> | /lua hud bench off");
                     break;
                 }
                 n = Math.Min(n, 1500);
-                if (!UiAvailable) { ChatLine("Script windows need RynthCore API v71 with ImGui on."); break; }
+                if (!UiAvailable) { ChatFail("Script windows need RynthCore API v71 with ImGui on."); break; }
                 RunCode(BenchScript, BenchCode(n));
                 ChatLine($"Bench: a hud with {n} widgets. Measurements go to the log every ~10 s ('hud passes:' and 'ScriptWindows replay:'). /lua hud bench off to stop.");
                 break;
@@ -818,7 +839,7 @@ public sealed partial class RynthLuaPlugin
                 ScriptHud? hud = FindHud(name, out string? problem);
                 if (hud == null)
                 {
-                    ChatLine((problem ?? $"No hud named '{name}'.") + " " + HudListLine());
+                    ChatFail((problem ?? $"No hud named '{name}'.") + " " + HudListLine());
                     break;
                 }
                 bool show = sub == "show" || sub == "toggle" && !hud.Visible;
@@ -828,7 +849,8 @@ public sealed partial class RynthLuaPlugin
                 break;
             }
             default:
-                ChatLine("/lua hud list | show|hide|toggle <script>/<hud> | bench <widgets 1-1500> | bench off");
+                if (sub is "" or "help") ChatLine("/lua hud list | show|hide|toggle <script>/<hud> | bench <widgets 1-1500> | bench off");
+                else ChatFail($"Unknown '/lua hud {sub}'. /lua hud list | show|hide|toggle <script>/<hud> | bench <widgets 1-1500> | bench off");
                 break;
         }
     }

@@ -4,6 +4,7 @@ using System.Linq;
 using RynthCore.Plugin.RynthAi;
 using RynthCore.Plugin.RynthAi.LegacyUi;
 using RynthCore.Plugin.RynthAi.Loot;
+using RynthCore.PluginSdk;
 using RynthCore.RynthAiHostTests.Fakes;
 using RynthCore.RynthAiTests.Harness;
 
@@ -34,7 +35,7 @@ internal static class LootSalvageTests
     public static void Register(Runner r)
     {
         r.Add("loot pickup: a corpse item is moved into the main pack, never used (no get-and-wield)", PickupMovesNeverUses);
-        r.Add("loot pickup: a full main pack sends the item to a side pack with room", PickupFullMainPackGoesToSidePack);
+        r.Add("loot pickup: with the main pack full the client's own move never goes to a side pack or (a stackable item included) to the full main pack; with the raw move (v80) the item goes straight into the side pack", PickupFullMainPackNeverSidePack);
         r.Add("loot pickup: no move call -> wearables are left, other items are used", PickupWithoutMoveCall);
         r.Add("salvage: a worn item is left alone and never taken off", SalvageLeavesWornItem);
         r.Add("salvage: a corpse's items go in one batch and all are salvaged", SalvageOneBatch);
@@ -49,7 +50,8 @@ internal static class LootSalvageTests
         r.Add("salvage without the panel: one request with every item, the panel never opens", DirectOneRequest);
         r.Add("salvage without the panel: setting off, or an engine without it -> the panel", DirectNotChosenWhenOffOrUnsupported);
         r.Add("salvage without the panel: batches of up to 50 items, the rest in the next request", DirectBatching);
-        r.Add("salvage without the panel: worn, retained, Items-list items and the UST never go in", DirectFiltersStillApply);
+        r.Add("salvage without the panel: worn, retained, Items-list items, the UST and Foolproof materials never go in", DirectFiltersStillApply);
+        r.Add("salvage: a tinkering material that is no bag (a material hammer) is kept, never sent to the UST; bags still merge", MaterialHammerNeverSalvaged);
         r.Add("salvage without the panel: matching under-full bags ride along and merge", DirectBagsRideAlong);
         r.Add("salvage without the panel: a request that changes nothing is tried once through the panel", DirectFallsBackToPanelOnce);
         r.Add("salvage without the panel: an unbound sender -> the panel, and off for the session", DirectUnboundSenderFallsBack);
@@ -82,10 +84,17 @@ internal static class LootSalvageTests
         Check.Eq(FakeHost.Wields.Count, 0, "no WieldItem");
     }
 
-    private static void PickupFullMainPackGoesToSidePack()
+    // 2026-11-12: with the main pack full the looter aimed pickups at a side pack, and the client
+    // refused every one ("You must first pick up the Silver Pea", nothing sent): 75 in a week of
+    // logs, none landed, each item waited out 3 + 3 tries and was left.
+    private const uint PeaInPack = 0x80262E01, Pea = 0x80262E02, SpareMain = 0x80262E03;
+
+    /// <param name="rawMove">The engine has the raw 0x19 packet (plugin API v80, PutItemInContainer).</param>
+    private static (RynthCoreHost Host, WorldObjectCache Cache) FullMainPack(bool sideRoom, bool peaStack, bool rawMove = false)
     {
         FakeHost.Reset();
         FakeHost.SalvageCalls = true;
+        FakeHost.PutCalls = rawMove;
         var ids = new List<uint>();
         for (uint i = 0; i < 102; i++)
         {
@@ -97,20 +106,74 @@ internal static class LootSalvageTests
         }
         FakeHost.Names[SidePack] = "Backpack";
         FakeHost.ItemTypes[SidePack] = ItemTypeContainer;
-        FakeHost.Ints[(SidePack, 6)] = 24; // ItemsCapacity
+        FakeHost.Ints[(SidePack, 6)] = sideRoom ? 24 : 1; // ItemsCapacity
         FakeHost.Containers[SidePack] = Player;
         ids.Add(SidePack);
+        if (peaStack)
+        {
+            // The pea stack lives in the side pack (RynthSort's "Pea" rule), with room for more.
+            FakeHost.Names[PeaInPack] = "Silver Pea";
+            FakeHost.ItemTypes[PeaInPack] = 0x1000;   // spell component
+            FakeHost.Ints[(PeaInPack, 11)] = 100;     // MaxStackSize
+            FakeHost.Ints[(PeaInPack, 12)] = 40;      // StackCount
+            FakeHost.Containers[PeaInPack] = SidePack;
+            ids.Add(PeaInPack);
+        }
+        else if (!sideRoom)
+        {
+            FakeHost.Names[SpareMain] = "Junk side";
+            FakeHost.ItemTypes[SpareMain] = ItemTypeGem;
+            FakeHost.Containers[SpareMain] = SidePack;   // the one slot taken
+            ids.Add(SpareMain);
+        }
         FakeHost.Names[Ring] = "Gold Ring";
         FakeHost.ItemTypes[Ring] = ItemTypeJewelry;
         ids.Add(Ring);
+        FakeHost.Names[Pea] = "Silver Pea";
+        FakeHost.ItemTypes[Pea] = 0x1000;
+        FakeHost.Ints[(Pea, 11)] = 100;
+        FakeHost.Ints[(Pea, 12)] = 1;
+        ids.Add(Pea);
         var host = FakeHost.Create(Player);
-        var cache = FakeHost.MakeCache(host, Player, ids);
+        return (host, FakeHost.MakeCache(host, Player, ids));
+    }
 
-        var result = LootPickup.Send(host, cache, Ring, Player, out uint dest);
+    private static void PickupFullMainPackNeverSidePack()
+    {
+        // An engine without the raw packet (plugin API before v80): nothing can take the loot.
+        var (host, cache) = FullMainPack(sideRoom: true, peaStack: true);
 
-        Check.Eq(result, LootPickupResult.Moved, "a move was sent");
-        Check.Eq(dest, SidePack, "the main pack is full: the side pack");
+        Check.Eq(LootPickup.Send(host, cache, Ring, Player, out uint dest), LootPickupResult.MainPackFull,
+            "no raw move: a ring with the main pack full and room in a side pack is left (MainPackFull)");
+        Check.Eq(dest, 0u, "no destination");
+        Check.Eq(FakeHost.ExternalMoves.Count, 0, "and no move sent, least of all the client's own move into the side pack");
+
+        // 2026-11-30 (DreamWeave, 'Obsidian Heartstone' x many): a pickup aimed at a full main pack is
+        // dropped by the client even when a stack you carry has room for it; no answer ever came.
+        Check.Eq(LootPickup.Send(host, cache, Pea, Player, out dest), LootPickupResult.MainPackFull,
+            "a Silver Pea with a stack you carry in the side pack, main pack full: not sent at the main pack either (the client drops it)");
+        Check.Eq(FakeHost.ExternalMoves.Count, 0, "no move sent");
         Check.Eq(FakeHost.Uses.Count, 0, "no UseObject");
+
+        var (host3, cache3) = FullMainPack(sideRoom: false, peaStack: false);
+        Check.Eq(LootPickup.Send(host3, cache3, Ring, Player, out _), LootPickupResult.NoRoom,
+            "no room in any pack: NoRoom, as before");
+
+        // The raw packet (v80; 2026-11-30, loot into side packs): the side pack.
+        var (host4, cache4) = FullMainPack(sideRoom: true, peaStack: true, rawMove: true);
+        Check.Eq(LootPickup.Send(host4, cache4, Ring, Player, out dest), LootPickupResult.Moved,
+            "with the raw move: the ring goes to the side pack");
+        Check.Eq(dest, SidePack, "aimed at the side pack");
+        Check.True(FakeHost.Puts.Any(p => p.Id == Ring && p.Container == SidePack), "by the raw 0x19 packet");
+        Check.Eq(LootPickup.Send(host4, cache4, Pea, Player, out dest), LootPickupResult.Moved,
+            "the pea with a stack to join goes there too, not to the full main pack");
+        Check.Eq(dest, SidePack, "aimed at the side pack");
+        Check.Eq(FakeHost.ExternalMoves.Count, 0, "nothing through the client's own move, which would drop both");
+
+        var (host5, cache5) = FullMainPack(sideRoom: false, peaStack: false, rawMove: true);
+        Check.Eq(LootPickup.Send(host5, cache5, Ring, Player, out _), LootPickupResult.NoRoom,
+            "with the raw move and every pack full: NoRoom");
+        Check.Eq(FakeHost.Puts.Count, 0, "nothing sent");
     }
 
     private static void PickupWithoutMoveCall()
@@ -470,9 +533,10 @@ internal static class LootSalvageTests
 
     private static void DirectFiltersStillApply()
     {
-        uint good = ItemBase + 1, retained = ItemBase + 2, listed = ItemBase + 3;
-        var w = new World(new[] { good, retained, listed, Ring }, direct: true, beforeCreate: () =>
+        uint good = ItemBase + 1, retained = ItemBase + 2, listed = ItemBase + 3, foolproof = ItemBase + 4;
+        var w = new World(new[] { good, retained, listed, Ring, foolproof }, direct: true, beforeCreate: () =>
         {
+            FakeHost.Names[foolproof] = "Foolproof";   // R-20261122-193822-831d: material Red Garnet, a salvage rule matched it
             FakeHost.Names[good] = "Iron Breastplate";
             FakeHost.Names[retained] = "Heirloom Coat";
             FakeHost.Bools[(retained, 91)] = true;
@@ -482,17 +546,59 @@ internal static class LootSalvageTests
             FakeHost.Wielded[Ring] = 0x40000;
         });
         w.Settings.ItemRules.Add(new ItemRule { Id = unchecked((int)listed), Name = "Favourite Sword" });
-        foreach (uint id in new[] { good, retained, listed, Ring, Ust }) w.Mgr.EnqueueItem(id);
+        foreach (uint id in new[] { good, retained, listed, Ring, Ust, foolproof }) w.Mgr.EnqueueItem(id);
+        w.Mgr.NoteLootedForSalvage(foolproof, "Foolproof");   // the looter's own note: not tracked either
         w.Run(5_000);
 
         Check.Eq(FakeHost.SalvageDirects.Count, 1, "one request");
         Check.Eq(string.Join(",", FakeHost.SalvageDirects[0].Ids), good.ToString(), "only the good item went in");
         Check.True(w.InWorld(retained) && w.InWorld(listed) && w.InWorld(Ring) && w.InWorld(Ust), "the skipped items are untouched");
+        Check.True(w.InWorld(foolproof) && !FakeHost.SalvageDirects[0].Ids.Contains(foolproof), "a Foolproof material is never salvaged");
+        Check.True(w.SalvageLogs.Any(l => l.Contains("Foolproof tinkering material", StringComparison.Ordinal)), "and the log says why");
+        Check.True(SalvageManager.IsFoolproof("Foolproof Red Garnet") && !SalvageManager.IsFoolproof("Red Garnet Salvage (33)"), "the name test");
         string line = w.SalvageLogs.FirstOrDefault(l => l.Contains("Batch 1", StringComparison.Ordinal)) ?? "";
         Check.True(line.Contains("retained: Heirloom Coat", StringComparison.Ordinal), "the retained item and why");
         Check.True(line.Contains("on the Items list: Favourite Sword", StringComparison.Ordinal), "the Items-list item and why");
         Check.True(line.Contains("it is the UST", StringComparison.Ordinal), "the UST and why");
         Check.True(w.SalvageLogs.Any(l => l.Contains("worn", StringComparison.Ordinal) && l.Contains("Gold Ring", StringComparison.Ordinal)), "the worn ring and why");
+    }
+
+    /// <summary>R-20261223-162522-f055: "Tourmaline Hammer", the salvage item type, matched "(Salv) Tourmaline".</summary>
+    private static void MaterialHammerNeverSalvaged()
+    {
+        const uint ItemTypeTinkeringMaterial = 0x40000000;
+        foreach (bool direct in new[] { true, false })
+        {
+            uint good = ItemBase + 1, hammer = ItemBase + 2, noted = ItemBase + 3, bagA = 0x80000D01, bagB = 0x80000D02;
+            var w = new World(new[] { good, hammer, noted }, direct: direct, beforeCreate: () =>
+            {
+                FakeHost.Names[good] = "Iron Breastplate";
+                foreach (uint id in new[] { hammer, noted })
+                {
+                    FakeHost.Names[id] = "Tourmaline Hammer";
+                    FakeHost.ItemTypes[id] = ItemTypeTinkeringMaterial;
+                }
+            });
+            w.AddBag(bagA, 30);
+            w.AddBag(bagB, 45);
+            w.Unsalvageable.Add(hammer);
+            w.Unsalvageable.Add(noted);
+            foreach (uint id in new[] { hammer, noted }) _ = w.Cache[unchecked((int)id)];
+            w.Mgr.NoteLootedForSalvage(noted, "Tourmaline Hammer");
+            w.Mgr.EnqueueItem(hammer);
+            Check.False(w.Mgr.IsBusy, "the hammer alone starts nothing");
+            Check.Eq(w.Mgr.GetStateSnapshot().TrackedItems, 0, "and neither hammer is tracked");
+            w.Mgr.EnqueueItem(good);
+            w.Run(5 * 60_000, step: 100);
+
+            var sent = FakeHost.SalvageDirects.SelectMany(r => r.Ids).Concat(FakeHost.SalvageExecutes.SelectMany(e => e)).Concat(FakeHost.SalvageAdds).ToList();
+            Check.False(sent.Contains(hammer) || sent.Contains(noted), "no hammer ever goes to the UST");
+            Check.True(w.InWorld(hammer) && w.InWorld(noted), "both stay in the pack");
+            Check.True(!w.InWorld(good), "the armour is salvaged");
+            Check.True(!w.InWorld(bagA) && !w.InWorld(bagB), "and the bags still merge");
+            Check.False(w.SalvageLogs.Any(l => l.Contains("trying again", StringComparison.Ordinal)), "no retries");
+            Check.True(w.SalvageLogs.Any(l => l.Contains("already a tinkering material", StringComparison.Ordinal)), "the log says why");
+        }
     }
 
     private static void DirectBagsRideAlong()

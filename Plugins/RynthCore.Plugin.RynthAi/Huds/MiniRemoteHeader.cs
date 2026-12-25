@@ -19,7 +19,9 @@ internal static class MiniRemoteHeader
     /// The engine command a left-click on Options runs, or null when the host can't run chat commands
     /// (then the click opens the Mini Remote popup instead).
     /// </summary>
-    public static string? OptionsLeftClickCommand(bool hasChatParser) => hasChatParser ? MovedTabs.Settings : null;
+    /// Popped out into its own window, the click opens the popup (RynthAi Settings is listed inside it).
+    public static string? OptionsLeftClickCommand(bool hasChatParser, bool undocked = false) =>
+        !undocked && hasChatParser ? MovedTabs.Settings : null;
 
     /// <summary>Total width of the header row for the given spacing between its three buttons.</summary>
     public static float RowWidth(float itemSpacing) =>

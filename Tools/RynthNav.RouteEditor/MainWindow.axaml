@@ -1,0 +1,154 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="RynthNav.RouteEditor.MainWindow"
+        Title="RynthNav Route Editor (beta)"
+        Width="1480" Height="920"
+        MinWidth="1000" MinHeight="600"
+        WindowStartupLocation="CenterScreen">
+
+    <DockPanel>
+
+        <DockPanel DockPanel.Dock="Top">
+        <Button x:Name="BetaBadge" DockPanel.Dock="Right" Content="BETA: new, check routes in game" Margin="0,2,8,2" Padding="10,2"
+                VerticalAlignment="Center" FontWeight="Bold" FontSize="11" Background="#F0A830" Foreground="#101010"
+                ToolTip.Tip="This editor is new. Click to read what that means."/>
+        <Menu>
+            <MenuItem Header="_File">
+                <MenuItem x:Name="MiNew"    Header="_New route"        InputGesture="Ctrl+N"/>
+                <MenuItem x:Name="MiOpen"   Header="_Open route..."    InputGesture="Ctrl+O"/>
+                <MenuItem x:Name="MiSave"   Header="_Save"             InputGesture="Ctrl+S"/>
+                <MenuItem x:Name="MiSaveAs" Header="Save _As..."       InputGesture="Ctrl+Shift+S"/>
+                <Separator/>
+                <MenuItem x:Name="MiFolder" Header="Open the NavProfiles folder"/>
+                <MenuItem x:Name="MiDats"   Header="AC dat folder..."/>
+                <Separator/>
+                <MenuItem x:Name="MiExit"   Header="E_xit"/>
+            </MenuItem>
+            <MenuItem Header="_Edit">
+                <MenuItem x:Name="MiUndo"    Header="_Undo"            InputGesture="Ctrl+Z"/>
+                <MenuItem x:Name="MiRedo"    Header="_Redo"            InputGesture="Ctrl+Y"/>
+                <Separator/>
+                <MenuItem x:Name="MiDelete"  Header="_Delete point"    InputGesture="Delete"/>
+                <MenuItem x:Name="MiReverse" Header="Re_verse the route"/>
+                <MenuItem x:Name="MiThin"    Header="_Thin points (drop ones on a straight line)"/>
+                <MenuItem x:Name="MiSnap"    Header="Put every point on its floor"/>
+                <MenuItem x:Name="MiClear"   Header="_Clear the route"/>
+                <MenuItem x:Name="MiInside"  Header="_Keep points inside the dungeon walls" ToggleType="CheckBox"/>
+                <Separator/>
+                <MenuItem x:Name="MiPatrol"  Header="Build a _Patrol route..." InputGesture="T"/>
+                <MenuItem x:Name="MiPause"   Header="Add a _pause after the selected point..." InputGesture="W"/>
+                <MenuItem x:Name="MiChat"    Header="Add a c_hat command after the selected point..." InputGesture="C"/>
+            </MenuItem>
+            <MenuItem Header="_View">
+                <MenuItem x:Name="MiFit"      Header="Fit the _map"   InputGesture="F"/>
+                <MenuItem x:Name="MiFitRoute" Header="Fit the _route" InputGesture="R"/>
+                <Separator/>
+                <MenuItem x:Name="MiMesh"    Header="Walkable ground (RynthNav navmesh)" InputGesture="M" ToggleType="CheckBox"/>
+                <MenuItem x:Name="MiObjects" Header="Objects"     InputGesture="O" ToggleType="CheckBox"/>
+                <MenuItem x:Name="MiAccess"  Header="_Numbers on the stairs and drops between floors" InputGesture="N" ToggleType="CheckBox"/>
+                <MenuItem x:Name="MiDomes"   Header="Outline the ceiling domes left off" InputGesture="U" ToggleType="CheckBox"/>
+                <MenuItem x:Name="MiMarkers" Header="Atlas places (portals, NPCs...)" InputGesture="K" ToggleType="CheckBox"/>
+                <MenuItem x:Name="MiGrid"    Header="Grid"        InputGesture="G" ToggleType="CheckBox"/>
+                <MenuItem x:Name="MiLabels"  Header="Point numbers and labels" InputGesture="L" ToggleType="CheckBox"/>
+            </MenuItem>
+            <MenuItem Header="_Help">
+                <MenuItem x:Name="MiKeys"  Header="Mouse and keys"/>
+                <MenuItem x:Name="MiNotes" Header="What this map holds"/>
+                <Separator/>
+                <MenuItem x:Name="MiBeta"  Header="About this _beta"/>
+            </MenuItem>
+        </Menu>
+        </DockPanel>
+
+        <!-- Map loader + tools -->
+        <Border DockPanel.Dock="Top" Background="#080C10" Padding="8,6" BorderBrush="{StaticResource Border}" BorderThickness="0,0,0,1">
+            <WrapPanel Orientation="Horizontal">
+                <TextBlock Text="Map" VerticalAlignment="Center" Margin="0,0,6,0" Foreground="{StaticResource FgMuted}"/>
+                <AutoCompleteBox x:Name="MapBox" Width="380" FilterMode="ContainsOrdinal" MinimumPrefixLength="2"
+                                 MaxDropDownHeight="420" VerticalAlignment="Center"
+                                 Watermark="dungeon or town name, landblock (01CD), or 10.8N, 59.3E"/>
+                <ComboBox x:Name="KindBox" Width="118" Margin="6,0,0,0" VerticalAlignment="Center" SelectedIndex="0">
+                    <ComboBoxItem Content="Auto"/>
+                    <ComboBoxItem Content="Outdoor"/>
+                    <ComboBoxItem Content="Dungeon cells"/>
+                </ComboBox>
+                <ComboBox x:Name="AreaBox" Width="128" Margin="6,0,0,0" VerticalAlignment="Center" SelectedIndex="0"
+                          ToolTip.Tip="Outdoors: how much land around the landblock">
+                    <ComboBoxItem Content="1 landblock"/>
+                    <ComboBoxItem Content="3 x 3 blocks"/>
+                    <ComboBoxItem Content="5 x 5 blocks"/>
+                </ComboBox>
+                <Button x:Name="LoadBtn" Content="Load" Margin="6,0,0,0" VerticalAlignment="Center" MinWidth="64"/>
+
+                <Border Width="1" Background="{StaticResource Border}" Margin="14,2"/>
+
+                <ToggleButton x:Name="DrawBtn" Content="✎ Draw" IsChecked="True" VerticalAlignment="Center"
+                              ToolTip.Tip="Click to add points after the selected one (D)"/>
+                <ToggleButton x:Name="SelectBtn" Content="⬚ Select" Margin="4,0,0,0" VerticalAlignment="Center"
+                              ToolTip.Tip="Click points to select and drag them; clicks elsewhere add nothing (S)"/>
+                <CheckBox x:Name="AutoPathBox" Content="Auto-path" Margin="12,0,0,0" VerticalAlignment="Center"
+                          ToolTip.Tip="A click walks there over RynthNav's baked navmesh: the corners on the way are added too (A)"/>
+
+                <Border Width="1" Background="{StaticResource Border}" Margin="14,2"/>
+
+                <TextBlock x:Name="LevelLabel" Text="Level" VerticalAlignment="Center" Margin="0,0,6,0" Foreground="{StaticResource FgMuted}"/>
+                <ComboBox x:Name="LevelBox" Width="170" VerticalAlignment="Center"
+                          ToolTip.Tip="Dungeon floor shown (others dimmed); new points stand on it (PgUp / PgDn)"/>
+                <CheckBox x:Name="SpreadBox" Content="Spread floors" Margin="8,0,0,0" VerticalAlignment="Center" IsEnabled="False"
+                          ToolTip.Tip="Each level's plan side by side, so no floor covers another; draw and drag on any of them (X)"/>
+
+                <StackPanel Orientation="Horizontal">
+                <TextBlock Text="Route" VerticalAlignment="Center" Margin="14,0,6,0" Foreground="{StaticResource FgMuted}"/>
+                <ComboBox x:Name="RouteTypeBox" Width="110" VerticalAlignment="Center" SelectedIndex="0"
+                          ToolTip.Tip="Circular: back to the start and round again. Linear: there and back. Once: to the end and stop.">
+                    <ComboBoxItem Content="Circular"/>
+                    <ComboBoxItem Content="Linear"/>
+                    <ComboBoxItem Content="Once"/>
+                </ComboBox>
+                <Button x:Name="PatrolBtn" Content="⟳ Patrol..." Margin="14,0,0,0" VerticalAlignment="Center"
+                        ToolTip.Tip="Dungeons: build the lap RynthAi's Dungeon Patrol would walk, from the selected point (T)"/>
+                </StackPanel>
+            </WrapPanel>
+        </Border>
+
+        <!-- Status bar -->
+        <Border DockPanel.Dock="Bottom" Background="#080C10" Padding="10,4" BorderBrush="{StaticResource Border}" BorderThickness="0,1,0,0">
+            <DockPanel>
+                <TextBlock x:Name="MessageText" DockPanel.Dock="Right" Foreground="{StaticResource FgAccent}" Margin="16,0,0,0"/>
+                <TextBlock x:Name="StatusText" Foreground="{StaticResource FgMuted}" TextTrimming="CharacterEllipsis"/>
+            </DockPanel>
+        </Border>
+
+        <!-- Route panel -->
+        <Border DockPanel.Dock="Right" Width="350" Background="{StaticResource BgPanel}" BorderBrush="{StaticResource Border}" BorderThickness="1,0,0,0">
+            <Grid RowDefinitions="Auto,Auto,*,Auto,Auto,Auto" Margin="10">
+                <StackPanel Grid.Row="0" Spacing="2">
+                    <TextBlock x:Name="RouteName" FontSize="15" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                    <TextBlock x:Name="RouteStats" Foreground="{StaticResource FgMuted}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <Border Grid.Row="1" x:Name="IssueBox" Margin="0,8,0,0" Padding="8,6" CornerRadius="4" Background="#2A1416" IsVisible="False">
+                    <DockPanel>
+                        <Button x:Name="NextIssueBtn" DockPanel.Dock="Right" Content="Next ›" Padding="8,1" VerticalAlignment="Top"/>
+                        <TextBlock x:Name="IssueText" TextWrapping="Wrap" Foreground="#FFB0A0" FontSize="11"/>
+                    </DockPanel>
+                </Border>
+                <ListBox Grid.Row="2" x:Name="PointList" Margin="0,8,0,0" FontFamily="Consolas,monospace" FontSize="11.5"/>
+                <StackPanel Grid.Row="3" Orientation="Horizontal" Spacing="4" Margin="0,6,0,0">
+                    <Button x:Name="UpBtn" Content="▲ Up" ToolTip.Tip="Move the selected point earlier (Alt+Up)"/>
+                    <Button x:Name="DownBtn" Content="▼ Down" ToolTip.Tip="Move the selected point later (Alt+Down)"/>
+                    <Button x:Name="DelBtn" Content="✕ Delete" ToolTip.Tip="Delete the selected point (Del)"/>
+                    <Button x:Name="ClearBtn" Content="Clear all" Margin="12,0,0,0" ToolTip.Tip="Remove every point from the route (Undo brings them back)"/>
+                </StackPanel>
+                <StackPanel Grid.Row="4" Orientation="Horizontal" Spacing="4" Margin="0,4,0,0">
+                    <Button x:Name="PauseBtn" Content="‖ + Pause" ToolTip.Tip="Add a pause after the selected point (W)"/>
+                    <Button x:Name="ChatBtn" Content="+ Chat command" ToolTip.Tip="Add a chat command after the selected point (C)"/>
+                </StackPanel>
+                <Border Grid.Row="5" Margin="0,8,0,0" Padding="8" CornerRadius="4" Background="{StaticResource BgInput}">
+                    <StackPanel x:Name="PointEditor" Spacing="6"/>
+                </Border>
+            </Grid>
+        </Border>
+
+        <Border x:Name="MapHost"/>
+    </DockPanel>
+</Window>

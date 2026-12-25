@@ -14,14 +14,17 @@ public static unsafe class PluginExports
 {
     internal static readonly RynthPluginRuntime<RynthNavPlugin> Runtime = new();
 
-    // Typed interfaces for other plugins (host GetPluginInterface, API v68): "RynthNav.Path" v1
-    // (RynthAi plans stuck-recovery detours with it). Fixed signature: void* (const char* iface, uint version).
+    // Typed interfaces for other plugins (host GetPluginInterface, API v68): "RynthNav.Path" v2, also
+    // handed to v1 callers (RynthAi plans stuck-recovery detours with FindPath, and its outdoor hunting
+    // walks with FindPathEx and Raycast). Fixed signature: void* (const char* iface, uint version).
     [UnmanagedCallersOnly(EntryPoint = "RynthPluginQueryInterface", CallConvs = new[] { typeof(CallConvCdecl) })]
     private static IntPtr QueryInterface(IntPtr ifaceAnsi, uint version)
     {
         try
         {
             string iface = ifaceAnsi == IntPtr.Zero ? "" : Marshal.PtrToStringAnsi(ifaceAnsi) ?? "";
+            // "RynthNav.Routes" v1 (2026-10-30): the route maker's JSON jobs (RoutesInterface.cs).
+            if (iface == RynthCore.Plugin.Shared.RynthNavRoutesApiV1.InterfaceName) return RoutesInterface.Query(iface, version);
             return PathInterface.Query(iface, version);
         }
         catch
@@ -43,6 +46,8 @@ public static unsafe class PluginExports
         catch (Exception ex) { LogShutdownError(plugin, "Runtime.Shutdown", ex); }
         try { PathInterface.Release(); }
         catch (Exception ex) { LogShutdownError(plugin, "PathInterface.Release", ex); }
+        try { RoutesInterface.Release(); }
+        catch (Exception ex) { LogShutdownError(plugin, "RoutesInterface.Release", ex); }
     }
 
     private static void LogShutdownError(RynthNavPlugin? plugin, string step, Exception ex)
@@ -77,6 +82,10 @@ public static unsafe class PluginExports
     [UnmanagedCallersOnly(EntryPoint = "RynthPluginOnChatBarEnter", CallConvs = new[] { typeof(CallConvCdecl) })]
     public static void OnChatBarEnter(IntPtr textUtf16, IntPtr eatFlag) => Runtime.OnChatBarEnter(textUtf16, eatFlag);
 
+    // A vendor's shop opened: one the Atlas doesn't have is learned (RynthNavPlugin.CustomVendors.cs).
+    [UnmanagedCallersOnly(EntryPoint = "RynthPluginOnVendorOpen", CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static void OnVendorOpen(uint vendorId) => Runtime.OnVendorOpen(vendorId);
+
     // The server's lines about lifestones, ties and recalls teach RynthNav where recalls land.
     [UnmanagedCallersOnly(EntryPoint = "RynthPluginOnChatWindowText", CallConvs = new[] { typeof(CallConvCdecl) })]
     public static void OnChatWindowText(IntPtr textUtf16, int chatType, IntPtr eatFlag) => Runtime.OnChatWindowText(textUtf16, chatType, eatFlag);
@@ -110,6 +119,18 @@ public static unsafe class PluginExports
     public static int ArrowSeq()
     {
         try { return Runtime.Plugin?.ArrowSeq ?? 0; } catch { return 0; }
+    }
+
+    // Is a goto walking the character? RynthAi asks (host GetPluginExportJson, which only takes
+    // RynthPluginGet*Json names) and holds its own walking while one is. Fixed strings, never freed.
+    private static readonly IntPtr WalkingYes = Marshal.StringToHGlobalAnsi("{\"walking\":true}");
+    private static readonly IntPtr WalkingNo = Marshal.StringToHGlobalAnsi("{\"walking\":false}");
+
+    [UnmanagedCallersOnly(EntryPoint = "RynthPluginGetWalkJson", CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static IntPtr GetWalkJson()
+    {
+        try { return Runtime.Plugin?.WalkingNow == true ? WalkingYes : WalkingNo; }
+        catch { return IntPtr.Zero; }
     }
 
     // ── RynthNav panel bridge (engine RynthNavPanel reads/drives via these) ───────

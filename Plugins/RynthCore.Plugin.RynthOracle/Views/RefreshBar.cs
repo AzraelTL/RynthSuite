@@ -130,6 +130,12 @@ internal sealed partial class OracleView
         return new RefreshResult("Re-read the fellowship from the game.");
     }
 
+    private RefreshResult RefreshCantrips()
+    {
+        _cantripKey = "\0";
+        return new RefreshResult($"{CantripList.All.Count} attributes, vitals and skills with cantrips in the spell table ({SpellTable.Count} spells).");
+    }
+
     private RefreshResult RefreshAbout()
     {
         if (CoolingDown("about")) return new RefreshResult(TooSoon);

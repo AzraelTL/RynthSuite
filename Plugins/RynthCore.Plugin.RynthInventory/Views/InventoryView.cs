@@ -88,6 +88,7 @@ internal sealed partial class InventoryView
     {
         InventorySettings s = _c.Settings;
         w.InputText("Search", "q", _search, 128, v => { _search = v; Invalidate(); }, UiFormat.InputAutoSelectAll);
+        w.Tooltip("Words in the item's name, all of them; \"quoted words\" as one.\n" + RatingSearch.Help);
 
         // Servers: the one you're on first, the others labelled.
         w.ToggleButton("All servers", "srv.all", _server == null, () => { _server = null; _characterKey = null; Invalidate(); }, small: true);
@@ -241,7 +242,7 @@ internal sealed partial class InventoryView
         if (icons) { DrawIcon(w, it, RowIcon); w.SameLine(); }
 
         string owner = r.Owner.IsCurrentServer ? r.Owner.Name : $"[{r.Owner.Server}] {r.Owner.Name}";
-        string label = $"{it.Name}{StackText(it)}  -  {owner}: {r.Where}";
+        string label = $"{InventoryIndex.DisplayName(it)}{StackText(it)}  -  {owner}: {r.Where}";
         if (IsStale(r.SeenUtc)) label += $"  (seen {InventoryIndex.Age(r.SeenUtc, _c.UtcNow)})";
         string key = RowKey(r);
         uint? color = !r.Owner.IsCurrentServer ? UiColors.OtherServer : IsStale(r.SeenUtc) ? UiColors.Stale : null;
@@ -286,8 +287,11 @@ internal sealed partial class InventoryView
         if (!drew) w.Dummy(size, size);
     }
 
+    /// <summary>" x25" for a stack; " (12 uses)" for a kit, lockpick or essence, as AC shows its uses left.</summary>
     private static string StackText(ItemRecord it) =>
-        it.Stack > 1 ? " x" + it.Stack.ToString("N0", CultureInfo.InvariantCulture) : string.Empty;
+        it.Stack > 1 ? " x" + it.Stack.ToString("N0", CultureInfo.InvariantCulture)
+        : it.MaxUses > 0 ? " (" + it.Uses.ToString("N0", CultureInfo.InvariantCulture) + (it.Uses == 1 ? " use)" : " uses)")
+        : string.Empty;
 
     private bool IsStale(DateTime seenUtc) =>
         seenUtc != default && (_c.UtcNow - seenUtc).TotalDays >= Math.Max(1, _c.Settings.StaleDays);
@@ -296,7 +300,7 @@ internal sealed partial class InventoryView
     {
         ItemRecord it = r.Item;
         if (_c.Settings.ShowIcons && _c.IconsAvailable) { DrawIcon(w, it, DetailIcon); w.SameLine(); }
-        w.TextColored(UiColors.Gold, it.Name + StackText(it));
+        w.TextColored(UiColors.Gold, InventoryIndex.DisplayName(it) + StackText(it));
         w.SameLine();
         w.SmallButton("Close", "d.close", () => _selectedKey = null);
 
@@ -326,11 +330,13 @@ internal sealed partial class InventoryView
         string set = ItemNames.Set(it.SetId);
         if (set.Length > 0) more.Add(set);
         if (more.Count > 0) w.Text(string.Join(", ", more));
+        string ratings = RatingSearch.Describe(it);
+        if (ratings.Length > 0) w.Text("Ratings: " + ratings);
         if (it.Place == ItemPlace.Equipped && it.Slot != 0) w.Text("Slot: " + ItemNames.Slot(it.Slot));
         if (it.SpellNames.Length > 0) w.TextWrapped("Spells: " + string.Join(", ", it.SpellNames));
         else if (it.Spells.Length > 0) w.TextWrapped("Spells: " + string.Join(", ", Array.ConvertAll(it.Spells, x => "#" + x.ToString(CultureInfo.InvariantCulture))));
         if (!it.Identified && it.Category is ItemCategory.Weapon or ItemCategory.Armor or ItemCategory.Clothing or ItemCategory.Jewelry or ItemCategory.Caster)
-            w.TextDisabled("Not identified when scanned: spells, workmanship and set may be missing.");
+            w.TextDisabled("Not identified when scanned: spells, workmanship, set and ratings may be missing.");
         w.TextDisabled($"Item 0x{it.Id:X8}" + (it.Wcid != 0 ? $", class {it.Wcid}" : ""));
     }
 

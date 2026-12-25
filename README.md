@@ -31,6 +31,20 @@ A combat and navigation assistant for Asheron's Call, ported from the legacy Nex
 | `/na raycast` | Show raycast system status |
 | `/na lostest` | Run line-of-sight test against current target |
 
+### RynthNav
+
+Walks the character on a navmesh of the landscape, plans trips with portals and recalls, keeps an Atlas of
+places, and makes RynthAi nav routes on real walkable paths (`/rnav makeroute`, `makeloop`, `makepath`,
+`routeinfo`, and the "RynthNav.Routes" interface for other plugins). See [Docs/RYNTHNAV.md](Docs/RYNTHNAV.md).
+
+### RynthRadar
+
+A round radar as a plugin: one frameless round window that is also the map (wheel out to a world map).
+Monsters, players, NPCs, portals, doors and corpses as dots; outdoor land, roads and buildings, or the floors of your
+dungeon level, read from the dats; range rings, a day/night medallion and a gold arrow to coordinates you post in chat.
+Colours follow the Rynth theme. `/radar` opens/closes; `/radar north`, `/radar units metric|imperial`,
+`/radar arrow <coords>|off`. See [Plugins/RynthCore.Plugin.RynthRadar/README.md](Plugins/RynthCore.Plugin.RynthRadar/README.md).
+
 ---
 
 ## Monster rules
@@ -50,6 +64,7 @@ Cross-platform Avalonia editors built on the shared LootSdk. These target `net10
 
 - **`Tools/RynthCore.LootEditor`** — Avalonia loot rule editor for VTank-format `.utl` profiles
 - **`Tools/RynthCore.MonsterEditor`** — Avalonia monster profile editor
+- **`Tools/RynthNav.RouteEditor`** — Avalonia nav route editor: load an outdoor landblock (or a 3x3 / 5x5 area) or a dungeon straight from the AC dats and draw a route on its floor plan; saves uTank2 `.nav` files for `RynthAi\NavProfiles`. See [Docs/RouteEditor.md](Docs/RouteEditor.md)
 - **`Tools/RynthCore.LootSdkTests`** — LootSdk test harness
 
 ## Shared
@@ -114,7 +129,8 @@ RynthSuite/
 ├── Tools/
 │   ├── RynthCore.LootEditor/             Avalonia loot rule editor
 │   ├── RynthCore.LootSdkTests/           LootSdk test harness
-│   └── RynthCore.MonsterEditor/          Avalonia monster profile editor
+│   ├── RynthCore.MonsterEditor/          Avalonia monster profile editor
+│   └── RynthNav.RouteEditor/             Avalonia nav route editor (dats → floor plan → .nav)
 └── Docs/                                 Code reviews + Chorizite gap analysis
 ```
 

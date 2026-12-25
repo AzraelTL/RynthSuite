@@ -124,7 +124,7 @@ internal sealed class InventoryIndex
         var storageOwner = new Dictionary<(string, uint), (CharacterInfo Owner, StorageRecord Storage)>();
         foreach (CharacterInfo c in byKey.Values)
         {
-            string server = c.Server.Trim().ToLowerInvariant();
+            string server = RynthCore.Plugin.Shared.ServerNameKey.Compact(c.Server);
             foreach (StorageRecord st in c.Storage)
             {
                 var key = (server, st.Id);
@@ -180,8 +180,8 @@ internal sealed class InventoryIndex
         return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
     }
 
-    public static bool SameName(string? a, string? b) =>
-        string.Equals((a ?? "").Trim(), (b ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
+    /// <summary>Two server names are one server: the same compact key, so two spellings don't show as two groups.</summary>
+    public static bool SameName(string? a, string? b) => RynthCore.Plugin.Shared.ServerNameKey.Same(a, b);
 
     private static InventoryRow MakeRow(CharacterInfo c, ItemRecord it, StorageRecord? st, DateTime seen)
     {
@@ -198,7 +198,7 @@ internal sealed class InventoryIndex
         }
         else where = it.Path.Length > 0 ? it.PathText : "Main pack";
 
-        string name = it.Name.ToLowerInvariant();
+        string name = DisplayName(it).ToLowerInvariant();
         string wide = name;
         string material = ItemNames.Material(it.Material), set = ItemNames.Set(it.SetId);
         if (material.Length > 0) wide += "\n" + material.ToLowerInvariant();
@@ -206,6 +206,18 @@ internal sealed class InventoryIndex
         foreach (string sn in it.SpellNames) wide += "\n" + sn.ToLowerInvariant();
 
         return new InventoryRow { Owner = c, Item = it, Storage = st, Where = where, SearchName = name, SearchWide = wide, SeenUtc = seen };
+    }
+
+    /// <summary>
+    /// The name shown, searched, sorted and totalled. Salvage bags can all be called "Salvage", so a
+    /// bag whose name doesn't say its material gets it appended: Steel and Iron are different things.
+    /// </summary>
+    public static string DisplayName(ItemRecord it)
+    {
+        if (it.Category != ItemCategory.Salvage || it.Material <= 0) return it.Name;
+        string material = ItemNames.Material(it.Material);
+        if (material.Length == 0 || it.Name.Contains(material, StringComparison.OrdinalIgnoreCase)) return it.Name;
+        return it.Name + " (" + material + ")";
     }
 
     /// <summary>Search terms: whitespace separated, each must appear; "quoted text" is one term.</summary>
@@ -240,7 +252,9 @@ internal sealed class InventoryIndex
     public InventoryResult Query(InventoryQuery q)
     {
         var result = new InventoryResult();
-        List<string> terms = Terms(q.Text);
+        var terms = new List<string>();
+        var ratings = new List<RatingSearch.Term>();
+        RatingSearch.Split(Terms(q.Text), terms, ratings);
         foreach (InventoryRow r in Rows)
         {
             if (q.Server != null && !SameName(r.Owner.Server, q.Server)) continue;
@@ -254,6 +268,19 @@ internal sealed class InventoryIndex
                 bool all = true;
                 foreach (string term in terms)
                     if (!hay.Contains(term, StringComparison.Ordinal)) { all = false; break; }
+                if (!all) continue;
+            }
+            if (ratings.Count > 0)
+            {
+                string hay = q.SearchSpells ? r.SearchWide : r.SearchName;
+                bool all = true;
+                foreach (RatingSearch.Term t in ratings)
+                {
+                    // A bare tag ("cd") is also plain text, so a name being typed still shows up.
+                    if (RatingSearch.Matches(t, r.Item)) continue;
+                    if (t.Bare && hay.Contains(t.Text, StringComparison.Ordinal)) continue;
+                    all = false; break;
+                }
                 if (!all) continue;
             }
             result.Rows.Add(r);
@@ -281,13 +308,14 @@ internal sealed class InventoryIndex
             return o != 0 ? o : a.Item.Id.CompareTo(b.Item.Id);
         });
 
-        // Totals per name.
+        // Totals per shown name (salvage: per material).
         var byName = new Dictionary<string, InventoryTotal>(StringComparer.OrdinalIgnoreCase);
         var chars = new HashSet<string>();
         foreach (InventoryRow r in result.Rows)
         {
-            if (!byName.TryGetValue(r.Item.Name, out InventoryTotal? t))
-                byName[r.Item.Name] = t = new InventoryTotal { Name = r.Item.Name };
+            string shown = DisplayName(r.Item);
+            if (!byName.TryGetValue(shown, out InventoryTotal? t))
+                byName[shown] = t = new InventoryTotal { Name = shown };
             t.Count += Math.Max(1, r.Item.Stack);
             t.Rows++;
             t.Holders.Add(r);
@@ -298,7 +326,7 @@ internal sealed class InventoryIndex
         {
             var cs = new HashSet<string>();
             var ss = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (InventoryRow r in t.Holders) { cs.Add(r.Owner.Key); ss.Add(r.Owner.Server.Trim()); }
+            foreach (InventoryRow r in t.Holders) { cs.Add(r.Owner.Key); ss.Add(RynthCore.Plugin.Shared.ServerNameKey.Compact(r.Owner.Server)); }
             t.Characters = cs.Count;
             t.Servers = ss.Count;
             result.Totals.Add(t);
@@ -308,7 +336,7 @@ internal sealed class InventoryIndex
         return result;
     }
 
-    private static int ByName(InventoryRow a, InventoryRow b) => string.Compare(a.Item.Name, b.Item.Name, StringComparison.OrdinalIgnoreCase);
+    private static int ByName(InventoryRow a, InventoryRow b) => string.Compare(DisplayName(a.Item), DisplayName(b.Item), StringComparison.OrdinalIgnoreCase);
     private static int Chain(int first, int then) => first != 0 ? first : then;
 
     /// <summary>"Pyreal: 12,345 across 4 characters" (", 2 servers" when more than one).</summary>

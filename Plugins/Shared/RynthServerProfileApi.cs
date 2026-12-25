@@ -40,6 +40,14 @@
 //      "afterCap": true,                // last, only once the item's tink slots are full
 //      "stackGroup": "x", "stackCap": 10  // rows of one group share this cap per item
 //    } ],
+//    "summons": [ {                     // the server's own summon items that hold other summoning
+//                                       //  items (RynthAi's combat summoner; ServerSummonView). Optional.
+//      "wcid": 1007741,                 // the item's wcid (0 / absent: by name only)
+//      "nameMatch": "Duo Summon Gem",   // the item's name holds this ("" with a wcid: by wcid only)
+//      "slotPrefix": "Summon ",         // its LongDesc names each held item: "Summon 1: <item name>"
+//      "slots": 2,                      // it summons nothing until it holds this many (default 2)
+//      "elementIsLast": true            // its own element (UiEffects) is the last held item's
+//    } ],
 //    "discord": "", "website": "", "wiki": "", "source": "",
 //    "values": {                        // live numbers for this character on this server ({} when none;
 //                                       //  ServerProfileView.Value reads one; RynthServerProfile.Value*):
@@ -47,8 +55,15 @@
 //                                       //  Void timers apply;
 //      "difficultyTier": 3,             //  the difficulty tier where the player stands (0 = the unscaled
 //                                       //  world; absent = the server has no tiers, or hasn't said yet),
-//      "difficultyHealthPercent": 5     //  and the monster health one tier adds, in percent of tier 0's
-//    }                                  //  (RynthAelrynth; RynthAi keeps learned HP and kills per tier)
+//      "difficultyHealthPercent": 5,    //  and the monster health one tier adds, in percent of tier 0's
+//                                       //  (RynthAelrynth; RynthAi keeps learned HP and kills per tier)
+//      "vendorBank": 1,                 //  the server's bank pays a pyreal vendor what the packs are short
+//                                       //  of (absent or 0 = it doesn't: readers count the packs only),
+//      "vendorBankPyreals": 5000,       //  and what the bank can add beyond the pyreals the game shows
+//                                       //  (absent = not known: the server decides). RynthDefective's buys.
+//      "bankLuminance": 8904758         //  the luminance in the server's bank, deposits taken out, for a
+//    }                                  //  server that banks earned luminance where the client can't see
+//                                       //  it (RynthDreamWeave's /b); rises are luminance earned (Lum/hr).
 //  }
 // ============================================================================
 
@@ -83,6 +98,32 @@ public static class RynthServerProfile
     /// so tier 3 is 1.15 times tier 0's). Absent with a tier: 0 (health doesn't scale).
     /// </summary>
     public const string ValueDifficultyHealthPercent = "difficultyHealthPercent";
+
+    /// <summary>
+    /// 1: this character's purchases from a pyreal vendor are paid from the server's bank when the
+    /// packs are short (the server's own rule, or the character's choice where the server asks for
+    /// one). Absent or 0: they aren't, and readers count the packs only (as on a retail server). A
+    /// server that already shows pack + bank as the character's pyreals while shopping needs neither
+    /// value: readers count the pyreals the game shows. (2026-10-31, RynthDefective's quantity box.)
+    /// </summary>
+    public const string ValueVendorBank = "vendorBank";
+
+    /// <summary>
+    /// With <see cref="ValueVendorBank"/>: the pyreals the bank can add to a purchase, beyond the
+    /// pyreals the game shows (whole pyreals, 0 or more). Absent (or below 0): not known, and readers
+    /// leave the money to the server.
+    /// </summary>
+    public const string ValueVendorBankPyreals = "vendorBankPyreals";
+
+    /// <summary>
+    /// The luminance in this character's bank on the server, as last read, less what the server
+    /// plugin saw deposited from the character since login (whole luminance, 0 or more), for a
+    /// server that banks earned luminance where the client can't read it (no bank property). A rise
+    /// is luminance earned; a drop is spending. Absent: not known (not read yet, or the server has
+    /// no such bank). The session stats (SessionStatsTracker) count its rises when the client has
+    /// no bank property of its own. (2026-11-02, RynthDreamWeave's every-minute /b.)
+    /// </summary>
+    public const string ValueBankLuminance = "bankLuminance";
 }
 
 [StructLayout(LayoutKind.Sequential)]

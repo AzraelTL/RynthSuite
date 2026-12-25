@@ -26,7 +26,7 @@ internal sealed class LootEditorBridge
     private readonly LootEditSession _session = new();
     private readonly Func<string> _inUsePath;
     private readonly Action<string> _onSaved;
-    private readonly string[] _vendorFolders;
+    private readonly Func<IReadOnlyList<string>> _vendorFolders;
 
     // Follow RynthAi's loot profile while the editor shows it and has no edits.
     private bool _followInUse = true;
@@ -42,7 +42,8 @@ internal sealed class LootEditorBridge
     /// <summary>RynthAi's item lookups for "Add to loot profile". Set once by the plugin.</summary>
     public LootItemHooks Items { get; set; } = new();
 
-    public LootEditorBridge(Func<string> inUsePath, Action<string> onSaved, params string[] vendorFolders)
+    /// <param name="vendorFolders">AutoVendor's folders in its order (character, server, main).</param>
+    public LootEditorBridge(Func<string> inUsePath, Action<string> onSaved, Func<IReadOnlyList<string>> vendorFolders)
     {
         _inUsePath = inUsePath;
         _onSaved = onSaved;
@@ -72,8 +73,9 @@ internal sealed class LootEditorBridge
         }
     }
 
-    // The session's revision plus the popup draft's: both only grow, so the sum moves when either does.
-    private long StateRevision => _session.Revision + _draftRevision;
+    // The session's revision plus the popup draft's plus the Keep # per day counts' (each only
+    // grows), so the sum moves when any does.
+    private long StateRevision => _session.Revision + _draftRevision + Items.PerDayRevision();
 
     public string StateJson()
     {
@@ -84,6 +86,12 @@ internal sealed class LootEditorBridge
             LootEditState state = _session.BuildState(inUse, ListFiles());
             state.Revision = StateRevision;
             state.ItemDraft = _draft;
+            for (int i = 0; i < state.Rules.Count; i++)
+            {
+                LootEditRow row = state.Rules[i];
+                if (row.Action == (int)VTankLootAction.KeepUpTo && row.PerDayHours > 0)
+                    row.PerDayStatus = PerDayStatus(row.Name, i, row.PerDayHours, row.KeepCount);
+            }
             return JsonSerializer.Serialize(state, LootEditJsonContext.Default.LootEditState);
         }
     }
@@ -93,8 +101,29 @@ internal sealed class LootEditorBridge
         lock (_sync)
         {
             LootEditRule? rule = _session.BuildRule(index);
-            return rule == null ? "{\"Index\":-1}" : JsonSerializer.Serialize(rule, LootEditJsonContext.Default.LootEditRule);
+            if (rule == null) return "{\"Index\":-1}";
+            if (rule.Action == (int)VTankLootAction.KeepUpTo && rule.PerDayHours is int h && h > 0)
+                rule.PerDayStatus = PerDayStatus(rule.Name, index, h, rule.KeepCount);
+            return JsonSerializer.Serialize(rule, LootEditJsonContext.Default.LootEditRule);
         }
+    }
+
+    private string PerDayStatus(string name, int index, int hours, int cap)
+    {
+        try { return Items.PerDayStatus(LootPerDay.Key(name, index), hours, cap); }
+        catch { return string.Empty; }
+    }
+
+    /// <summary>The rule view's "Reset count": forgets the pickups of the rule at cmd.Index. Under the lock.</summary>
+    private void PerDayResetCommand(LootEditCommand cmd)
+    {
+        LootEditRule? rule = _session.BuildRule(cmd.Index);
+        if (rule == null || (cmd.Expect != null && !string.Equals(cmd.Expect, rule.Name, StringComparison.Ordinal)))
+        {
+            _session.Say("That rule is no longer there. The list has been refreshed.", ok: false);
+            return;
+        }
+        _session.Say(Items.PerDayReset(LootPerDay.Key(rule.Name, cmd.Index)), ok: true);
     }
 
     public string VocabJson() =>
@@ -112,6 +141,11 @@ internal sealed class LootEditorBridge
         string? saved = null;
         lock (_sync)
         {
+            if (cmd.Op == "perday_reset")
+            {
+                PerDayResetCommand(cmd);
+                return;
+            }
             if (cmd.Op == "open")
             {
                 string inUse = InUse;
@@ -136,6 +170,30 @@ internal sealed class LootEditorBridge
             ReportWriteError(_session);
         }
         if (saved != null) _onSaved(saved);
+    }
+
+    /// <summary>
+    /// The Loaded files drawer's New (2026-11-11): the editor on <paramref name="path"/>, the same
+    /// open as its own file picker (a .utl that isn't there yet opens empty, and its Save creates
+    /// it). False, with the editor's reason, when it has unsaved edits in another profile.
+    /// </summary>
+    public bool OpenFile(string path, out string message)
+    {
+        lock (_sync)
+        {
+            var cmd = new LootEditCommand { Op = "open", Path = path };
+            bool opened = _session.Apply(cmd) == LootEditSession.Outcome.Opened;
+            if (opened) _followInUse = LootEditSession.SamePath(path, InUse);
+            message = _session.Message;
+            return opened;
+        }
+    }
+
+    /// <summary>The editor has unsaved edits in <paramref name="path"/> (the drawer's * and its rename/move guard).</summary>
+    public bool IsDirtyFor(string path)
+    {
+        lock (_sync)
+            return _session.IsDirty && path.Length > 0 && LootEditSession.SamePath(path, _session.Path);
     }
 
     // =====================================================================
@@ -339,14 +397,9 @@ internal sealed class LootEditorBridge
                 names.Sort(StringComparer.OrdinalIgnoreCase);
                 foreach (string f in names) files.Add(new LootEditFile { Path = f, Display = Path.GetFileName(f) });
             }
-            foreach (string folder in _vendorFolders)
-            {
-                if (!Directory.Exists(folder)) continue;
-                var names = new List<string>(Directory.GetFiles(folder, "*.utl", new EnumerationOptions { RecurseSubdirectories = true, MaxRecursionDepth = 2 }));
-                names.Sort(StringComparer.OrdinalIgnoreCase);
-                foreach (string f in names)
-                    files.Add(new LootEditFile { Path = f, Display = "AutoVendor: " + Path.GetRelativePath(folder, f) });
-            }
+            // In AutoVendor's order, each marked by its folder (character, server, main).
+            foreach ((string path, string display) in Vendor.AutoVendorManager.ListProfiles(_vendorFolders()))
+                files.Add(new LootEditFile { Path = path, Display = display });
         }
         catch { }
         if (_session.IsOpen && !files.Exists(f => LootEditSession.SamePath(f.Path, _session.Path)))
@@ -376,6 +429,12 @@ internal sealed class LootItemHooks
     /// (the looter's own classification, run as a preview), or null.
     /// </summary>
     public Func<uint, LootBuiltInKeep?> BuiltInKeep { get; set; } = _ => null;
+    /// <summary>Keep # per day: (rule key, window hours, count) to "1 of 2 picked up in the last 24 h, ...".</summary>
+    public Func<string, int, int, string> PerDayStatus { get; set; } = (_, _, _) => string.Empty;
+    /// <summary>Keep # per day: grows whenever a count changes (and each minute while any is on record).</summary>
+    public Func<long> PerDayRevision { get; set; } = () => 0;
+    /// <summary>Keep # per day: forget a rule's pickups; the reply.</summary>
+    public Func<string, string> PerDayReset { get; set; } = _ => "Not available.";
 }
 
 /// <summary>

@@ -27,6 +27,7 @@ internal static class PropertyDumpTests
     {
         r.Add("propertydump: every key the engine holds, by type, named, ids in hex, spells by name", ListsEverything);
         r.Add("propertydump: layout like UtilityBelt's (header, sections sorted by name, unknown keys as numbers)", Layout);
+        r.Add("propertydump: palettes - template (int 3), sub-palette ids and the number a loot rule matches, and what's missing", PaletteSection);
         r.Add("propertydump: an unidentified item is identified first and dumped when the answer arrives", WaitsForId);
         r.Add("propertydump: no identify answer in time - dumps what the client has, and says so", IdTimeout);
         r.Add("propertydump: waits a moment for the engine's main-thread qualities read", QualitiesPending);
@@ -159,6 +160,51 @@ internal static class PropertyDumpTests
         Check.Eq(lines[spells + 1], "  Spell2783 (2783)", "spell line");
         Check.Eq(PropertyDump.FileName("Olthoi Amuli Coat", new DateTime(2026, 10, 13, 9, 5, 7)), "propertydump-Olthoi_Amuli_Coat-20261013-090507.txt", "file name");
         Check.Eq(PropertyDump.FileName("<>:|?*", DateTime.MinValue), "propertydump-object-00010101-000000.txt", "unsafe name");
+    }
+
+    // A 2026-12-17 #rynthsuite Discord ask: the dump had no palette details, yet a loot rule's palette
+    // condition reads them (Host.GetObjectPalettes; it compares the low 24 bits of a slot's sub-palette
+    // id). The dump now prints the same data, so a rule's number can be read off the item.
+    private static void PaletteSection()
+    {
+        // The formatting alone.
+        var d = new PropertyDumpData { Id = Coat, Name = "Coat", Complete = true, PalettesReadable = true };
+        d.Ints[3] = 17;
+        d.Palettes.Add((0x0400_1A2Bu, 0)); d.Palettes.Add((0x0400_0F00u, 24));
+        List<string> lines = PropertyDump.Format(d, s => "Spell" + s, id => null);
+        int p = lines.IndexOf("Palettes:");
+        Check.True(p > 0, "a Palettes section");
+        Check.Eq(lines[p + 1], "  PaletteTemplate (3) = 17", "the template");
+        Check.Eq(lines[p + 2], "  Slot 0: SubPalette = 0x04001A2B, rule id 6699, Offset = 0", "slot 0: hex id and the number a rule matches (low 24 bits)");
+        Check.Eq(lines[p + 3], "  Slot 1: SubPalette = 0x04000F00, rule id 3840, Offset = 24", "slot 1");
+
+        // No template held, no palettes captured: each says so.
+        var none = new PropertyDumpData { Id = Coat, Name = "Coat", Complete = true, PalettesReadable = true };
+        lines = PropertyDump.Format(none, s => "", id => null);
+        p = lines.IndexOf("Palettes:");
+        Check.Eq(lines[p + 1], "  PaletteTemplate (3) = not held by the client", "no template said");
+        Check.True(lines[p + 2].Contains("No sub-palettes held"), "no palettes said");
+
+        // An engine that can't read palettes, and no template: nothing to print.
+        var old = new PropertyDumpData { Id = Coat, Name = "Coat" };
+        Check.False(PropertyDump.Format(old, s => "", id => null).Contains("Palettes:"), "an engine without palettes and no template: no section");
+        old.Ints[3] = 5;
+        lines = PropertyDump.Format(old, s => "", id => null);
+        p = lines.IndexOf("Palettes:");
+        Check.True(p > 0 && lines[p + 2].Contains("this engine can't read palettes"), "template held on an engine without palettes: says so");
+
+        // End to end: the plugin reads them as the loot evaluator does.
+        DumpFolder();
+        Setup(id => id == Coat ? CoatRecord() : null);
+        FakeHost.Palettes[Coat] = new uint[] { 0x0400_1A2Bu, 0x0400_0F00u };
+        var bot = new Bot();
+        bot.Set("_currentTargetId", Coat);
+        bot.Ra("/ra dumpprops");
+        bot.DrainAll();
+        string chat = bot.AllChat;
+        Check.True(chat.Contains("Palettes:"), "the dump has the section");
+        Check.True(chat.Contains("Slot 0: SubPalette = 0x04001A2B, rule id 6699"), "slot 0 read from the engine");
+        Check.True(chat.Contains("Slot 1: SubPalette = 0x04000F00, rule id 3840"), "slot 1 read from the engine");
     }
 
     private static void WaitsForId()

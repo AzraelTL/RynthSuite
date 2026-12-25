@@ -33,6 +33,7 @@ internal static class PatrolSettingsTests
         r.Add("patrol settings: settings to options, defaults equal, out-of-range values clamped", OptionsFromSettings);
         r.Add("patrol settings: sent to the engine face, applied from it, absent = unchanged", EnginePayload);
         r.Add("patrol settings: a change rebuilds the patrol once it has settled for 1 s", RebuildWhenSettled);
+        r.Add("patrol settings: the old 1.0 m wall distance moves once; 1.0 m chosen since stays", OldWallDistanceMovesOnce);
     }
 
     private const uint Closet = 0x10;
@@ -161,7 +162,7 @@ internal static class PatrolSettingsTests
         Check.Near(o.SightMeters, 60.0, 1e-9, "sight 200 -> 60 m");
         Check.Eq(o.MaxDeadEndCells, 30, "dead ends 99 -> 30");
         Check.False(o.AvoidHazardFloors, "floors off");
-        Check.Near(o.WallClearance, 2.0, 1e-9, "walls 9 -> 2 m");
+        Check.Near(o.WallClearance, 4.0, 1e-9, "walls 9 -> 4 m");
         Check.Near(o.LookInRoomMeters, 3.0, 1e-9, "look-in -4 -> 3 m");
         s.DunPatrolCoverage = 1; s.DunPatrolSkipDeadEnds = 5; s.DunPatrolWallDistance = 1.5f; s.DunPatrolLookInSize = 20f; s.DunPatrolSightYd = 25f;
         o = RynthAiPlugin.PatrolOptionsFrom(s);
@@ -172,10 +173,35 @@ internal static class PatrolSettingsTests
         Check.True(o.Coverage == PatrolCoverage.Sweep && o.Describe().Contains("sight 25 m"), "sweep, and its sight in the description: " + o.Describe());
     }
 
+    private static void OldWallDistanceMovesOnce()
+    {
+        var copy = typeof(LegacyDashboardRenderer).GetMethod("CopySettings", BindingFlags.NonPublic | BindingFlags.Static)!;
+        LegacyUiSettings Load(string json)
+        {
+            var live = new LegacyUiSettings();
+            copy.Invoke(null, new object[] { JsonSerializer.Deserialize(json, RynthAiJsonContext.Default.LegacyUiSettings)!, live });
+            return live;
+        }
+        Check.Near(Load("{\"DunPatrolWallDistance\":1.0}").DunPatrolWallDistance, 2.5, 0.001, "an old profile with 1.0 loads as 2.5");
+        Check.Near(Load("{\"DunPatrolWallDistance\":1.4}").DunPatrolWallDistance, 1.4, 0.001, "an old profile with 1.4 keeps it");
+
+        var s = Load("{}");
+        var dash = (LegacyDashboardRenderer)RuntimeHelpers.GetUninitializedObject(typeof(LegacyDashboardRenderer));
+        typeof(LegacyDashboardRenderer).GetField("_profileLoaded", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(dash, true);
+        typeof(LegacyDashboardRenderer).GetField("_settings", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(dash, s);
+        typeof(LegacyDashboardRenderer).GetField("_advancedSettingsUi", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .SetValue(dash, new LegacyAdvancedSettingsUi(s));
+        dash.ApplySettingsJson("{\"DunPatrolWallDistance\":1.0}");
+        Check.Near(s.DunPatrolWallDistance, 1.0, 0.001, "1.0 set in the window stays 1.0");
+        string saved = JsonSerializer.Serialize(s, RynthAiJsonContext.Default.LegacyUiSettings);
+        Check.Near(Load(saved).DunPatrolWallDistance, 1.0, 0.001, "and is still 1.0 after saving and loading");
+    }
+
     private static void EnginePayload()
     {
         var s = new LegacyUiSettings { DunPatrolCoverage = 1, DunPatrolSkipDeadEnds = 6, DunPatrolAvoidFloors = false, DunPatrolWallDistance = 1.25f, DunPatrolLookInSize = 15f, DunPatrolSightYd = 30f };
         var dash = (LegacyDashboardRenderer)RuntimeHelpers.GetUninitializedObject(typeof(LegacyDashboardRenderer));
+        typeof(LegacyDashboardRenderer).GetField("_profileLoaded", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(dash, true);   // a stand-in with its profile in memory
         typeof(LegacyDashboardRenderer).GetField("_settings", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(dash, s);
         typeof(LegacyDashboardRenderer).GetField("_advancedSettingsUi", BindingFlags.NonPublic | BindingFlags.Instance)!
             .SetValue(dash, new LegacyAdvancedSettingsUi(s));

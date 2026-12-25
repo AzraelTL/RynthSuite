@@ -89,17 +89,33 @@ internal static class PipeSecurityHelper
         return true;
     }
 
-    /// <summary>Names of the pipes in this namespace (live: a crashed client's pipe is gone with it).</summary>
+    /// <summary>Why listing \\.\pipe\ failed in this process (Wine), or null while it works. From then on
+    /// discovery reads the marker files instead (PipeMarkers).</summary>
+    public static string? ListingError { get; private set; }
+
+    /// <summary>Names of the pipes in this namespace (live: a crashed client's pipe is gone with it). Where
+    /// the pipes can't be listed, the names of the nodes' marker files whose process is running.</summary>
     public static List<string> Discover(string ns)
     {
-        var names = new List<string>();
         string head = Prefix + ns + ".";
-        foreach (string path in Directory.EnumerateFiles(PipeRoot, head + "*"))
+        if (ListingError == null)
         {
-            string name = path.StartsWith(PipeRoot, StringComparison.OrdinalIgnoreCase) ? path.Substring(PipeRoot.Length) : Path.GetFileName(path);
-            if (name.StartsWith(head, StringComparison.Ordinal)) names.Add(name);
+            try
+            {
+                var names = new List<string>();
+                foreach (string path in Directory.EnumerateFiles(PipeRoot, head + "*"))
+                {
+                    string name = path.StartsWith(PipeRoot, StringComparison.OrdinalIgnoreCase) ? path.Substring(PipeRoot.Length) : Path.GetFileName(path);
+                    if (name.StartsWith(head, StringComparison.Ordinal)) names.Add(name);
+                }
+                return names;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+            {
+                ListingError = ex.GetType().Name + ": " + ex.Message;
+            }
         }
-        return names;
+        return PipeMarkers.List(head, name => TryParse(name, ns, out int pid, out _) ? pid : 0);
     }
 
     private static PipeSecurity CreateSecurity()

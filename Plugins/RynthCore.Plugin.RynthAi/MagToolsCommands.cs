@@ -82,14 +82,18 @@ public sealed partial class RynthAiPlugin
             // ── Session ──────────────────────────────────────────────────────
             case "logoff":
             case "logout":
-                if (Host.HasInvokeChatParser) Host.InvokeChatParser("/logout");
+                // "/logout" is no AC client command either (the server says it is unknown): the engine's
+                // /rc logout does what the game's own log out button does.
+                if (Host.HasInvokeChatParser) { Host.InvokeChatParser("/rc logout"); Reply.Answered(); }
+                else ReplyFail("[RynthAi] Can't log out: the chat parser isn't available.");
                 return true;
             case "quit":
             case "exit":
                 // Close the client (also /ub quit|exit, which land here). "/quit" is not an AC
                 // client command and did nothing; the engine's /rc quit closes the client the way
                 // its close button does, logging the character off.
-                if (Host.HasInvokeChatParser) Host.InvokeChatParser("/rc quit");
+                if (Host.HasInvokeChatParser) { Host.InvokeChatParser("/rc quit"); Reply.Answered(); }   // the client closes
+                else ReplyFail("[RynthAi] Can't close the client: the chat parser isn't available.");
                 return true;
 
             // ── Keys in the game window (Mag-Tools /mt send); a "/" line is still sent as a command ──
@@ -119,7 +123,7 @@ public sealed partial class RynthAiPlugin
         if (sub == "list")
         {
             var map = _metaManager?.Expressions?.BuildSettingsMapPublic();
-            if (map == null) { ChatLine("[RynthAi] Settings not ready."); return true; }
+            if (map == null) { ReplyFail("[RynthAi] Settings not ready."); return true; }
             ChatLine("[RynthAi] === Options ===");
             foreach (var kvp in map)
                 ChatLine($"[RynthAi]   {kvp.Key} = {kvp.Value.Get()}");
@@ -130,9 +134,8 @@ public sealed partial class RynthAiPlugin
         {
             string optName = parts[3];
             string? val = GetOptionValue(optName);
-            ChatLine(val != null
-                ? $"[RynthAi] {optName} = {val}"
-                : $"[RynthAi] Unknown option: {optName}");
+            if (val != null && OptionKnown(optName)) ChatLine($"[RynthAi] {optName} = {val}");
+            else ReplyFail($"[RynthAi] Unknown option: {optName} (/mt opt list shows them).");
             return true;
         }
 
@@ -140,7 +143,9 @@ public sealed partial class RynthAiPlugin
         {
             string optName = parts[3];
             string optVal  = parts[4];
+            if (_metaManager?.Expressions == null) { ReplyFail("[RynthAi] Settings not ready (log in first)."); return true; }
             SetOptionValue(optName, optVal);
+            ReplyOptionValue(optName, optVal);
             return true;
         }
 
@@ -152,8 +157,10 @@ public sealed partial class RynthAiPlugin
             if (val != null)
             {
                 _rememberedOptions[optName.ToLower()] = val;
-                Host.Log($"[RynthAi] Remembered {optName} = {val}");
+                ReplyOk($"[RynthAi] Remembered {optName} = {val}"
+                        + (OptionKnown(optName) ? "" : " (not an option RynthAi maps or a meta has set)"));
             }
+            else ReplyFail($"[RynthAi] Unknown option: {optName} (nothing to remember).");
             return true;
         }
 
@@ -163,12 +170,67 @@ public sealed partial class RynthAiPlugin
             if (_rememberedOptions.TryGetValue(optName.ToLower(), out string? saved))
             {
                 SetOptionValue(optName, saved);
-                Host.Log($"[RynthAi] Restored {optName} = {saved}");
+                ReplyOk($"[RynthAi] Restored {optName} = {saved}");
             }
+            else ReplyFail($"[RynthAi] Nothing remembered for {optName} (/mt opt remember {optName} first).");
             return true;
         }
 
         return false;
+    }
+
+    /// <summary>A Mag-Tools / VTank option RynthAi maps, or one a meta has stored (an unknown name reads as 0).</summary>
+    private bool OptionKnown(string optName)
+        => MtOptionMap.ContainsKey(optName) || MtSpecialOptions.Contains(optName)
+           || _metaManager?.Expressions?.Options.ContainsKey(optName) == true;
+
+    /// <summary>
+    /// After /mt opt set (and /ub opt set): the option's value now. Bools read back as 1/0; asked as
+    /// true/false/on/off they show as True/False. An option RynthAi doesn't map is only kept for metas.
+    /// </summary>
+    private void ReplyOptionValue(string optName, string asked)
+    {
+        string now = GetOptionValue(optName) ?? "(not set)";
+        bool askedBool = asked.ToLowerInvariant() is "true" or "false" or "on" or "off";
+        if (askedBool && now is "1" or "0") now = now == "1" ? "True" : "False";
+        ReplyOk($"[RynthAi] {optName} = {now}"
+                + (MtOptionMap.ContainsKey(optName) || MtSpecialOptions.Contains(optName) ? "" : " (not an option RynthAi maps: kept only for metas to read)"));
+    }
+
+    /// <summary>The /mt verbs RynthAi takes, for the usage line.</summary>
+    private const string MtVerbList = "opt, combatstate, face, cast[p], use[i|l][p], select[p], give[p], loot[p], drop[p], "
+        + "equip[p], dequip[p], fellow, logout, quit, send, jump, trade, vendor, autopack, dumpspells, click, get xy, "
+        + "cursor, movement, strafe, client, config, attack_melee, test";
+
+    /// <summary>How to use a /mt (or, with <paramref name="prefix"/> "/ub", a translated /ub) verb; null when it isn't one.</summary>
+    private static string? MtVerbUsage(string verb, string prefix) => verb switch
+    {
+        "opt" or "config" => $"{prefix} opt list | get <option> | set <option> <value> | remember <option> | restore <option>"
+                             + (prefix == "/ub" ? " | toggle <options>" : ""),
+        "combatstate" => $"{prefix} combatstate peace|melee|missile|magic",
+        "face" => $"{prefix} face <degrees> | {prefix} face <NS>, <EW> (e.g. 42.1N, 33.6E)",
+        "cast" or "castp" => $"{prefix} {verb} <spell id|name> [on <target>]",
+        "use" or "usep" or "usei" or "useip" or "usepi" or "usel" or "uselp" or "usepl"
+            => $"{prefix} {verb} <name> [on <name2>] | {prefix} use closestnpc|closestvendor|closestportal",
+        "select" or "selectp" => $"{prefix} {verb} <name>",
+        "give" or "givep" => $"{prefix} {verb} {(prefix == "/ub" ? "[count] " : "")}<item> to <target>",
+        "loot" or "lootp" => $"{prefix} {verb} <item> (from the open corpse or chest)",
+        "drop" or "dropp" => $"{prefix} {verb} <item>",
+        "equip" or "equipp" => $"{prefix} {verb} <item>",
+        "dequip" or "dequipp" => $"{prefix} {verb} <wielded item>",
+        "fellow" => $"{prefix} fellow create <name> | open | close | disband | quit | recruit <name>",
+        _ => null,
+    };
+
+    /// <summary>The usage line for a /mt line RynthAi didn't take (an unknown verb or the wrong arguments).</summary>
+    private static string MtUsageFor(string line)
+    {
+        string[] w = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        string verb = w.Length > 1 ? w[1].ToLowerInvariant() : "";
+        string? usage = MtVerbUsage(verb, "/mt");
+        return usage != null
+            ? "[RynthAi] Usage: " + usage
+            : $"[RynthAi] Unknown /mt command{(verb.Length > 0 ? $" '{verb}'" : "")}. RynthAi takes: {MtVerbList}.";
     }
 
     private readonly Dictionary<string, string> _rememberedOptions = new(StringComparer.OrdinalIgnoreCase);
@@ -183,6 +245,7 @@ public sealed partial class RynthAiPlugin
         ["enablemeta"]                = "EnableMeta",
         ["opendoors"]                 = "OpenDoors",
         ["idlepeacemode"]             = "PeaceModeWhenIdle",
+        ["fastweaponswap"]            = "FastWeaponSwap",
         ["idlebufftopoff"]            = "RebuffWhenIdle",
         ["summonpets"]                = "SummonPets",
         ["combinesalvage"]            = "EnableCombineSalvage",
@@ -190,10 +253,17 @@ public sealed partial class RynthAiPlugin
         ["approachdistance"]          = "ApproachRange",
         ["navpriorityboost"]          = "BoostNavPriority",
         ["lootpriorityboost"]         = "BoostLootPriority",
+        ["pickupmacrooff"]            = "LootChestsMacroOff",   // Settings > Looting > Pickup with macro off
+        ["lootchestsmacrooff"]        = "LootChestsMacroOff",
+        ["meleethroughwalls"]         = "MeleeThroughWalls",    // Settings > Combat > Targeting > Melee through walls
+        ["debuffallbeforeattacking"]  = "DebuffAllBeforeAttacking",   // Settings > Combat > Targeting > Debuff every monster in range before attacking
+        ["debuffsonly"]  = "DebuffsOnly",   // Settings > Combat > Targeting > Debuffs only (no attack spells)
+        ["vulnedfirst"]  = "VulnedFirst",   // Settings > Combat > Targeting > Vulned monsters first
+        ["lootnearbychests"]          = "LootNearbyChests",     // Settings > Looting > Loot Nearby Chests
         ["dooropenrange"]             = "OpenDoorRange",
         ["autofellowmanagement"]      = "AutoFellowMgmt",
-        ["switchwandstodebuff"]       = "UseDispelItems",
-        ["lootonlyrarecorpses"]       = "MineOnly",
+        // switchwandstodebuff: not UseDispelItems (it turned dispel items on); kept for metas to read back (2026-12-01).
+        ["lootonlyrarecorpses"]       = "LootOnlyRareCorpses",   // was MineOnly, which nothing reads (2026-12-01 command audit)
         // VTank-meta migration aliases (mirror of MetaManager.VtOptionMap so options
         // set via /ub opt / /mt opt resolve the same as /vt opt set).
         ["autocram"]                  = "EnableAutocram",
@@ -215,6 +285,9 @@ public sealed partial class RynthAiPlugin
         ["rebuftimeremainingseconds"] = "RebuffSecondsRemaining",
         ["navclosestoprange"]         = "NavCloseStopRange",
         ["follownavmin"]              = "FollowNavMin",
+        ["outdoorhuntrange"]          = "OutdoorHuntRange",
+        ["outdoorhuntradius"]         = "OutdoorHuntRadius",
+        ["outdoorhuntpick"]           = "OutdoorHuntPick",
         // UtilityBelt AutoVendor options (/ub opt set AutoVendor.TestMode true)
         ["autovendor.enabled"]          = "AutoVendorEnabled",
         ["autovendor.enablebuying"]     = "AutoVendorEnableBuying",
@@ -231,10 +304,45 @@ public sealed partial class RynthAiPlugin
         ["autotrade.think"]             = "AutoTradeThink",
         ["autotrade.onlyfrommainpack"]  = "AutoTradeOnlyFromMainPack",
         ["autotrade.autoaccept"]        = "AutoTradeAutoAccept",
+        // 2026-12-01 command audit: UtilityBelt and Mag-Tools options with the same RynthAi setting, which
+        // were only kept for metas to read.
+        ["inventorymanager.autocram"]   = "EnableAutocram",       // UB: cram items into side packs
+        ["inventorymanager.autostack"]  = "EnableAutostack",      // UB: stack items
+        ["autobuysell.enabled"]         = "AutoVendorEnabled",    // Mag-Tools' vendor buy/sell on open (UB AutoVendor grew from it)
+        ["autobuysell.testmode"]        = "AutoVendorTestMode",
+        ["autotradeadd.enabled"]        = "AutoTradeEnabled",     // Mag-Tools: add a profile's items when a trade opens
+        ["looting.autolootchests"]      = "LootChestsMacroOff",   // Mag-Tools: a chest you open is looted by the loot profile
+        ["looting.autolootmycorpse"]    = "LootOwnCorpse",        // Mag-Tools: your own corpse is emptied
+        ["inventorymanagement.aetheriarevealer"] = "UnboxAetheriaWhenIdle",   // reveal coalesced aetheria
+        ["iteminfoonident.enabled"]     = "ItemInfoOnSelect",     // RynthAi's item info is Mag-Tools' (MagItemDescriber)
     };
+
+    /// <summary>
+    /// Options set by hand below, not through the settings map: Mag-Tools' Tinkering.AutoClickYes ("Auto Click
+    /// Yes on 100%") is RynthAi's Auto-confirm crafting at 100 percent (2026-12-01 command audit).
+    /// </summary>
+    private static readonly HashSet<string> MtSpecialOptions = new(StringComparer.OrdinalIgnoreCase) { "tinkering.autoclickyes" };
+
+    private bool TrySetMtSpecialOption(string optName, string value)
+    {
+        if (!MtSpecialOptions.Contains(optName)) return false;
+        LegacyUiSettings? s = _dashboard?.Settings;
+        if (s == null) return true;
+        bool on = value is "1" || value.Equals("true", StringComparison.OrdinalIgnoreCase);
+        bool off = value is "0" || value.Equals("false", StringComparison.OrdinalIgnoreCase);
+        if (on) { s.AutoConfirmCraft = true; s.AutoConfirmCraftPercent = 100; }
+        else if (off) s.AutoConfirmCraft = false;
+        return true;
+    }
+
+    private string? GetMtSpecialOption(string optName)
+        => MtSpecialOptions.Contains(optName) && _dashboard?.Settings is { } s
+            ? (s.AutoConfirmCraft && s.AutoConfirmCraftPercent >= 100 ? "1" : "0")
+            : null;
 
     private string? GetOptionValue(string optName)
     {
+        if (GetMtSpecialOption(optName) is string special) return special;
         if (MtOptionMap.TryGetValue(optName, out string? raName))
         {
             var map = _metaManager?.Expressions?.BuildSettingsMapPublic();
@@ -257,6 +365,9 @@ public sealed partial class RynthAiPlugin
             _       => optVal
         };
 
+        MtOptionMap.TryGetValue(optName, out string? watchedName);
+        SettingChangeLog.NoteOption(optName, watchedName, $"/mt opt set {optName} {optVal}");
+        if (TrySetMtSpecialOption(optName, value)) return;
         if (MtOptionMap.TryGetValue(optName, out string? raName))
         {
             var map = _metaManager?.Expressions?.BuildSettingsMapPublic();
@@ -278,7 +389,7 @@ public sealed partial class RynthAiPlugin
     {
         // /mt combatstate [magic,melee,missile,peace]
         if (parts.Length < 3) return false;
-        if (!Host.HasChangeCombatMode) { ChatLine("[RynthAi] ChangeCombatMode not available."); return true; }
+        if (!Host.HasChangeCombatMode) { ReplyFail("[RynthAi] ChangeCombatMode not available."); return true; }
 
         string mode = parts[2].ToLower();
         int cm = mode switch
@@ -290,9 +401,10 @@ public sealed partial class RynthAiPlugin
             _         => 0
         };
 
-        if (cm == 0) { ChatLine($"[RynthAi] Unknown combat mode: {mode}"); return true; }
+        if (cm == 0) { ReplyFail($"[RynthAi] Unknown combat mode: {mode}. Usage: /mt combatstate peace|melee|missile|magic"); return true; }
 
         Host.ChangeCombatModeFor(cm, "Command", "/mt combat", force: true);
+        ReplyOk($"[RynthAi] Combat mode: {mode}.");
         return true;
     }
 
@@ -315,9 +427,13 @@ public sealed partial class RynthAiPlugin
 
         // The jumper holds navigation while it turns (nav would turn the character back) and turns
         // again until it faces the heading, as ub-IT does; without it, one plain turn.
-        if (_jumper != null) _jumper.Face(heading);
-        else if (Host.HasTurnToHeading) Host.TurnToHeadingBy("Command", (float)(((heading % 360) + 360) % 360));
-        else ChatLine("[RynthAi] TurnToHeading not available.");
+        double norm = ((heading % 360) + 360) % 360;
+        if (_jumper != null)
+        {
+            if (_jumper.Face(heading)) ReplyOk($"[RynthAi] Facing {norm:0.#}°.");   // a refusal says why itself
+        }
+        else if (Host.HasTurnToHeading) { Host.TurnToHeadingBy("Command", (float)norm); ReplyOk($"[RynthAi] Facing {norm:0.#}°."); }
+        else ReplyFail("[RynthAi] TurnToHeading not available.");
         return true;
     }
 
@@ -352,7 +468,7 @@ public sealed partial class RynthAiPlugin
     {
         // /mt cast[p] <#|name> [on <target>]
         if (parts.Length < 3) return false;
-        if (!Host.HasCastSpell) { ChatLine("[RynthAi] CastSpell not available."); return true; }
+        if (!Host.HasCastSpell) { ReplyFail("[RynthAi] CastSpell not available."); return true; }
 
         string argStr = string.Join(" ", parts, 2, parts.Length - 2);
 
@@ -369,7 +485,7 @@ public sealed partial class RynthAiPlugin
                 targetId = unchecked((uint)targetObj.Id);
             else
             {
-                ChatLine($"[RynthAi] Target not found: '{targetName}'");
+                ReplyFail($"[RynthAi] Target not found: '{targetName}'");
                 return true;
             }
         }
@@ -405,19 +521,42 @@ public sealed partial class RynthAiPlugin
 
             if (spellId == 0)
             {
-                ChatLine($"[RynthAi] Spell not found: '{spellArg}'");
+                ReplyFail($"[RynthAi] Spell not found: '{spellArg}'");
                 return true;
             }
         }
 
-        if (targetId == 0)
+        bool untargeted = IsUntargetedSpell(spellId);
+        if (untargeted)
+        {
+            // Rings and walls fly out from the caster: target 0 sends them as casting by hand does.
+            // They went out at whatever was selected, and the server refused every one.
+            targetId = 0;
+        }
+        else if (targetId == 0)
         {
             // Self-cast — use player ID
             targetId = Host.GetPlayerId();
         }
 
-        Host.CastSpellFor(targetId, spellId, "Command", $"spell {spellId} (/mt cast)", asked: true);
+        bool cast = Host.CastSpellFor(targetId, spellId, "Command", $"spell {spellId} (/mt cast)", asked: true);
+        string spellName = SpellDatabase.HasSpell(spellId) ? SpellDatabase.GetSpellName(spellId) : $"spell {spellId}";
+        string on = untargeted ? "no target (it flies out from you)" : targetId == Host.GetPlayerId() ? "yourself" : (Host.TryGetObjectName(targetId, out string tn) && tn.Length > 0 ? tn : $"0x{targetId:X8}");
+        if (cast) ReplyOk($"[RynthAi] Casting {spellName} on {on}.");
+        else ReplyFail($"[RynthAi] Couldn't cast {spellName} on {on} (the engine refused it).");
         return true;
+    }
+
+    /// <summary>
+    /// A ring or a wall (its spell family ends in "Ring" or "Wall"): cast from the caster, not at a
+    /// target. The catalog's Target column says "Other" for these, so the family decides.
+    /// </summary>
+    internal static bool IsUntargetedSpell(int spellId)
+    {
+        SpellCatalog.EnsureLoaded();
+        string family = SpellCatalog.Get(spellId)?.FamilyName ?? "";
+        return family.EndsWith("Ring", StringComparison.OrdinalIgnoreCase)
+            || family.EndsWith("Wall", StringComparison.OrdinalIgnoreCase);
     }
 
     // ═════════════════════════════════════════════════════════════════════════
@@ -451,11 +590,11 @@ public sealed partial class RynthAiPlugin
     {
         if (_objectCache == null || _playerId == 0)
         {
-            ChatLine("[RynthAi] Not ready.");
+            ReplyFail("[RynthAi] Not ready.");
             return true;
         }
 
-        if (!Host.HasUseObject) { ChatLine("[RynthAi] UseObject not available."); return true; }
+        if (!Host.HasUseObject) { ReplyFail("[RynthAi] UseObject not available."); return true; }
 
         int playerId = (int)_playerId;
         WorldObject? best = null;
@@ -483,12 +622,13 @@ public sealed partial class RynthAiPlugin
 
         if (best == null)
         {
-            ChatLine($"[RynthAi] No {type.Replace("closest", "")} found nearby.");
+            ReplyFail($"[RynthAi] No {type.Replace("closest", "")} found nearby.");
             return true;
         }
 
         Host.UseFor(unchecked((uint)best.Id), "Command", $"/mt use {type}", UseKind.Asked);
         Host.Log($"[RynthAi] /mt use {type}: {best.Name} (0x{(uint)best.Id:X8}) at {bestDist:F1}m");
+        ReplyOk($"[RynthAi] Using {best.Name} ({bestDist:F1} m).");
         return true;
     }
 
@@ -502,7 +642,7 @@ public sealed partial class RynthAiPlugin
 
         string argStr = string.Join(" ", parts, 2, parts.Length - 2);
         int toIdx = argStr.IndexOf(" to ", StringComparison.OrdinalIgnoreCase);
-        if (toIdx < 0) { ChatLine("[RynthAi] Usage: /mt give[p] <item> to <target>"); return true; }
+        if (toIdx < 0) { ReplyFail("[RynthAi] Usage: /mt give[p] <item> to <target>"); return true; }
 
         string itemName   = argStr[..toIdx].Trim();
         string targetName = argStr[(toIdx + 4)..].Trim();
@@ -512,11 +652,27 @@ public sealed partial class RynthAiPlugin
         var candidates = GiveCandidates(n => partial
                 ? n.IndexOf(itemName, StringComparison.OrdinalIgnoreCase) >= 0
                 : string.Equals(n, itemName, StringComparison.OrdinalIgnoreCase));
-        var item = candidates.Count > 0 ? candidates[0] : null;
-        if (item == null) { ChatLine($"[RynthAi] Item not found: '{itemName}'"); return true; }
+        if (candidates.Count == 0) { ReplyFail($"[RynthAi] Item not found: '{itemName}'"); return true; }
 
         var target = FindObject(targetName, inv: false, land: true, partial: true);
-        if (target == null) { ChatLine($"[RynthAi] Target not found: '{targetName}'"); return true; }
+        if (target == null) { ReplyFail($"[RynthAi] Target not found: '{targetName}'"); return true; }
+
+        // The same protections as /ub give (R-20261211-200404-79de: the two disagreed): RynthAi's
+        // own items, and attuned ones unless the receiver is an NPC. The first unprotected match goes.
+        WorldObject? item = null;
+        int protectedCount = 0;
+        foreach (var c in candidates)
+        {
+            string? why = ItemProtectionReason(c, includeLootKeep: false, giveTo: target);
+            if (why == null) { item = c; break; }
+            protectedCount++;
+            Log($"[Give] skipped 0x{(uint)c.Id:X8} '{c.Name}': {why}");
+        }
+        if (item == null)
+        {
+            ReplyFail($"[RynthAi] Nothing to give: every item matching '{itemName}' is protected ({protectedCount} skipped).");
+            return true;
+        }
 
         // Giving to an NPC requires AC's give GameAction (Event_GiveObjectRequest).
         // The old path used MoveItemExternal = move-to-CONTAINER, which does NOT
@@ -527,10 +683,12 @@ public sealed partial class RynthAiPlugin
         {
             bool ok = Host.GiveObjectTo(unchecked((uint)item.Id), unchecked((uint)target.Id), 0);
             Host.Log($"[RynthAi] /mt give: {item.Name} → {target.Name} (give ok={ok})");
+            if (ok) ReplyOk($"[RynthAi] Giving {item.Name} to {target.Name}.");
+            else ReplyFail($"[RynthAi] Couldn't give {item.Name} to {target.Name} (the engine refused it).");
         }
         else
         {
-            ChatLine("[RynthAi] Give requires engine API v62+ — update the RynthCore engine.");
+            ReplyFail("[RynthAi] Give requires engine API v62+ — update the RynthCore engine.");
         }
         return true;
     }
@@ -653,7 +811,7 @@ public sealed partial class RynthAiPlugin
     {
         // Pick a named item from the currently opened corpse/container.
         if (parts.Length < 3) return false;
-        if (!Host.HasUseObject) { ChatLine("[RynthAi] UseObject not available."); return true; }
+        if (!Host.HasUseObject) { ReplyFail("[RynthAi] UseObject not available."); return true; }
 
         string name = string.Join(" ", parts, 2, parts.Length - 2).Trim();
         int container = ResolveOpenLootContainer();
@@ -668,6 +826,7 @@ public sealed partial class RynthAiPlugin
                 Host.UseFor(found.Value.Id, "Command", "/mt loot", UseKind.Asked);
                 Host.Log($"[RynthAi] /mt loot: {found.Value.Name} (0x{found.Value.Id:X8}) from container 0x{(uint)container:X8}");
                 _pendingMtLootName = null;
+                ReplyOk($"[RynthAi] Looting {found.Value.Name}.");
                 return true;
             }
 
@@ -679,9 +838,9 @@ public sealed partial class RynthAiPlugin
                 itemNames.Append(item.Name);
             }
             if (itemNames.Length > 0)
-                ChatLine($"[RynthAi] /mt loot: '{name}' not found. Container 0x{(uint)container:X8} contains: {itemNames}");
+                ReplyFail($"[RynthAi] /mt loot: '{name}' not found. Container 0x{(uint)container:X8} contains: {itemNames}");
             else
-                ChatLine($"[RynthAi] /mt loot: '{name}' not found (container 0x{(uint)container:X8} appears empty or still loading — queuing)");
+                ReplyFail($"[RynthAi] /mt loot: '{name}' not found (container 0x{(uint)container:X8} appears empty or still loading — queuing)");
         }
 
         // Container not open yet, or items not in cache — queue for deferred retry.
@@ -689,6 +848,8 @@ public sealed partial class RynthAiPlugin
         _pendingMtLootPartial = partial;
         _pendingMtLootExpiryMs = CorpseNowMs + PendingMtLootTimeoutMs;
         Host.Log($"[RynthAi] /mt loot: '{name}' queued (container=0x{(uint)container:X8})");
+        if (container == 0)
+            ReplyOk($"[RynthAi] /mt loot: no container is open yet; '{name}' is taken when one opens (for {PendingMtLootTimeoutMs / 1000} s).");
         return true;
     }
 
@@ -699,15 +860,16 @@ public sealed partial class RynthAiPlugin
     private bool HandleMtDrop(string[] parts, bool partial)
     {
         if (parts.Length < 3) return false;
-        if (!Host.HasMoveItemExternal) { ChatLine("[RynthAi] MoveItemExternal not available."); return true; }
+        if (!Host.HasMoveItemExternal) { ReplyFail("[RynthAi] MoveItemExternal not available."); return true; }
 
         string name = string.Join(" ", parts, 2, parts.Length - 2).Trim();
         var item = FindObject(name, inv: true, land: false, partial: partial);
-        if (item == null) { ChatLine($"[RynthAi] Item not found in inventory: '{name}'"); return true; }
+        if (item == null) { ReplyFail($"[RynthAi] Item not found in inventory: '{name}'"); return true; }
 
         // Drop = move to the ground (container 0)
         Host.MoveItemExternal(unchecked((uint)item.Id), 0, 0);
         Host.Log($"[RynthAi] /mt drop: {item.Name} (0x{(uint)item.Id:X8})");
+        ReplyOk($"[RynthAi] Dropping {item.Name}.");
         return true;
     }
 
@@ -718,26 +880,27 @@ public sealed partial class RynthAiPlugin
     private bool HandleMtEquip(string[] parts, bool partial)
     {
         if (parts.Length < 3) return false;
-        if (!Host.HasUseObject) { ChatLine("[RynthAi] UseObject not available."); return true; }
+        if (!Host.HasUseObject) { ReplyFail("[RynthAi] UseObject not available."); return true; }
 
         string name = string.Join(" ", parts, 2, parts.Length - 2).Trim();
         var item = FindObject(name, inv: true, land: false, partial: partial);
-        if (item == null) { ChatLine($"[RynthAi] Item not found: '{name}'"); return true; }
+        if (item == null) { ReplyFail($"[RynthAi] Item not found: '{name}'"); return true; }
 
         Host.UseFor(unchecked((uint)item.Id), "Command", "/mt use item", UseKind.Asked);
         Host.Log($"[RynthAi] /mt equip: {item.Name} (0x{(uint)item.Id:X8})");
+        ReplyOk($"[RynthAi] Equipping {item.Name}.");
         return true;
     }
 
     private bool HandleMtDequip(string[] parts, bool partial)
     {
         if (parts.Length < 3) return false;
-        if (!Host.HasMoveItemInternal) { ChatLine("[RynthAi] MoveItemInternal not available."); return true; }
+        if (!Host.HasMoveItemInternal) { ReplyFail("[RynthAi] MoveItemInternal not available."); return true; }
 
         string name = string.Join(" ", parts, 2, parts.Length - 2).Trim();
 
         // Find a wielded item matching the name
-        if (_objectCache == null) { ChatLine("[RynthAi] Cache not ready."); return true; }
+        if (_objectCache == null) { ReplyFail("[RynthAi] Cache not ready."); return true; }
 
         WorldObject? found = null;
         foreach (var wo in _objectCache.GetInventory())
@@ -749,7 +912,7 @@ public sealed partial class RynthAiPlugin
             if (match) { found = wo; break; }
         }
 
-        if (found == null) { ChatLine($"[RynthAi] Wielded item not found: '{name}'"); return true; }
+        if (found == null) { ReplyFail($"[RynthAi] Wielded item not found: '{name}'"); return true; }
 
         // FIX (2026-06-24): MoveItemInternal with amount=0 is a silent no-op — the engine
         // guard (ClientHelperHooks.cs:431 `if (amount <= 0) return false;`) rejects it, so
@@ -759,11 +922,12 @@ public sealed partial class RynthAiPlugin
         int dest = WorldObjectCache.FindPackFor(Host, _objectCache, includeMainPack: true, requireFree: 1);
         if (dest == 0)
         {
-            ChatLine($"[RynthAi] /mt dequip: no open pack for '{found.Name}' — inventory full.");
+            ReplyFail($"[RynthAi] /mt dequip: no open pack for '{found.Name}' — inventory full.");
             return true;
         }
         Host.MoveItemInternal(unchecked((uint)found.Id), unchecked((uint)dest), 0, 1);
         Host.Log($"[RynthAi] /mt dequip: {found.Name} (0x{(uint)found.Id:X8}) → pack 0x{(uint)dest:X8}");
+        ReplyOk($"[RynthAi] Taking off {found.Name} (into a pack).");
         return true;
     }
 
@@ -783,8 +947,9 @@ public sealed partial class RynthAiPlugin
         // /mt fellow recruit <name>
         // Route through chat parser since AC handles these natively
         if (parts.Length < 3) return false;
-        if (!Host.HasInvokeChatParser) { ChatLine("[RynthAi] ChatParser not available."); return true; }
+        if (!Host.HasInvokeChatParser) { ReplyFail("[RynthAi] ChatParser not available."); return true; }
 
+        // The server answers each of these in chat ("You have created the fellowship ...").
         string sub = parts[2].ToLower();
         switch (sub)
         {
@@ -792,27 +957,36 @@ public sealed partial class RynthAiPlugin
                 if (parts.Length >= 4)
                 {
                     string fellowName = string.Join(" ", parts, 3, parts.Length - 3);
+                    NoteFellowshipCreate();   // Open fellowship on create (RynthAiPlugin.FellowOpen.cs)
                     Host.InvokeChatParser($"/fellowship create {fellowName}");
+                    Reply.Answered();
                 }
+                else ReplyFail($"[RynthAi] Usage: {parts[0]} fellow create <fellowship name>");
                 return true;
             case "open":
                 Host.InvokeChatParser("/fellowship open");
+                Reply.Answered();
                 return true;
             case "close":
                 Host.InvokeChatParser("/fellowship close");
+                Reply.Answered();
                 return true;
             case "disband":
                 Host.InvokeChatParser("/fellowship disband");
+                Reply.Answered();
                 return true;
             case "quit":
                 Host.InvokeChatParser("/fellowship quit");
+                Reply.Answered();
                 return true;
             case "recruit":
                 if (parts.Length >= 4)
                 {
                     string playerName = string.Join(" ", parts, 3, parts.Length - 3);
                     Host.InvokeChatParser($"/fellowship recruit {playerName}");
+                    Reply.Answered();
                 }
+                else ReplyFail($"[RynthAi] Usage: {parts[0]} fellow recruit <player name>");
                 return true;
             default:
                 return false;

@@ -614,8 +614,10 @@ internal static class PatrolDoorwayTests
         var pts = Path(d, geo, 2, 5, 12.3, -8, room, corr);
         var exit = pts.First(p => X(p) > 10);
         Check.Near(Y(exit), 5, 1e-3, "the exit point stays on the opening's centre line");
-        Check.Near(X(exit), 13.5, 0.13, $"3.5 m beyond the opening, not 4 (x {X(exit):F2})");
-        Check.True(Clear(geo, exit) >= 0.98, $"1 m from the far wall ({Clear(geo, exit):F2})");
+        // 2026-12-14: with the wall distance at 2.5 m (was 1) a corridor narrower than twice it gets its middle
+        // (x 12.3), not a point 1 m off the far wall (x 13.5).
+        Check.True(X(exit) >= 11.8 && X(exit) <= 12.8, $"in the corridor's middle, not by its far wall (x {X(exit):F2})");
+        Check.True(Clear(geo, exit) >= 1.95, $"2 m or more from the walls ({Clear(geo, exit):F2})");
         Check.True(exit.Doorway, "still a doorway point");
         Check.Near(X(pts[0]), 6, 1e-3, "the approach in the open room keeps its 4 m");
     }

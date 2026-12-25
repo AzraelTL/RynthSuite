@@ -33,8 +33,13 @@ internal static class SpellCatalogTests
         r.Add("buff profile: save, list and load round-trip", ProfileRoundTrip);
         r.Add("buff profile: an id-only entry is filled in; a newer schema is refused", ProfileNormalizeAndSchema);
         r.Add("buff profile: a chosen profile replaces the built-in list (order kept, no disabled or duplicate lines)", ProfileReplacesList);
+        r.Add("built-in buffs (R-20261119-195743-1993): Mana Conversion Mastery right after the four that raise casting skill, before the rest", ManaConversionEarly);
         r.Add("buff profile: a profile spell casts the best level known", ProfileResolvesTier);
         r.Add("buff profile: a name with no tier ladder falls back to its spell family", ProfileFamilyFallback);
+        // Spotted by SilentKelpie (rynth PR #12); re-implemented here.
+        r.Add("buffing: never a heal for health, stamina or mana, nor a dispel (list or profile); lasting boosts stay", BuffingNeverHealsOrDispels);
+        r.Add("fellowship buffs: only with the setting on and in a fellowship; capped by the skill, never below the self level, refused levels passed over", FellowshipBuffs);
+        r.Add("fellowship buffs: UseFellowshipBuffs defaults off, loads, saves, bridges, is in the settings map", FellowshipBuffsSetting);
         r.Add("buff profile: Loaded Files lists profiles, picks one by index, and the snapshot reports it", LoadedFilesPicker);
     }
 
@@ -175,6 +180,16 @@ internal static class SpellCatalogTests
 
     // ── Buffing with a profile ──────────────────────────────────────────────
 
+    private static void ManaConversionEarly()
+    {
+        var list = NewBuffs(500).BuildBuiltInBuffList();
+        Check.Eq(string.Join(",", list.Take(5)),
+                 "Creature Enchantment Mastery,Focus Self,Willpower Self,Life Magic Mastery,Mana Conversion Mastery",
+                 "the four that raise casting skill, then Mana Conversion Mastery (it cheapens the rest)");
+        Check.Eq(list.IndexOf("Strength Self"), 5, "then the other creature buffs");
+        Check.Eq(list.Count(b => b == "Mana Conversion Mastery"), 1, "once");
+    }
+
     private static void ProfileReplacesList()
     {
         var buffs = NewBuffs(500);
@@ -270,4 +285,158 @@ internal static class SpellCatalogTests
         dash.SelectProfileAtIndex(4, 0);
         Check.Eq(dash.Settings.CurrentBuffProfilePath, "", "index 0 goes back to the built-in list");
     });
+
+    private static void BuffingNeverHealsOrDispels()
+    {
+        SpellCatalog.EnsureLoaded();
+        int Named(string n) => SpellCatalog.GetByName(n)?.Id ?? 0;
+        foreach (string n in new[] { "Heal Self VI", "Revitalize Self VI", "Mana Boost Self VI", "Stamina to Mana Self VI",
+                                     "Incantation of Heal Self", "Evaporate All Magic Other" })
+        {
+            Check.True(Named(n) != 0, $"{n} is in the catalog");
+            Check.False(BuffManager.IsLastingBuff(Named(n)), $"{n} is never cast as a buff");
+        }
+        int dispels = 0;
+        foreach (var c in SpellCatalog.All)
+            if (c.FamilyName.Contains("Dispel", StringComparison.OrdinalIgnoreCase))
+            {
+                dispels++;
+                if (BuffManager.IsLastingBuff(c.Id)) Check.True(false, $"dispel {c.Name} ({c.Id}) counted as a buff");
+            }
+        Check.True(dispels > 10, $"every dispel in the catalog is refused ({dispels})");
+        foreach (string n in new[] { "Strength Self VI", "Regeneration Self VI", "Rejuvenation Self VI", "Mana Renewal Self VI",
+                                     "Blade Bane VI", "Aura of Blood Drinker Self VI" })
+            Check.True(BuffManager.IsLastingBuff(Named(n)), $"{n} stays a buff");
+
+        // Void damage-over-time spells and Festering Curse are cast on a monster: debuffs, never buffs
+        // (ACECustom labels them Buff; the catalog files them as Debuff, 2026-12-17).
+        foreach (string n in new[] { "Destructive Curse VII", "Incantation of Destructive Curse", "Festering Curse I",
+                                     "Corrosion VII", "Incantation of Corruption" })
+        {
+            Check.True(Named(n) != 0, $"{n} is in the catalog");
+            Check.True(Spell(Named(n)).IsDebuff && !Spell(Named(n)).IsBuff, $"{n} is a debuff");
+            Check.False(BuffManager.IsLastingBuff(Named(n)), $"{n} is never cast as a buff");
+        }
+        Check.False(SpellCatalog.All.Any(e => e.IsBuff && (e.FamilyName.StartsWith("NetherDamageOverTime", StringComparison.Ordinal)
+                        || e.FamilyName == "NetherDamageHealingReductionRaising")), "no damage-over-time family is left filed as Buff");
+
+        // A spell the catalog doesn't know goes by name.
+        foreach (string n in new[] { "Heal Self IX", "Mana to Health Other II", "Extinguish All Magic Self", "Dispel Creature" })
+            Check.True(BuffManager.IsVitalOrDispelName(n), $"by name: {n} is a heal or dispel");
+        foreach (string n in new[] { "Mana Renewal Self IX", "Regeneration Other", "Strength Self", "" })
+            Check.False(BuffManager.IsVitalOrDispelName(n), $"by name: '{n}' is not");
+
+        // The built-in list, every spell known at skill 500: none of these is ever picked.
+        var all = new System.Collections.Generic.List<int>();
+        foreach (var c in SpellCatalog.All) all.Add(c.Id);
+        var buffs = NewBuffs(500, all.ToArray());
+        foreach (string buff in buffs.BuildBuiltInBuffList())
+        {
+            int id = buffs.FindBestSpellId(buff, buffs.SkillFor(buff));
+            if (id != 0 && !BuffManager.IsLastingBuff(id)) Check.True(false, $"built-in {buff} resolved to a heal or dispel ({id})");
+        }
+
+        // A profile that names Mana Boost and Heal Self: left out, and logged once.
+        buffs = NewBuffs(500, all.ToArray());
+        var profile = new BuffProfile { Name = "heals" };
+        profile.Entries.Add(BuffProfileStore.EntryFor(Spell(Named("Mana Boost Self VI"))));
+        profile.Entries.Add(BuffProfileStore.EntryFor(Spell(Named("Heal Self VI"))));
+        profile.Entries.Add(BuffProfileStore.EntryFor(Spell(Named("Regeneration Self VI"))));
+        profile.Entries.Add(BuffProfileStore.EntryFor(Spell(StrengthSelfVI)));
+        buffs.ApplyBuffProfile(profile);
+        Check.Eq(buffs.ActiveBuffProfileCount, 2, "only the two buffs are in use");
+        Check.False(buffs.BuildDynamicBuffList().Any(b => b.Contains("Mana Boost") || b.Contains("Heal Self")), "the heals are not in the list");
+        Check.True(FakeHost.Logs.Any(l => l.Contains("left out") && l.Contains("Mana Boost Self VI") && l.Contains("Heal Self VI")), "logged what was left out");
+        Check.Eq(buffs.FindBestSpellId("Mana Boost Self", AcSkillType.LifeMagic), 0, "and the picker never resolves Mana Boost for buffing");
+    }
+
+    private const int GreaterEmpoweringConclave = 3177, SuperiorEmpoweringConclave = 3178;
+
+    private static void FellowshipBuffs()
+    {
+        SpellCatalog.EnsureLoaded();
+        Check.True(BuffManager.IsFellowshipSpell(Spell(SuperiorEmpoweringConclave)), "Superior Empowering the Conclave is a fellowship spell");
+        Check.False(BuffManager.IsFellowshipSpell(Spell(MightOfTheLugians)), "Might of the Lugians is not");
+        Check.Eq(Spell(SuperiorEmpoweringConclave).FamilyId, StrengthFamily, "same family as Strength Self");
+
+        bool inFellow = true;
+        BuffManager Rig(int buffed, bool on, params int[] known)
+        {
+            var b = NewBuffs(buffed, known);
+            Settings(b).UseFellowshipBuffs = on;
+            b.InFellowship = () => inFellow;
+            return b;
+        }
+        int Pick(BuffManager b) => b.FindBestSpellId("Strength Self", AcSkillType.CreatureEnchantment);
+
+        int[] all = { StrengthSelfVI, MightOfTheLugians, GreaterEmpoweringConclave, SuperiorEmpoweringConclave };
+        Check.Eq(Pick(Rig(500, on: false, all)), MightOfTheLugians, "setting off: the self buff");
+        Check.Eq(Pick(Rig(500, on: true, all)), SuperiorEmpoweringConclave, "on, in a fellowship, skill 500: the level-7 fellowship version");
+        inFellow = false;
+        Check.Eq(Pick(Rig(500, on: true, all)), MightOfTheLugians, "solo: never");
+        inFellow = true;
+        Check.Eq(Pick(Rig(300, on: true, all)), GreaterEmpoweringConclave, "skill 300 (tier 6): the level-6 fellowship version, as the self buff is VI");
+        Check.Eq(Pick(Rig(500, on: true, StrengthSelfVI, MightOfTheLugians, GreaterEmpoweringConclave)), MightOfTheLugians,
+            "only a lower fellowship level known: the self buff (never weaker)");
+        Check.Eq(Pick(Rig(500, on: true, StrengthSelfVI, MightOfTheLugians)), MightOfTheLugians, "no fellowship version known: the self buff");
+
+        var refused = Rig(500, on: true, all);
+        Spells(refused).MarkNoComponents(SuperiorEmpoweringConclave);
+        Check.Eq(Pick(refused), MightOfTheLugians, "the fellowship level refused for components: the self buff (the lower fellowship level is weaker)");
+
+        // A buff profile goes through the same picker; its family fallback never picks a fellowship spell itself.
+        var prof = Rig(500, on: false, all);
+        var profile = new BuffProfile { Name = "fellow" };
+        profile.Entries.Add(BuffProfileStore.EntryFor(Spell(StrengthOtherVI)));
+        prof.ApplyBuffProfile(profile);
+        Check.Eq(Pick(prof), MightOfTheLugians, "profile, setting off: the self buff");
+        Settings(prof).UseFellowshipBuffs = true;
+        Check.Eq(Pick(prof), SuperiorEmpoweringConclave, "profile, setting on: the fellowship version");
+
+        // The fellowship version's level is the catalog's, not the name's (no numeral in its name).
+        Check.Eq(BuffManager.GetSpellLevel(SpellTableStub.GetById(SuperiorEmpoweringConclave)!), 7, "Superior Empowering the Conclave is level 7");
+        int volition = SpellCatalog.GetByName("Superior Volition of the Conclave")!.Id;
+        Check.Eq(BuffManager.GetSpellLevel(SpellTableStub.GetById(volition)!), 7, "Superior Volition of the Conclave is 7, not V");
+    }
+
+    private static LegacyUiSettings Settings(BuffManager b) =>
+        (LegacyUiSettings)typeof(BuffManager).GetField("_settings", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(b)!;
+
+    private static SpellManager Spells(BuffManager b) =>
+        (SpellManager)typeof(BuffManager).GetField("_spellManager", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(b)!;
+
+    private static void FellowshipBuffsSetting()
+    {
+        Check.False(new LegacyUiSettings().UseFellowshipBuffs, "a new profile: off");
+        var on = System.Text.Json.JsonSerializer.Deserialize(
+            System.Text.Json.JsonSerializer.Serialize(new LegacyUiSettings { UseFellowshipBuffs = true }, RynthAiJsonContext.Default.LegacyUiSettings),
+            RynthAiJsonContext.Default.LegacyUiSettings);
+        Check.True(on != null && on.UseFellowshipBuffs, "on is saved and loaded");
+        var copy = typeof(LegacyDashboardRenderer).GetMethod("CopySettings", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        var dst = new LegacyUiSettings();
+        copy.Invoke(null, new object[] { new LegacyUiSettings { UseFellowshipBuffs = true }, dst });
+        Check.True(dst.UseFellowshipBuffs, "a profile with it on loads on");
+
+        var payload = System.Text.Json.JsonSerializer.Deserialize("{\"PatrolOnLogin\":false}", RynthAiJsonContext.Default.SettingsBridgePayload);
+        Check.True(payload != null && payload.UseFellowshipBuffs == null, "an older engine's payload has no value");
+        var s = new LegacyUiSettings { UseFellowshipBuffs = true };
+        var dash = (LegacyDashboardRenderer)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(LegacyDashboardRenderer));
+        typeof(LegacyDashboardRenderer).GetField("_profileLoaded", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(dash, true);
+        typeof(LegacyDashboardRenderer).GetField("_settings", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.SetValue(dash, s);
+        typeof(LegacyDashboardRenderer).GetField("_advancedSettingsUi", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .SetValue(dash, new LegacyAdvancedSettingsUi(s));
+        var sent = System.Text.Json.JsonSerializer.Deserialize(dash.BuildSettingsJson(), RynthAiJsonContext.Default.SettingsBridgePayload);
+        Check.True(sent != null && sent.UseFellowshipBuffs == true, "sent to the engine face");
+        dash.ApplySettingsJson("{\"PatrolOnLogin\":false}");
+        Check.True(s.UseFellowshipBuffs, "a save without the field leaves it on");
+        dash.ApplySettingsJson("{\"UseFellowshipBuffs\":false}");
+        Check.False(s.UseFellowshipBuffs, "a save with it off turns it off");
+
+        var live = new LegacyUiSettings();
+        var map = ExpressionTests.Engine(settings: live).BuildSettingsMapPublic();
+        Check.True(map.TryGetValue("UseFellowshipBuffs", out var entry), "in the settings map");
+        Check.Eq(entry.Get(), "0", "reads off");
+        entry.Set("1");
+        Check.True(live.UseFellowshipBuffs, "and sets on");
+    }
 }

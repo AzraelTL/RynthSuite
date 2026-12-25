@@ -73,6 +73,13 @@ public static class T11Keys
     /// <summary>True for any id in the T11 block.</summary>
     public static bool IsVirtual(int key) => key > Base && key < End;
 
+    /// <summary>
+    /// True when <paramref name="key"/> is a letter-grade key (Weapon / Gear grade, ranks 1 = F- to 16 = S)
+    /// and <paramref name="value"/> says the item has no grade. The 0 it reads is no grade at all, not the
+    /// lowest one, so "at most C+" must not take an ungraded item.
+    /// </summary>
+    public static bool IsNoGrade(int key, int value) => (key == WeaponGrade || key == GearGrade) && value <= 0;
+
     /// <summary>The per-modifier key for a catalog key.</summary>
     public static int ForModifier(int catalogKey) => ModifierBase + catalogKey;
 

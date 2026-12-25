@@ -11,14 +11,22 @@ namespace RynthCore.Plugin.RynthAi;
 //
 //   /ra setmetastate <state>     Meta: <state>     switch the meta state (no state: list them)
 //   /ra targetlock [off]         Target lock       attack the selected monster (again / off: release)
+//   /ra fightselected [on|off]                     Fight the monster I select (no argument: toggle)
+//   /ra meleewalls [on|off]                        Melee through walls (no argument: toggle)
+//   /ra debuffall [on|off]                         Debuff every monster in range before attacking (no argument: toggle)
+//   /ra debuffwand [on|off|status|hit on|off]      Swap to a wand for debuffs (RynthAiPlugin.DebuffWand.cs)
+//   /ra healothers [on|off|status]                 Heal Others: heal / restam / remana fellowship members (RynthAiPlugin.HealOthers.cs)
+//   /ra buffwanddefense [on|off|status]            Buff with the best melee-defense wand (RynthAiPlugin.DebuffWand.cs)
 //   /ra meleelow|meleemid|meleehigh                melee attack height
 //   /ra navaddpt                 NavAddPt          waypoint at your position (same as /ra addnavpt)
 //   /ra testitem                 TestItem          the selected item against the loot profile
 //   /ra propertydump [0xId]      PropertyDump      every property of the selection (/ra dumpprops)
 //   /ra recharge                 Recharge          one vitals pass with the Top Off lines
+//   /ra norecharge [hp|stam|mana|all] [on|off]     no recharge for now (RynthAiPlugin.RechargeHold.cs)
 //   /ra heal | stam | mana       One-touch heal   the best kit / spell / potion for that vital now (RynthCore's One-touch hotkeys)
 //   /ra navprio|lootprio|navlootprio [on|off]      Boost Nav / Boost Loot Priority (no argument: toggle)
 //   /ra lootthis                 LootThisCont      loot the open corpse or chest now
+//   /ra xp [level]                                 the session's XP, XP/hour and time to the next level in chat (RynthAiPlugin.XpReport.cs)
 //
 // Kept in this file with one call from DispatchRaCommand's default branch, so the command
 // switch itself barely changes.
@@ -36,7 +44,9 @@ public sealed partial class RynthAiPlugin
         string args = parts.Length > argsFrom ? string.Join(" ", parts, argsFrom, parts.Length - argsFrom) : "";
         string command = "/rc videopatch" + (args.Length > 0 ? " " + args : "");
         if (!Host.HasInvokeChatParser || !Host.InvokeChatParser(command))
-            ChatLine("[RynthAi] The video patch is RynthCore's: type " + command + " (this engine can't run it for RynthAi).");
+            ReplyFail("[RynthAi] The video patch is RynthCore's: type " + command + " (this engine can't run it for RynthAi).");
+        else
+            Reply.Answered();   // the engine's /rc videopatch answers
     }
 
     /// <summary>The VTank-style /ra commands; false when <paramref name="cmd"/> isn't one of them.</summary>
@@ -50,6 +60,18 @@ public sealed partial class RynthAiPlugin
             case "setmetastate":
             case "metastate":     HandleSetMetaStateCommand(parts); return true;
             case "targetlock":    HandleTargetLockCommand(parts); return true;
+            case "fightselected":
+            case "fightselect":   HandleFightSelectedCommand(parts); return true;
+            case "meleewalls":
+            case "meleethroughwalls": HandleMeleeWallsCommand(parts); return true;
+            case "debuffall":
+            case "debuffallfirst": HandleDebuffAllCommand(parts); return true;
+            case "debuffwand":
+            case "debuffwithwand": HandleDebuffWandCommand(parts); return true;      // RynthAiPlugin.DebuffWand.cs
+            case "healothers":
+            case "healother":     HandleHealOthersCommand(parts); return true;   // RynthAiPlugin.HealOthers.cs
+            case "buffwanddefense":
+            case "buffwanddef":   HandleBuffWandDefenseCommand(parts); return true; // RynthAiPlugin.DebuffWand.cs
             case "meleelow":      SetMeleeAttackHeight(0); return true;
             case "meleemid":
             case "meleemedium":   SetMeleeAttackHeight(1); return true;
@@ -58,6 +80,8 @@ public sealed partial class RynthAiPlugin
             case "testitem":      HandleLootCheckSelectedCommand(new[] { "/ra", "lootcheck" }); return true;
             case "propertydump":  HandleDumpPropsCommand(parts); return true;
             case "recharge":      HandleRechargeCommand(); return true;
+            case "norecharge":
+            case "rechargehold":  HandleNoRechargeCommand(parts); return true;
             case "heal":
             case "healme":
             case "onetouchheal":  HandleOneTouchCommand(OneTouchVital.Health); return true;
@@ -69,8 +93,10 @@ public sealed partial class RynthAiPlugin
             case "navprio":       HandlePriorityCommand(parts, nav: true, loot: false); return true;
             case "lootprio":      HandlePriorityCommand(parts, nav: false, loot: true); return true;
             case "navlootprio":   HandlePriorityCommand(parts, nav: true, loot: true); return true;
+            case "xp":
+            case "xpreport":      HandleXpReportCommand(parts, 2); return true;     // RynthAiPlugin.XpReport.cs
             case "lootthis":
-            case "lootthiscont":  RequestLootThisContainer(); return true;
+            case "lootthiscont":  RequestLootThisContainer(); Reply.Answered(); return true;   // the loot tick says what it took
             default:              return false;
         }
     }
@@ -80,13 +106,16 @@ public sealed partial class RynthAiPlugin
         ChatLine("[RynthAi] VTank-style commands (also hotkeys: Settings > Hotkeys, VTank-style):");
         ChatLine("[RynthAi] /ra setmetastate <state> - switch the meta state (no state: list the loaded meta's states)");
         ChatLine("[RynthAi] /ra targetlock [off] - attack the selected monster first; the same one again, or off, releases it");
+        ChatLine("[RynthAi] /ra fightselected [on|off] - Fight the monster I select: the monster you select is fought first (toggle)");
         ChatLine("[RynthAi] /ra meleelow | meleemid | meleehigh - melee attack height");
         ChatLine("[RynthAi] /ra navaddpt - add a waypoint at your position to the loaded route");
         ChatLine("[RynthAi] /ra testitem - check the selected item against the loot profile");
         ChatLine("[RynthAi] /ra propertydump [0xId] - every property of the selected object");
         ChatLine("[RynthAi] /ra recharge - one heal / stamina / mana top-off with the Top Off lines, macro on or off");
+        ChatLine("[RynthAi] /ra norecharge [hp|stam|mana|all] [on|off] - no recharge for now: hold those vitals' recharge (settings kept; toggle)");
         ChatLine("[RynthAi] /ra heal | stam | mana - one touch: the best kit, spell or potion for that vital now, whatever the lines say");
         ChatLine("[RynthAi] /ra navprio | lootprio | navlootprio [on|off] - Boost Nav / Boost Loot Priority (toggle)");
+        ChatLine("[RynthAi] /ra xp [level] - this session's XP, XP/hour (and the last 5 min) and the time to the next level (or [level]), in chat");
         ChatLine("[RynthAi] /ra lootthis - loot the open corpse or chest now (never house storage or your own packs)");
     }
 
@@ -110,12 +139,12 @@ public sealed partial class RynthAiPlugin
     private void HandleSetMetaStateCommand(string[] parts)
     {
         var s = _dashboard?.Settings;
-        if (s == null || _metaManager == null) { ChatLine("[RynthAi] Meta not ready (log in first)."); return; }
+        if (s == null || _metaManager == null) { ReplyFail("[RynthAi] Meta not ready (log in first)."); return; }
         List<string> states = LoadedMetaStates();
         if (parts.Length < 3)
         {
             ChatLine($"[RynthAi] Meta state: {s.CurrentState}. States: {(states.Count == 0 ? "(no meta loaded)" : string.Join(", ", states))}.");
-            ChatLine("[RynthAi] Usage: /ra setmetastate <state>");
+            ReplyFail("[RynthAi] Usage: /ra setmetastate <state>");
             return;
         }
         string want = string.Join(" ", parts, 2, parts.Length - 2);
@@ -123,7 +152,7 @@ public sealed partial class RynthAiPlugin
         string? known = states.FirstOrDefault(x => x.Equals(want, StringComparison.OrdinalIgnoreCase));
         _metaManager.TryHandleVtCommand("/vt setmetastate " + (known ?? want));
         if (known == null && states.Count > 0)
-            ChatLine($"[RynthAi] Note: the loaded meta has no state '{want}' (states: {string.Join(", ", states)}).");
+            ReplyFail($"[RynthAi] Note: the loaded meta has no state '{want}' (states: {string.Join(", ", states)}).");
     }
 
     // ── Target lock ───────────────────────────────────────────────────────────
@@ -131,28 +160,35 @@ public sealed partial class RynthAiPlugin
     private void HandleTargetLockCommand(string[] parts)
     {
         var cm = _combatManager;
-        if (cm == null) { ChatLine("[RynthAi] Combat not ready (log in first)."); return; }
+        if (cm == null) { ReplyFail("[RynthAi] Combat not ready (log in first)."); return; }
         string arg = parts.Length >= 3 ? parts[2].ToLowerInvariant() : "";
         int current = cm.ForcedTargetId;
         if (arg is "off" or "clear" or "release" or "0")
         {
             cm.ClearForcedTarget();
-            ChatLine(current == 0 ? "[RynthAi] Target lock: none set." : "[RynthAi] Target lock released.");
+            ReplyOk(current == 0 ? "[RynthAi] Target lock: none set." : "[RynthAi] Target lock released.");
             return;
         }
 
         uint selected = Host.HasGetSelectedItemId ? Host.GetSelectedItemId() : _currentTargetId;
         int id = unchecked((int)selected);
+        // Already fought because the player selected it (Fight the monster I select): now the
+        // explicit lock, which later selections don't move.
+        if (cm.PromoteSelectedToTargetLock(id))
+        {
+            ReplyOk($"[RynthAi] Target lock: attacking {_objectCache?[id]?.Name ?? $"0x{selected:X8}"} (selecting another monster no longer moves it).");
+            return;
+        }
         if (id != 0 && id == current)
         {
             cm.ClearForcedTarget();
-            ChatLine($"[RynthAi] Target lock on {_objectCache?[id]?.Name ?? $"0x{selected:X8}"} released.");
+            ReplyOk($"[RynthAi] Target lock on {_objectCache?[id]?.Name ?? $"0x{selected:X8}"} released.");
             return;
         }
         string? refusal = cm.ForcedTargetRefusal(id);
         if (refusal != null)
         {
-            ChatLine($"[RynthAi] Target lock: {refusal}.");
+            ReplyFail($"[RynthAi] Target lock: {refusal}.");
             return;
         }
         cm.SetForcedTarget(id);
@@ -160,7 +196,88 @@ public sealed partial class RynthAiPlugin
         string name = _objectCache?[id]?.Name ?? $"0x{selected:X8}";
         string note = s == null ? "" : !s.IsMacroRunning ? " (the macro is off: it attacks once started)"
             : !s.EnableCombat ? " (Combat is off: it attacks once Combat is on)" : "";
-        ChatLine($"[RynthAi] Target lock: attacking {name}{note}.");
+        ReplyOk($"[RynthAi] Target lock: attacking {name}{note}.");
+    }
+
+    // ── Fight the monster I select ───────────────────────────────────────────
+
+    private void HandleFightSelectedCommand(string[] parts)
+    {
+        var dash = _dashboard;
+        var s = dash?.Settings;
+        if (s == null) { ReplyFail("[RynthAi] Settings not ready."); return; }
+        string arg = parts.Length >= 3 ? parts[2].ToLowerInvariant() : "";
+        bool? set = arg switch
+        {
+            "" or "toggle" => !s.FightSelectedTarget,
+            "on" or "1" or "true" => true,
+            "off" or "0" or "false" => false,
+            _ => null,
+        };
+        if (set is not bool on)
+        {
+            ReplyFail($"[RynthAi] Fight the monster I select: unknown '{arg}'. Usage: /ra fightselected [on|off] (now {(s.FightSelectedTarget ? "on" : "off")}).");
+            return;
+        }
+        s.FightSelectedTarget = on;
+        dash!.SaveSettings();
+        // Off: a monster it was fighting because you selected it is let go now.
+        var cm = _combatManager;
+        if (!on && cm != null && cm.ForcedBySelection) cm.ClearForcedTarget();
+        ReplyOk(on ? "[RynthAi] Fight the monster I select: on (the monster you select in a fight is fought first)."
+                   : "[RynthAi] Fight the monster I select: off.");
+    }
+
+    // ── Melee through walls ──────────────────────────────────────────────────
+
+    private void HandleMeleeWallsCommand(string[] parts)
+    {
+        var dash = _dashboard;
+        var s = dash?.Settings;
+        if (s == null) { ReplyFail("[RynthAi] Settings not ready."); return; }
+        string arg = parts.Length >= 3 ? parts[2].ToLowerInvariant() : "";
+        bool? set = arg switch
+        {
+            "" or "toggle" => !s.MeleeThroughWalls,
+            "on" or "1" or "true" => true,
+            "off" or "0" or "false" => false,
+            _ => null,
+        };
+        if (set is not bool on)
+        {
+            ReplyFail($"[RynthAi] Melee through walls: unknown '{arg}'. Usage: /ra meleewalls [on|off] (now {(s.MeleeThroughWalls ? "on" : "off")}).");
+            return;
+        }
+        s.MeleeThroughWalls = on;
+        dash!.SaveSettings();
+        ReplyOk(on ? "[RynthAi] Melee through walls: on (melee reaches a monster within 4 m behind a wall, not across a building's wall)."
+                   : "[RynthAi] Melee through walls: off (a monster behind a wall is never a melee target for being close).");
+    }
+
+    // ── Debuff every monster in range before attacking ───────────────────────
+
+    private void HandleDebuffAllCommand(string[] parts)
+    {
+        var dash = _dashboard;
+        var s = dash?.Settings;
+        if (s == null) { ReplyFail("[RynthAi] Settings not ready."); return; }
+        string arg = parts.Length >= 3 ? parts[2].ToLowerInvariant() : "";
+        bool? set = arg switch
+        {
+            "" or "toggle" => !s.DebuffAllBeforeAttacking,
+            "on" or "1" or "true" => true,
+            "off" or "0" or "false" => false,
+            _ => null,
+        };
+        if (set is not bool on)
+        {
+            ReplyFail($"[RynthAi] Debuff every monster before attacking: unknown '{arg}'. Usage: /ra debuffall [on|off] (now {(s.DebuffAllBeforeAttacking ? "on" : "off")}).");
+            return;
+        }
+        s.DebuffAllBeforeAttacking = on;
+        dash!.SaveSettings();
+        ReplyOk(on ? "[RynthAi] Debuff every monster before attacking: on (each monster in range gets its Monsters-rule debuffs, nearest first, before any attack)."
+                   : "[RynthAi] Debuff every monster before attacking: off (only the target is debuffed before it is attacked).");
     }
 
     // ── Melee attack height ──────────────────────────────────────────────────
@@ -168,10 +285,10 @@ public sealed partial class RynthAiPlugin
     private void SetMeleeAttackHeight(int height)
     {
         var dash = _dashboard;
-        if (dash?.Settings == null) { ChatLine("[RynthAi] Settings not ready."); return; }
+        if (dash?.Settings == null) { ReplyFail("[RynthAi] Settings not ready."); return; }
         dash.Settings.MeleeAttackHeight = Math.Clamp(height, 0, 2);
         dash.SaveSettings();
-        ChatLine($"[RynthAi] Melee attack height: {MeleeHeightNames[dash.Settings.MeleeAttackHeight]}.");
+        ReplyOk($"[RynthAi] Melee attack height: {MeleeHeightNames[dash.Settings.MeleeAttackHeight]}.");
     }
 
     // ── Boost Nav / Loot Priority ─────────────────────────────────────────────
@@ -196,13 +313,18 @@ public sealed partial class RynthAiPlugin
     {
         var dash = _dashboard;
         var s = dash?.Settings;
-        if (s == null) { ChatLine("[RynthAi] Settings not ready."); return; }
+        if (s == null) { ReplyFail("[RynthAi] Settings not ready."); return; }
         string arg = parts.Length >= 3 ? parts[2].ToLowerInvariant() : "";
         (s.BoostNavPriority, s.BoostLootPriority) = NextPriority(s.BoostNavPriority, s.BoostLootPriority, nav, loot, arg);
         dash!.SaveSettings();
         string On(bool b) => b ? "on" : "off";
-        ChatLine(nav && loot ? $"[RynthAi] Boost Nav Priority {On(s.BoostNavPriority)}, Boost Loot Priority {On(s.BoostLootPriority)}."
-                 : nav ? $"[RynthAi] Boost Nav Priority {On(s.BoostNavPriority)}."
+        // Owner's corrected rule (2026-11-02, R-20261103-000159-a65e): Boost Nav counts only while a
+        // nav route runs; say so when it comes on.
+        string navOnly = nav && s.BoostNavPriority
+            ? " While a nav route runs RynthAi only follows it (no hunting, no looting); with no route it hunts and loots as usual."
+            : "";
+        ReplyOk(nav && loot ? $"[RynthAi] Boost Nav Priority {On(s.BoostNavPriority)}, Boost Loot Priority {On(s.BoostLootPriority)}.{navOnly}"
+                 : nav ? $"[RynthAi] Boost Nav Priority {On(s.BoostNavPriority)}.{navOnly}"
                  : $"[RynthAi] Boost Loot Priority {On(s.BoostLootPriority)}.");
     }
 
@@ -210,16 +332,18 @@ public sealed partial class RynthAiPlugin
 
     private void HandleRechargeCommand()
     {
-        if (_buffManager == null) { ChatLine("[RynthAi] Buff manager not ready (log in first)."); return; }
+        if (_buffManager == null) { ReplyFail("[RynthAi] Buff manager not ready (log in first)."); return; }
         _buffManager.RequestRecharge();   // runs on the pump's next heartbeat, says what it did
+        Reply.Answered();
     }
 
     // ── One-touch heal / stamina / mana ───────────────────────────────────────
 
     private void HandleOneTouchCommand(OneTouchVital vital)
     {
-        if (_buffManager == null) { ChatLine("[RynthAi] Buff manager not ready (log in first)."); return; }
+        if (_buffManager == null) { ReplyFail("[RynthAi] Buff manager not ready (log in first)."); return; }
         _buffManager.RequestOneTouch(vital);   // runs on the pump's next heartbeat, says what it did
+        Reply.Answered();
     }
 
     // ── LootThisCont ──────────────────────────────────────────────────────────
@@ -300,8 +424,7 @@ public sealed partial class RynthAiPlugin
                 _openedContainerAt = now;
                 _openedContainerInventoryObservedAt = 0;
                 _lastLootActionAt = 0;
-                _corpseItemsEvaluated = 0;
-                _corpseItemsMatched = 0;
+                ResetLootTally();
                 _corpseIdsRequested = false;
                 ResetCurrentLootItem();
                 _processedCorpseItems.Clear();
@@ -321,7 +444,7 @@ public sealed partial class RynthAiPlugin
         }
         string note = !settings.IsMacroRunning ? " (the macro is off: this container only)"
             : !settings.EnableLooting ? " (Looting is off: this container only)"
-            : settings.BoostNavPriority ? " (Boost Nav Priority is on: this container only)" : "";
+            : BoostNavHoldsLoot(settings) ? " (Boost Nav Priority is on and a nav route runs: this container only)" : "";
         LootDiag($"[RynthAi] LootThisCont: 0x{(uint)id:X8} '{name}' flagged{(already ? " (already open as the loot container)" : "")}.");
         ChatLine($"[RynthAi] LootThisCont: looting {name}{note}.");
     }

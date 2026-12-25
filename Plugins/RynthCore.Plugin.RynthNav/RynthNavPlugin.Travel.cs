@@ -120,6 +120,8 @@ public sealed partial class RynthNavPlugin
 
     private void InitTravel()
     {
+        LoadCustomPortals();   // this server's own portals (RynthNavPlugin.CustomPortals.cs)
+        LoadCustomVendors();   // vendors the Atlas doesn't have (RynthNavPlugin.CustomVendors.cs)
         string path = NavFile("locations.json");
         Task.Run(() =>
         {
@@ -127,7 +129,7 @@ public sealed partial class RynthNavPlugin
             {
                 if (!File.Exists(path)) { _atlasStatus = "no locations.json in NavData"; return; }
                 Atlas a = Atlas.Load(path);
-                _atlas = a;
+                _baseAtlas = a;   // _atlas on the next tick, with this server's learned vendors (TickCustomVendors)
                 _atlasStatus = $"{a.Locations.Count} places";
                 Host.Log($"[RynthNav] Atlas: {a}");
             }
@@ -156,7 +158,7 @@ public sealed partial class RynthNavPlugin
 
     private void OnLoginTravel()
     {
-        _charKey = ""; _playerName = ""; _known = null; _nextKnownMs = 0;
+        _charKey = ""; _playerName = ""; _known = null; _nextKnownMs = 0; _server = ""; _nearPortal = null;
         _pendingRecallSlot = null; _castRecallSpell = 0; _pendingTie = null; _selfCastMs = 0;
         _trkHaveLast = false; _trkPortaling = false;
     }
@@ -164,9 +166,12 @@ public sealed partial class RynthNavPlugin
     private void OnLogoutTravel()
     {
         _recallWait = false;
+        _refused.Clear();   // another character may be let through
         _trkHaveLast = false; _trkPortaling = false;
         _known = null; _charKey = "";
         SaveStores(force: true);
+        OnLogoutVendors();
+        OnLogoutCustom();
     }
 
     // ── Tick ─────────────────────────────────────────────────────────────────
@@ -187,8 +192,10 @@ public sealed partial class RynthNavPlugin
                 if (l.OnMap && l.Cell.Length == 8 && uint.TryParse(l.Cell.AsSpan(0, 4), NumberStyles.HexNumber, null, out uint lb)) lbs.Add(lb);
             _mapLandblocks = lbs;
             _dungeonLandblocks = atlas.DungeonLandblocks();
+            int oldRecalls = _indexedAtlas?.Recalls.Count ?? 0;
             _indexedAtlas = atlas;
-            if (_known != null && atlas.Recalls.Count > 0) LogKnownRecalls(_known);
+            // Not when only a learned vendor joined it.
+            if (_known != null && atlas.Recalls.Count > 0 && oldRecalls != atlas.Recalls.Count) LogKnownRecalls(_known);
         }
         if (_charKey.Length == 0 && _hasPose) ResolveCharacter();
         if (now >= _nextKnownMs && _hasPose) RefreshKnownSpells(now);
@@ -202,7 +209,10 @@ public sealed partial class RynthNavPlugin
 
         bool teleported = TrackTeleport(now);
         UpdateArrow(teleported);
+        TickInsideHandoff();   // the walk inside a dungeon, handed to RynthAi (RynthNavPlugin.Inside.cs)
 
+        TickCustomPortals(now, save: now >= _nextSaveMs);   // RynthNavPlugin.CustomPortals.cs
+        TickCustomVendors(now, save: now >= _nextSaveMs);   // RynthNavPlugin.CustomVendors.cs
         if (now >= _nextSaveMs) { _nextSaveMs = now + 3000; SaveStores(force: false); }
         RebuildTravelJson();
     }
@@ -320,6 +330,7 @@ public sealed partial class RynthNavPlugin
         // Your spell words shortly before portal space, standing still since, not dead, no portal
         // right beside you: a recall cast by hand (walking into a portal moves you; using one you
         // stand at doesn't, hence the portal check; dying is a trip, not a recall).
+        bool spellWords = _selfCastMs != 0 && startMs - _selfCastMs >= 0 && startMs - _selfCastMs < HandCastWindowMs;
         bool handCast = _selfCastMs != 0 && startMs - _selfCastMs >= 0 && startMs - _selfCastMs < HandCastWindowMs
             && !_selfCastDied && havePre && !portalBeside
             && Math.Sqrt((preWx - _selfCastWx) * (preWx - _selfCastWx) + (preWy - _selfCastWy) * (preWy - _selfCastWy)) < HandCastStillUnits;
@@ -341,6 +352,7 @@ public sealed partial class RynthNavPlugin
             _castRecallSpell = 0;
             RecallSlot? learned = spell switch
             {
+                RecallPlanner.PortalRecall => RecallSlot.LastPortal,   // a cast confirms where it goes
                 RecallPlanner.LifestoneRecall => RecallSlot.Lifestone,
                 RecallPlanner.PrimaryPortalTieRecall => RecallSlot.Tie1,
                 RecallPlanner.SecondaryPortalTieRecall => RecallSlot.Tie2,
@@ -362,15 +374,46 @@ public sealed partial class RynthNavPlugin
         // Not a recall we know of: a portal, most likely. Portal Recall goes back to where
         // the last portal dropped you. A landing at a known recall's spot (a recall cast by
         // hand, or dying and waking at the lifestone) isn't a portal.
+        // A custom server's own portal you stood beside: its landing (RynthNavPlugin.CustomPortals.cs). Before the
+        // recall check: a portal into a town lands beside its recall spot.
+        LearnCustomPortal(havePre, preCell, preWx, preWy, startMs, landing, spellWords);
         if (landing.OnMap && LandsLikeARecall(landing)) return;
         string label = landing.Label;
+        int? bitmask = null;
         if (havePre && IsOnMap(preCell))
         {
-            AtlasLocation? p = _atlas.Nearest("Portal", NavCoords.NsFromWorld(preWy), NavCoords.EwFromWorld(preWx), PortalNearUnits);
+            double ns = NavCoords.NsFromWorld(preWy), ew = NavCoords.EwFromWorld(preWx);
+            AtlasLocation? p = _atlas.Nearest("Portal", ns, ew, PortalNearUnits);
             if (p != null) label = p.Name + (landing.Label.Length > 0 ? " → " + landing.Label : "");
+            bitmask = PortalBitmaskNear(ns, ew);
         }
         landing.Label = label;
+        switch (RecallPlanner.ForPortal(bitmask))
+        {
+            case RecallPlanner.LastPortalUpdate.Keep:
+                Host.Log($"[RynthNav] {label}: a no-recall portal, so Portal Recall still goes to the last portal before it");
+                return;
+            case RecallPlanner.LastPortalUpdate.SetUnconfirmed:
+                landing.Unconfirmed = true;
+                Host.Log($"[RynthNav] {label}: not in the portal list; Portal Recall isn't used for routes until a cast confirms where it goes");
+                break;
+        }
         _memory.Set(who, RecallSlot.LastPortal, landing);
+    }
+
+    /// <summary>The PortalBitmask of the listed portal whose entrance is nearest (within PortalNearUnits), or null.</summary>
+    private int? PortalBitmaskNear(double ns, double ew)
+    {
+        EnsurePortalsLoaded();
+        if (_portals == null) return null;
+        double best = PortalNearUnits;
+        int? mask = null;
+        foreach (PortalLink p in _portals)
+        {
+            double d = NavCoords.Distance(ns, ew, p.SrcNs, p.SrcEw);
+            if (d < best) { best = d; mask = p.Bitmask; }
+        }
+        return mask;
     }
 
     private bool LandsLikeARecall(RecallSpot s)
@@ -461,6 +504,7 @@ public sealed partial class RynthNavPlugin
         if (!Host.HasGetLastWeenieError || !Host.TryGetLastWeenieError(out int seq, out uint error, out _, out _)) return;
         if (_weenieSeq < 0 || seq == _weenieSeq) { _weenieSeq = seq; return; }   // the first look only notes where the count stands
         _weenieSeq = seq;
+        if (OnPortalRefused(error)) return;   // a portal on the route won't take you (RynthNavPlugin.Ways.cs)
         int cast = _castRecallSpell != 0 && NowMs - _castRecallMs < RecallCastWindowMs ? _castRecallSpell : 0;
         if (RecallPlanner.SlotUnlinked(error, cast) is not RecallSlot slot || _charKey.Length == 0) return;
         bool had = _memory.Get(_charKey, slot) != null;
@@ -657,6 +701,14 @@ public sealed partial class RynthNavPlugin
             if (at != null && given.Length > 0) { type = at.Type; _resolvedPlace = at; }
             return true;
         }
+        // A favorite by its name first: places of your own the Atlas doesn't have (a custom server's
+        // dungeon: "/rnav fav 42.45N, 56.05E Abandoned Experiment (Conquest)").
+        SavedPlace? fav = _store.FindFavorite(text);
+        if (fav != null)
+        {
+            name = fav.Name; type = fav.Type; ns = fav.Ns; ew = fav.Ew;
+            return true;
+        }
         bool hasPos = PlayerMapPos(out double pns, out double pew);
         AtlasLocation? best = _atlas.FindBest(text, hasPos, pns, pew);
         if (best == null)
@@ -691,12 +743,14 @@ public sealed partial class RynthNavPlugin
     /// <summary>The Atlas place the last ResolveTarget picked (null for bare coordinates). Tick thread.</summary>
     private AtlasLocation? _resolvedPlace;
 
-    private void SetArrow(string name, string type, double ns, double ew, bool announce)
+    /// <param name="ended">What the new target ended (ApplyTargetChange: "stopped the walk to ..."), said after it.</param>
+    private void SetArrow(string name, string type, double ns, double ew, bool announce, string ended = "")
     {
         _arrow.SetTarget(name, type, ns, ew);
         _store.Touch(new SavedPlace { Name = name, Type = type, Ns = ns, Ew = ew });
         _openArrowSeq++;
-        if (announce) Say($"Arrow: {name}{(type.Length > 0 ? " (" + type + ")" : "")} at {NavCoords.Fmt(ns, ew)}{DistanceFromHere(ns, ew)}.");
+        if (announce) Say($"Arrow: {name}{(type.Length > 0 ? " (" + type + ")" : "")} at {NavCoords.Fmt(ns, ew)}{DistanceFromHere(ns, ew)}"
+            + (ended.Length > 0 ? $" ({ended})." : "."));
     }
 
     private string DistanceFromHere(double ns, double ew)
@@ -725,6 +779,7 @@ public sealed partial class RynthNavPlugin
         _recallLastCastMs = 0; _recallLastStanceMs = 0;
         _recallWandTried = false; _recallChangedStance = false; _recallSent = false; _recallWasPortaling = false;
         _recallPreLb = CurrentLandblock; _recallPreWx = _wx; _recallPreWy = _wy;
+        ResetTeleportJump();
         BeginWand();
         AutoRun.Stop();
         RecallOption? o = CurrentRecallOption();
@@ -753,9 +808,11 @@ public sealed partial class RynthNavPlugin
         bool portaling = Host.HasIsPortaling && Host.IsPortaling();
         if (portaling) _recallWasPortaling = true;
         double moved = Math.Sqrt((_wx - _recallPreWx) * (_wx - _recallPreWx) + (_wy - _recallPreWy) * (_wy - _recallPreWy));
-        if ((_recallWasPortaling && !portaling) || CurrentLandblock != _recallPreLb || moved > PortalJumpUnits)
+        bool jumped = TeleportJump(out _);
+        if ((_recallWasPortaling && !portaling) || CurrentLandblock != _recallPreLb || moved > PortalJumpUnits || jumped)
         {
             Host.Log($"[RynthNav] recall {o.Name}: teleported (moved {moved:F0}u)");
+            ClockRecall(o);
             _lastLandMs = NowMs;
             EndRecall();
             AutoRun.Stop();
@@ -852,6 +909,13 @@ public sealed partial class RynthNavPlugin
         if (_store.Version != _savedStoreVersion || force)
         {
             _savedStoreVersion = _store.Version;
+            // Every client saves this file: apply this one's changes to what is on disk now, not over it.
+            try
+            {
+                string path = NavFile("atlas.txt");
+                if (File.Exists(path)) _store.MergeInto(AtlasStore.Parse(File.ReadAllText(path)));
+            }
+            catch (Exception ex) { Host.Log($"[RynthNav] atlas.txt (merging before a save): {ex.Message}"); }
             WriteLater("atlas.txt", _store.Serialize());
         }
         if (_memory.Version != _savedMemoryVersion || force)
@@ -912,6 +976,8 @@ public sealed partial class RynthNavPlugin
           .Append(",\"avoidWalls\":").Append(_avoidWalls ? 1 : 0).Append(",\"avoidWallM\":").Append(_wallClearance.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture))
           .Append(",\"cornerM\":").Append(_cornerReach.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture));
         sb.Append(",\"openArrow\":").Append(_openArrowSeq);
+        // /rnav clear is there (from 11-26): the arrow window's x sends it (older RynthNavs get "arrow off").
+        sb.Append(",\"clearCmd\":1");
 
         // Arrow
         sb.Append(",\"arrow\":");
@@ -936,9 +1002,18 @@ public sealed partial class RynthNavPlugin
         if (_shownRoute == null) sb.Append("null");
         else
         {
-            sb.Append("{\"for\":\"").Append(Esc(_shownRouteFor)).Append("\",\"est\":").Append(_shownRouteEst.ToString("F0", ci))
+            sb.Append("{\"for\":\"").Append(Esc(_shownRouteFor)).Append("\",\"est\":").Append(_shownRouteEst.ToString("F0", ci));
+            // Where it goes (from 11-26): the arrow window shows the route only under an arrow to the same place.
+            if (!double.IsNaN(_shownRouteNs) && !double.IsNaN(_shownRouteEw))
+                sb.Append(",\"gns\":").Append(_shownRouteNs.ToString("F3", ci)).Append(",\"gew\":").Append(_shownRouteEw.ToString("F3", ci));
+            sb
               .Append(",\"active\":").Append(_gotoActive && _shownRouteLive ? 1 : 0)
-              .Append(",\"idx\":").Append(_gotoActive && _shownRouteLive ? (_route != null ? routeIdx : 0) : -1).Append(",\"steps\":[");
+              .Append(",\"idx\":").Append(_gotoActive && _shownRouteLive ? (_route != null ? routeIdx : 0) : -1);
+            // How long the trip takes, in seconds (RynthNavPlugin.TripTime.cs; -1 = not known).
+            double secs = double.IsFinite(_shownRouteEst) ? _planTimes.Seconds(_shownRouteEst) : -1;
+            sb.Append(",\"secs\":").Append(secs.ToString("F0", ci));
+            AppendWayJson(sb);   // which of the ways there (RynthNavPlugin.Ways.cs)
+            sb.Append(",\"steps\":[");
             for (int i = 0; i < _shownRoute.Count; i++)
             {
                 RouteStep s = _shownRoute[i];
@@ -998,15 +1073,27 @@ public sealed partial class RynthNavPlugin
     }
 
     private const string HelpText =
-        "/rnav arrow <place|coords> | arrow off | arrow route <place> — the arrow\n" +
-        "/rnav go <place|coords> — walk there (route with portals/recalls when /rnav portals on)\n" +
+        "/rnav arrow <place|coords> | arrow off | arrow route <place> — the arrow (one target: a new one replaces the route, and a walk elsewhere)\n" +
+        "/rnav clear — no target: the walk stops, the route goes, the arrow goes off\n" +
+        "/rnav go <place|coords> — walk there (route with portals/recalls when /rnav portals on); someone inside a dungeon: the way in, then RynthAi's dungeon map to them\n" +
+        "/rnav inside <name> [|| <name>] — which of these is in this dungeon | inside walk on|off — hand the walk inside to RynthAi\n" +
         "/rnav route <place|coords> — plan a route (portals and recalls), no walking\n" +
+        "/rnav route next — another way to the same place (switches a running goto) | route go — walk the way shown\n" +
         "/rnav atlas <search> — find places | fav [place] — favorite | recalls [on|off] | tie 1|2|lifestone\n" +
         "/rnav goto <coords> | preview <coords> | portals on|off | stop | here | load | test | navdata\n" +
+        "/rnav portals scan [yd] | list | forget <name> | clear confirm | custom on|off — this server's own portals (a landing is learned the first time you take one)\n" +
+        "/rnav vendors on|off | list | forget <name> | clear confirm — vendors the map doesn't have (learned when you open their shop)\n" +
+        "/rnav follow on|off — walks keep to the trip's path (the markers), or plan their own way to the route's crossings\n" +
+        "/rnav pause — stop walking, keep the trip on the map (drive by hand meanwhile) | resume — carry on\n" +
+        "/rnav times — how long this character's trips take (run speed, portals, recalls, portal space)\n" +
         "/rnav avoid — show; avoid portals on|off|<m> | walls on|off|<m> | corners <m>\n" +
-        "/rnav markers on|off | markers labels on|off | markers guide on|off — the trip on the ground\n" +
+        "/rnav markers on|off | markers clear | markers labels on|off | markers guide on|off — the trip on the ground (clear: this trip's, now)\n" +
         "/rnav mesh on|off | floor on|off | walls on|off | radius <m> | triangles <n> — draw the navmesh: green floor, red walls\n" +
-        "/rnav saveroute [name] [overwrite] — save the last trip as a RynthAi nav route (NavProfiles)";
+        "/rnav saveroute [name] [overwrite] — save the last trip as a RynthAi nav route (NavProfiles)\n" +
+        "/rnav makeroute <name> to <place|coords> [overwrite] — plan a trip and save it as a nav route in one go, no walking\n" +
+        "/rnav makeloop <name> [at <coords>|here] radius <yd> [points <n>] [overwrite] — a hunting loop (circular nav) on walkable ground\n" +
+        "/rnav makepath <name> [loop|line|once] <coords>; <coords>; ... [overwrite] — a nav through those points, each leg walked\n" +
+        "/rnav routeinfo <name> — what a saved nav route is: type, points, yards, where, portals";
 
     /// <summary>One /rnav command. Tick thread.</summary>
     private void RunCommand(string raw, bool fromPanel)
@@ -1017,6 +1104,8 @@ public sealed partial class RynthNavPlugin
         // "go a || b || c" (Oracle's Dynamic Stamps, any caller): the first candidate on the map.
         if (cmd is "go" or "goto" or "route" or "arrow" && rest.Contains("||", StringComparison.Ordinal))
         {
+            // Someone inside a dungeon (RynthNavPlugin.Inside.cs), when no earlier candidate is on the map: the way in.
+            if (cmd is "go" or "goto") { _insideName = ""; _insideCell = 0; if (TryGoInsideAlternative(rest)) return; }
             if (!PickAlternative(rest, out string picked, out string why)) { Note(why); return; }
             rest = picked;
         }
@@ -1035,33 +1124,44 @@ public sealed partial class RynthNavPlugin
             case "navdata": Say($"tiles and Atlas folder: {NavDataDir} ({NavConfig.Source}); route graph: {_graphStatus}; Town Network: {_townNetStatus}"); break;
             case "avoid": CmdAvoid(rest); break;
             case "aphus": CmdAphus(rest.Trim().ToLowerInvariant()); break;
-            case "portals":
-                _portalsEnabled = !rest.Equals("off", StringComparison.OrdinalIgnoreCase);
-                NavDataConfig.WriteSwitch("portals", _portalsEnabled);
-                Say($"portal and recall routing {(_portalsEnabled ? "ON" : "OFF")} for walking (go/goto)");
-                break;
+            case "portals": CmdPortals(rest); break;   // on|off, and this server's own portals (RynthNavPlugin.CustomPortals.cs)
+            case "vendors": CmdVendors(rest); break;   // vendors the Atlas doesn't have (RynthNavPlugin.CustomVendors.cs)
             case "stop": DoMove(5); Say("stopped"); break;
+            case "pause": CmdPause(); break;     // RynthNavPlugin.Pause.cs
+            case "times": CmdTimes(); break;     // RynthNavPlugin.TripTime.cs
+            case "resume": CmdResume(); break;
             case "goto":
             case "go":
                 CmdGo(rest);
                 break;
             case "route": CmdRoute(rest); break;
+            case "inside": CmdInside(rest); break;   // RynthNavPlugin.Inside.cs
+            case "follow": CmdFollow(rest); break;   // RynthNavPlugin.Follow.cs
             case "arrow": CmdArrow(rest); break;
+            case "clear": CmdClear(); break;   // RynthNavPlugin.Target.cs
             case "atlas": CmdAtlas(rest); break;
             case "fav": CmdFav(rest); break;
             case "recent":
                 if (rest.Equals("clear", StringComparison.OrdinalIgnoreCase)) { _store.ClearRecent(); Say("recent places cleared"); }
+                else Say(NavReplies.Recent(_store.Recent));
                 break;
             case "recalls": CmdRecalls(rest); break;
             case "tie": CmdTie(rest); break;
             case "markers": CmdMarkers(rest); break;
             case "mesh": CmdMesh(rest); break;
             case "saveroute": CmdSaveRoute(rest); break;
-            case "arrive":
-                if (double.TryParse(rest, NumberStyles.Float, CultureInfo.InvariantCulture, out double yd) && yd >= 2 && yd <= 200)
-                { _arrow.ArriveUnits = yd; Say($"the arrow counts you as arrived within {yd:F0} yd"); }
+            case "makeroute":
+            case "makeloop":
+            case "makepath":
+            case "routeinfo":
+                CmdRouteMaker(cmd, rest);   // RynthNavPlugin.RouteMaker.cs
                 break;
-            default: Say($"unknown '{cmd}' — /rnav help"); break;
+            case "arrive":
+                if (NavReplies.TryArrive(rest, out double yd)) { _arrow.ArriveUnits = yd; Say(NavReplies.Arrived(yd)); }
+                else if (rest.Length == 0) Say(NavReplies.ArriveUsage(rest, _arrow.ArriveUnits));
+                else SayFail(NavReplies.ArriveUsage(rest, _arrow.ArriveUnits));
+                break;
+            default: SayFail(NavReplies.Unknown(cmd)); break;
         }
     }
 
@@ -1076,89 +1176,115 @@ public sealed partial class RynthNavPlugin
         if (rest.Equals("off", StringComparison.OrdinalIgnoreCase) || rest.Equals("clear", StringComparison.OrdinalIgnoreCase))
         {
             _arrow.Clear();
-            Say("arrow off");
+            // One target: a plan goes with the arrow. A walk carries on (Stop, or /rnav clear, ends it).
+            string dropped = _gotoActive ? "" : ApplyTargetChange(new TargetChange(true, false, false), Held());
+            Say("arrow off" + (dropped.Length > 0 ? " (" + dropped + ")" : ""));
             return;
         }
         if (rest.StartsWith("route ", StringComparison.OrdinalIgnoreCase))
         {
             string where = rest.Substring(6);
             if (!ResolveTarget(where, out string n, out string t, out double rns, out double rew, out string err)) { Note(err); return; }
+            HeldTarget rheld = Held();
+            TargetChange rc = TargetSwitch.For(NewTarget.Plan, rheld, rns, rew);
+            if (rc.KeepArrow) { _openArrowSeq++; Say($"arrow route: already walking to {n}; the arrow follows the trip."); return; }
+            string rended = ApplyTargetChange(rc, rheld);
             List<RouteStep>? steps = PlanAndShow(n, rns, rew, out int used, out double est, out string refusal);
             if (refusal.Length > 0) Note("arrow route: " + refusal);
-            if (steps == null || used == 0) { SetArrow(n, t, rns, rew, announce: true); return; }
+            if (steps == null || used == 0) { SetArrow(n, t, rns, rew, announce: true, rended); return; }
             _arrow.SetRoute(steps, n, t, rns, rew);
             _store.Touch(new SavedPlace { Name = n, Type = t, Ns = rns, Ew = rew });
             _openArrowSeq++;
-            Say($"arrow route to {n}: {used} teleport(s). First: {StepText(_arrow.Current!)}.");
+            Say($"arrow route to {n}: {used} teleport(s). First: {StepText(_arrow.Current!)}{(rended.Length > 0 ? $" ({rended})" : "")}.");
             return;
         }
-        if (!ResolveTarget(rest, out string name, out string type, out double ns, out double ew, out string error)) { Note(error); return; }
-        SetArrow(name, type, ns, ew, announce: true);
+        string name, type; double ns, ew;
+        // Someone inside a dungeon: the arrow points at the portal into it (RynthNavPlugin.Inside.cs).
+        if (InsideTarget(rest, out name, out type, out ns, out ew, out bool inside)) { }
+        else if (inside) return;
+        else if (!ResolveTarget(rest, out name, out type, out ns, out ew, out string error)) { Note(error); return; }
+        HeldTarget held = Held();
+        TargetChange c = TargetSwitch.For(NewTarget.Arrow, held, ns, ew);
+        if (c.KeepArrow)
+        {
+            // Walking there already: the arrow stays the trip's (along its portals and recalls).
+            _openArrowSeq++;
+            Say($"Arrow: already walking to {(held.TripFor.Length > 0 ? held.TripFor : name)}; the arrow follows the trip.");
+            return;
+        }
+        SetArrow(name, type, ns, ew, announce: true, ApplyTargetChange(c, held));
     }
 
     private void CmdGo(string rest)
     {
-        string name, type; double ns, ew;
+        // Someone inside a dungeon, when the map has nothing better for the name (RynthNavPlugin.Inside.cs).
+        _insideName = ""; _insideCell = 0;
+        if (TryGoInside(rest)) return;
+        if (!ResolveGo(rest, out string name, out string type, out double ns, out double ew, out string enter, out string enterType, out string error))
+        {
+            Note(error);
+            return;
+        }
+        StartGoto(name, type, ns, ew, enter, enterType);   // StartWalk says "walking to ..." (or why it can't)
+    }
+
+    /// <summary>
+    /// Where /rnav go (and the route maker's go op) walks to: a place or coordinates, the arrow's target
+    /// when nothing is given, and for a dungeon (or a portal) its entrance portal, walked into. False with
+    /// the line to say. Tick thread.
+    /// </summary>
+    private bool ResolveGo(string rest, out string name, out string type, out double ns, out double ew,
+        out string enter, out string enterType, out string error)
+    {
+        enter = ""; enterType = ""; error = "";
         AtlasLocation? place;
         if (rest.Length == 0)
         {
+            name = ""; type = ""; ns = 0; ew = 0;
             ArrowStep? fin = _arrow.Final;
-            if (fin == null || !fin.OnMap) { Note("go where? /rnav go <place or coords> (or set the arrow first)"); return; }
+            if (fin == null || !fin.OnMap) { error = "go where? /rnav go <place or coords> (or set the arrow first)"; return false; }
             name = fin.Name; type = fin.Type; ns = fin.Ns; ew = fin.Ew;
             place = null;
             foreach (var l in _atlas.Locations)
                 if (l.OnMap && l.Name == fin.Name && l.Type == fin.Type && NavCoords.Distance(l.Ns, l.Ew, ns, ew) < 3) { place = l; break; }
         }
-        else if (!ResolveTarget(rest, out name, out type, out ns, out ew, out string error))
+        else if (!ResolveTarget(rest, out name, out type, out ns, out ew, out error))
         {
             // A dungeon or portal the Atlas knows, but with no map position: say why, don't guess.
             foreach (var l in _atlas.Search(rest, null, 5))
                 if (!l.OnMap && Entrance.IsEntrance(l))
                 {
                     Entrance.PortalFor(_atlas, l, false, 0, 0, out string offWhy);
-                    if (offWhy.Length > 0) { Note("goto: " + offWhy); return; }
+                    if (offWhy.Length > 0) { error = "goto: " + offWhy; return false; }
                 }
-            Note(error);
-            return;
+            return false;
         }
         else place = _resolvedPlace;
 
         // A dungeon (or a portal): walk INTO its entrance portal and wait for the teleport.
-        string enter = "", enterType = "";
         if (place != null && Entrance.IsEntrance(place))
         {
             bool hasPos = PlayerMapPos(out double pns, out double pew);
             AtlasLocation? portal = Entrance.PortalFor(_atlas, place, hasPos, pns, pew, out string why);
-            if (portal == null) { Note("goto: " + why); return; }
+            if (portal == null) { error = "goto: " + why; return false; }
             ns = portal.Ns; ew = portal.Ew; enter = place.Name; enterType = place.Type;
             _nextEnterPortal = portal.Name;   // the portal object a saved nav route uses (RynthNavPlugin.SaveRoute.cs)
         }
-        StartGoto(name, type, ns, ew, enter, enterType);   // StartWalk says "walking to ..." (or why it can't)
+        return true;
     }
 
     private void CmdRoute(string rest)
     {
-        if (!ResolveTarget(rest, out string name, out _, out double ns, out double ew, out string error)) { Note(error); return; }
+        // "route next": another way to the last place planned for; "route go": walk the way shown.
+        if (rest.Equals("next", StringComparison.OrdinalIgnoreCase) || rest.Equals("another", StringComparison.OrdinalIgnoreCase)) { CmdRouteNext(); return; }
+        if (rest.Equals("go", StringComparison.OrdinalIgnoreCase)) { CmdRouteGo(); return; }
+        string name, type; double ns, ew;
+        // Someone inside a dungeon: the route to the portal into it (RynthNavPlugin.Inside.cs).
+        if (InsideTarget(rest, out name, out type, out ns, out ew, out bool inside)) { }
+        else if (inside) return;
+        else if (!ResolveTarget(rest, out name, out type, out ns, out ew, out string error)) { Note(error); return; }
         if (!_hasPose) { Note("no player pose yet"); return; }
-        List<RouteStep>? steps = PlanAndShow(name, ns, ew, out int used, out double est, out string refusal);
-        if (refusal.Length > 0) { Note($"route to {name}: {refusal}"); return; }
-        if (steps == null || used == 0)
-        {
-            Note(_portalsEnabled
-                ? $"route to {name}: walk ({NavCoords.FmtDistance(est)}; no portal or recall helps)"
-                : $"route to {name}: walk ({NavCoords.FmtDistance(est)}; portals and recalls are off)");
-            return;
-        }
-        _goNote = $"route to {name}: {used} teleport(s), {steps.Count} step(s)";
-        Say($"route to {name} {NavCoords.Fmt(ns, ew)}: ~{est:F0} yd-equivalent, {used} teleport(s):");
-        for (int i = 0; i < steps.Count; i++)
-        {
-            RouteStep s = steps[i];
-            string act = s.UseRecall ? $"recall: {s.Label}"
-                : s.IsHub ? $"in the Town Network, walk to the {s.Label} and take it to {NavCoords.Fmt(s.LandNs, s.LandEw)}"
-                : s.UsePortal ? $"walk to {NavCoords.Fmt(s.Ns, s.Ew)}, take '{Trunc(s.Label)}'" : $"walk to {NavCoords.Fmt(s.Ns, s.Ew)}";
-            Say($"  {i + 1}. {act}");
-        }
+        ShowRoute(name, type, ns, ew);
     }
 
     private void CmdAtlas(string rest)
@@ -1266,6 +1392,7 @@ public sealed partial class RynthNavPlugin
         used = plan.Teleports; est = plan.Est; refusal = plan.Refusal;
         _shownRoute = steps ?? new List<RouteStep> { new(ns, ew, false, false, "walk") };
         _shownRouteFor = name;
+        SetShownRouteGoal(ns, ew);
         _shownRouteEst = est;
         _shownRouteLive = false;
         _routeVersion++;
@@ -1276,6 +1403,7 @@ public sealed partial class RynthNavPlugin
     /// <summary>Starts walking to a place: the arrow points along the same route.</summary>
     private void StartGoto(string name, string type, double ns, double ew, string enter = "", string enterType = "")
     {
+        _goJobId = 0;   // a goto of its own: no route maker go job's any more (RynthNavPlugin.RouteMaker.cs)
         _store.Touch(new SavedPlace { Name = name, Type = type, Ns = ns, Ew = ew });
         lock (_reqGate) { _reqGotoNamed = (name, type, ns, ew, enter, enterType); }
     }

@@ -24,6 +24,42 @@ internal static partial class Program
         TestAttrPetEssence();
         TestAttrNativeAndWire();
         TestAttrVocab();
+        TestAttrWeaponSpecials();
+    }
+
+    // 2026-11-27 (spotted by SilentKelpie, Forgejo rynth PR #12): ACE's tinks, rare, attuned, bonded and max
+    // level; elemental damage bonus and absorb magic; the weapon specials; life resist and overpower ratings.
+    private static void TestAttrWeaponSpecials()
+    {
+        LootItemFacts f = Sword();
+        f.Ints[171] = 3; f.Ints[17] = 30012; f.Ints[114] = 1; f.Ints[33] = 1; f.Ints[319] = 5; f.Ints[204] = 12;
+        f.Ints[292] = 2; f.Ints[378] = 1; f.Ints[388] = 2; f.Ints[389] = 3;
+        f.Doubles[147] = 0.4; f.Doubles[136] = 3; f.Doubles[155] = 0.1; f.Doubles[157] = 0.5; f.Doubles[159] = 0.25;
+        LootItemRuleDraft d = BuildOk(f);
+        List<LootItemAttribute> rows = d.Attributes;
+        Eq(string.Join(",", rows.Select(r => r.Group).Distinct()), "Item,Weapon / Armor,Weapon specials,Ratings,Spells,Requirements",
+            "specials: their group sits after Weapon / Armor");
+        Eq(string.Join(",", rows.Where(r => r.Group == LootItemAttributes.GroupSpecials).Select(r => r.Label)),
+            "Biting Strike,Crushing Blow,Armor Cleaving,Resistance Cleaving,Cleaving", "specials: the rows, in order");
+        foreach (string id in new[] { "L:171", "L:17", "L:114", "L:33", "L:319", "L:204", "D:159", "L:378", "L:388", "L:389" })
+            Check(rows.Any(r => r.Id == id), "specials: row " + id);
+        Eq(rows.Single(r => r.Id == "L:171").Ops[0], LootItemAttributeOp.AtMost, "specials: times tinkered defaults to at most");
+        Check(!rows.Any(r => r.On), "specials: none ticked by default");
+
+        LootItemRuleDraft like = BuildOk(f, new() { Match = LootItemMatch.Like });
+        Check(!like.Attributes.Any(r => r.On && (r.Group == LootItemAttributes.GroupSpecials || r.Id is "L:171" or "L:17" or "L:378")),
+            "specials: 'items like this' still ticks only what it always did");
+
+        var c = Pick(("D:147", true, LootItemAttributeOp.AtLeast, "0.3"), ("L:17", true, LootItemAttributeOp.AtLeast, "1"),
+            ("L:171", true, LootItemAttributeOp.AtMost, ""));
+        LootItemRuleDraft picked = BuildOk(f, new() { Choices = c });
+        string conds = string.Join(" ; ", picked.Rule.Conditions.Skip(2).Select(Lines));
+        Eq(conds, "2:3|171 ; 3:1|17 ; 5:0.3|147", "specials: tinks at most 3, any rare, Biting Strike at least 0.3 (row order)");
+        Check(LootRuleText.Summary(picked.Rule).Contains("CriticalFrequency (Biting Strike) >= 0.3"), "specials: the summary names the key: " + LootRuleText.Summary(picked.Rule));
+        Check(LootItemRules.IntKeys.Contains(292) && LootItemRules.DoubleKeys.Contains(147), "specials: RynthAi reads the new keys into the facts");
+
+        // An item without them: no such rows.
+        Check(!BuildOk(Sword()).Attributes.Any(r => r.Group == LootItemAttributes.GroupSpecials), "specials: none on an ordinary sword");
     }
 
     private static LootItemFacts Sword() => new()
@@ -181,11 +217,24 @@ internal static partial class Program
 
     private static void TestAttrVocab()
     {
-        Eq(LootRuleText.ValueName(353, "4"), "Armor Rending", "vocab: imbue names");
+        Eq(LootRuleText.ValueName(179, "4"), "Armor Rending", "vocab: imbue names (ImbuedEffect is 179)");
+        Eq(LootRuleText.ValueName(353, "9"), "Crossbow", "vocab: 353 is the weapon type");
+        Eq(LootRuleText.ValueName(353, "4"), "Mace", "vocab: 353 = 4 is a mace, not Armor Rending");
+        Check(LootRuleText.ValueTableIsFlags(179) && !LootRuleText.ValueTableIsFlags(353), "vocab: imbues are flags, weapon type isn't");
+        // The checklist: Imbue reads 179, Weapon type 353 (an Armor Rending sword was "Imbue: value 2" before).
+        var imbued = Sword();
+        imbued.Ints[179] = 4;
+        imbued.Ints[353] = 2;
+        List<LootItemAttribute> rows = BuildOk(imbued).Attributes;
+        Check(rows.Any(r => r.Id == "L:179" && r.Label == "Imbue" && r.ItemText == "Armor Rending"), "attr: the Imbue row is 179, by name");
+        Check(rows.Any(r => r.Id == "L:353" && r.Label == "Weapon type" && r.ItemText == "Sword"), "attr: 353 is the weapon type row");
         Eq(LootRuleText.ValueName(362, "3"), "Naturalist", "vocab: summoning mastery");
         Check(LootRuleText.LongKeys.Any(k => k.Id == 9053) && LootRuleText.LongKeys.Any(k => k.Id == 9075), "vocab: pet keys named");
         Check(LootRuleText.LongKeys.Any(k => k.Id == 92 && k.Name.StartsWith("UsesRemaining")), "vocab: 92 is uses remaining");
         Check(LootRuleText.LongKeys.Any(k => k.Id == 107 && k.Name == "ItemCurMana") && LootRuleText.LongKeys.Any(k => k.Id == 108 && k.Name == "ItemMaxMana"), "vocab: current and max mana");
+        // #rynth-issues 11-30: cloak rules showed "key 176" / "key 352".
+        Check(LootRuleText.LongKeys.Any(k => k.Id == 176 && k.Name.StartsWith("ActivationReqSkillId"))
+              && LootRuleText.LongKeys.Any(k => k.Id == 352 && k.Name.StartsWith("CloakChanceType")), "vocab: cloak keys named as VTank names them");
         var ids = LootRuleText.LongKeys.Select(k => k.Id).ToList();
         Eq(ids.Count, ids.Distinct().Count(), "vocab: no long key named twice");
     }
