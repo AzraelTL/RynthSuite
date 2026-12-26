@@ -21,6 +21,8 @@ internal static class ManaStoneChoiceTests
         r.Add("mana stones: a stone just drained refills worn gear though its read still says empty", DrainedStoneRefills);
         r.Add("mana stones: a stone that gave its mana is not used again; 'fully charged' holds refills", GaveManaNotReused);
         r.Add("mana stones: tapping off, a stone whose charge can't be read is identified, then used", UnreadableStoneIdentified);
+        r.Add("mana stones: a stone never identified is identified before it may drain loot (not tried as empty)", NeverIdentifiedStoneIsNotEmpty);
+        r.Add("mana stones: a never-identified stone that turns out charged is not used on loot", NeverIdentifiedStoneTurnsOutCharged);
         r.Add("mana charges: a stack of 5 refills the gear 5 times", StackOfFiveRefillsFiveTimes);
         r.Add("mana charges: a single stone (stack of 1) that gave its mana is not used again", SingleStoneNotReused);
         r.Add("mana charges: used up, the next charge of that name is found (retail: each use destroys one)", NextChargeFoundByName);
@@ -377,7 +379,8 @@ internal static class ManaStoneChoiceTests
         /// <param name="identify">The engine can identify objects (RequestId).</param>
         public Rig(bool tapping, (uint Id, int? Mana)[] stones, bool ringToDrain = false,
                    string stoneName = "Moderate Mana Stone", int maceMana = 0, bool identify = true,
-                   bool ringArrived = true, bool contents = false, Action<List<uint>>? before = null)
+                   bool ringArrived = true, bool contents = false, Action<List<uint>>? before = null,
+                   bool identified = true)
         {
             FakeHost.Reset();
             FakeHost.UseOnCalls = true;
@@ -390,6 +393,9 @@ internal static class ManaStoneChoiceTests
                 FakeHost.Names[id] = stoneName;
                 FakeHost.Containers[id] = Player;
                 SetMana(id, mana);
+                // A stone has been identified unless the test says otherwise: one with no charge read is
+                // then an empty stone (ACE leaves CurrentMana out), not one nothing is known about.
+                if (identified) FakeHost.Appraised.Add(id);
             }
             FakeHost.Names[Mace] = "Khanda-handled Mace";
             FakeHost.Wielders[Mace] = Player;
@@ -441,6 +447,7 @@ internal static class ManaStoneChoiceTests
             FakeHost.Names[id] = _stoneName;
             FakeHost.Containers[id] = Player;
             SetMana(id, mana);
+            FakeHost.Appraised.Add(id);   // identified, like the constructor's stones
             if (stack > 0) FakeHost.Ints[(id, StackSizeKey)] = stack;
             _ = C[unchecked((int)id)];
         }
@@ -670,9 +677,34 @@ internal static class ManaStoneChoiceTests
         Check.Eq(rig.OnPlayer.Count, 4, "'low on Mana': refilled whatever the kept read");
     }
 
+    // 2026-12-25: a stone with no charge read that was never identified is not an empty stone yet. It was tried
+    // on the loot item anyway: a charged one answered "The Fire Sceptre is already full of mana." (one line per
+    // such stone), or poured its charge into a loot item that had room.
+    private static void NeverIdentifiedStoneIsNotEmpty()
+    {
+        using var rig = new Rig(tapping: true, new (uint, int?)[] { (StoneA, null) }, ringToDrain: true, maceMana: 5000, identified: false);
+        Check.Eq(rig.M.CountEmptyStones(), 0, "a stone nothing is known about is not counted as empty");
+        rig.Run(1000);
+        Check.True(FakeHost.IdRequests.Contains(StoneA), "it is identified first");
+        Check.Eq(rig.OnRing.Count, 0, "and not used on the loot item meanwhile");
+        FakeHost.Appraised.Add(StoneA);   // the answer: identified, no charge shown = empty
+        rig.Run(2000);
+        Check.Eq(rig.OnRing.Count, 1, "identified and showing no charge, it drains the ring");
+    }
+
+    private static void NeverIdentifiedStoneTurnsOutCharged()
+    {
+        using var rig = new Rig(tapping: true, new (uint, int?)[] { (StoneA, null) }, ringToDrain: true, maceMana: 5000, identified: false);
+        rig.Run(1000);
+        FakeHost.Appraised.Add(StoneA);
+        Rig.SetMana(StoneA, 3000);        // the answer: it holds a charge
+        rig.Run(5000);
+        Check.Eq(rig.OnRing.Count, 0, "a stone that turns out charged is never used on the loot item");
+    }
+
     private static void UnreadableStoneIdentified()
     {
-        using var rig = new Rig(tapping: false, new (uint, int?)[] { (StoneA, null) });
+        using var rig = new Rig(tapping: false, new (uint, int?)[] { (StoneA, null) }, identified: false);
         rig.Run(1000);
         Check.True(FakeHost.IdRequests.Contains(StoneA), "the stone whose charge can't be read is identified");
         Check.Eq(rig.OnPlayer.Count, 0, "not used before its charge is known");
