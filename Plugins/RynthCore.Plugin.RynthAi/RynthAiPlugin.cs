@@ -1954,6 +1954,9 @@ public sealed partial class RynthAiPlugin : RynthPluginBase
                                  $", busy {busyBefore} cleared. {MacroStopWho(settings)}");
                     }
                     catch (Exception ex) { Host.Log($"[RynthAi] Macro-stop cleanup failed: {ex.Message}"); }
+                    // Said in chat too (2026-12-25): the switch has many hands (the panel, the Mini Remote, a hotkey, a meta,
+                    // the HP failsafe) and only the log said it had moved.
+                    try { ChatLine(MacroSwitchLine(false, settings.MacroStopSource)); } catch { }
                 }
                 // Macro switched on: carry on from the nearest waypoint, not the one it
                 // was heading to when stopped (after a recall that can be far away).
@@ -1961,6 +1964,7 @@ public sealed partial class RynthAiPlugin : RynthPluginBase
                 if (!_macroWasRunning && settings.IsMacroRunning)
                 {
                     Host.Log($"[RynthAi] Macro started by {settings.MacroStartSource}.");
+                    try { ChatLine(MacroSwitchLine(true, settings.MacroStartSource)); } catch { }
                     _navigationEngine?.ResumeFromNearestWaypoint();
                 }
                 _macroWasRunning = settings.IsMacroRunning;

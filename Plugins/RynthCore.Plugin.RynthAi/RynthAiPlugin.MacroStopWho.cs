@@ -25,6 +25,10 @@ public sealed partial class RynthAiPlugin
         return DescribeMacroStop(settings.MacroStopSource, hp, line, lineValue);
     }
 
+    /// <summary>The chat line for the macro switching on or off, with who switched it when that is known.</summary>
+    internal static string MacroSwitchLine(bool on, string source) =>
+        "[RynthAi] Macro " + (on ? "ON" : "OFF") + (string.IsNullOrEmpty(source) ? "." : " (" + source + ").");
+
     /// <summary>The tail of the "Macro stopped" line (internal for the host tests).</summary>
     internal static string DescribeMacroStop(string source, int healthPct, string healLine, int lineValue)
     {
