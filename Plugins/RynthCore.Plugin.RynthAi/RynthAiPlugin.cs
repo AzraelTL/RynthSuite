@@ -614,7 +614,7 @@ public sealed partial class RynthAiPlugin : RynthPluginBase
         _metaManager?.SetPlayerId(id);
         _autoVendor?.SetPlayerId(id);
         _autoTrade?.SetPlayerId(id);
-        if (Host.HasQueryHealth) Host.QueryHealth(id);
+        QueryOwnHealthOnce(id);
         Log($"RynthAi: player id 0x{id:X8} read late (it was 0 at login) - combat, looting and inventory now see it.");
     }
 
@@ -767,8 +767,8 @@ public sealed partial class RynthAiPlugin : RynthPluginBase
         }
 
         // Query own health to get the ratio → derive true MaxHealth immediately
-        if (_playerId != 0 && Host.HasQueryHealth)
-            Host.QueryHealth(_playerId);
+        if (_playerId != 0)
+            QueryOwnHealthOnce(_playerId);
 
         // Wire combat subsystems
         _vitals = new PlayerVitalsCache();
@@ -2650,6 +2650,23 @@ public sealed partial class RynthAiPlugin : RynthPluginBase
                 }
             }
         }
+    }
+
+    /// <summary>An id no object has. A health query for it makes the server drop its health target.</summary>
+    internal const uint NoHealthTargetId = 0xFFFFFFFF;
+
+    /// <summary>
+    /// Asks for the player's own health once (the ratio gives true MaxHealth), then asks for an id that
+    /// does not exist. The server keeps the last creature queried as the player's health target, and its
+    /// commands that act on "the selected object" read that target first: left on the player, an admin
+    /// /delete answered "Players cannot be deleted" for every object identified afterwards (2026-12-25).
+    /// The reply to the first query is sent before the second is handled, so the ratio still arrives.
+    /// </summary>
+    private void QueryOwnHealthOnce(uint playerId)
+    {
+        if (playerId == 0 || !Host.HasQueryHealth) return;
+        Host.QueryHealth(playerId);
+        Host.QueryHealth(NoHealthTargetId);
     }
 
     /// <summary>
