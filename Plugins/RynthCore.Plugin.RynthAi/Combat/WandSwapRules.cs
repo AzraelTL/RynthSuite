@@ -42,6 +42,7 @@ internal static class WandSwapRules
 
     /// <summary>CombatMode.Magic (the kind a caster puts the character in).</summary>
     private const int Magic = 8;
+    private const int Melee = 2, Missile = 4;
 
     /// <summary>
     /// True: combat's swap from <paramref name="inHand"/> to <paramref name="chosen"/> is the hands swap
@@ -51,6 +52,17 @@ internal static class WandSwapRules
     /// </summary>
     public static bool UseHandsSwap(bool fastWeaponSwap, bool allowWield, int inHand, int chosen, int inHandKind)
         => fastWeaponSwap && allowWield && inHand != 0 && chosen != 0 && inHand != chosen && inHandKind == Magic;
+
+    /// <summary>
+    /// True: a swap between two weapons of one kind (bow to bow, sword to sword) is the hands swap through
+    /// peace too (R-20261227-013656-063a). Fast Weapon Swap covered only swaps away from a caster, so
+    /// a bow for a bow was the client's own use of the new one, 1.3-2.1 s to the wield each time.
+    /// <paramref name="ammoChanges"/>: the new launcher takes other ammo; that swap has its own way through
+    /// peace (CombatManager.LauncherSwapThroughPeace).
+    /// </summary>
+    public static bool UseSameKindSwap(bool fastWeaponSwap, bool allowWield, int inHand, int chosen, int inHandKind, int chosenKind, bool ammoChanges)
+        => fastWeaponSwap && allowWield && inHand != 0 && chosen != 0 && inHand != chosen
+           && inHandKind == chosenKind && (chosenKind == Melee || (chosenKind == Missile && !ammoChanges));
 
     /// <summary>
     /// How long the first cast after a wield still waits (0 = cast now). Called only with the chosen

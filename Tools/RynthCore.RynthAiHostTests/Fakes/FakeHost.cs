@@ -154,6 +154,8 @@ internal static unsafe class FakeHost
     public static bool SetMotionCalls;
     /// <summary>Every SetMotion (motion, on), in order (opt-in with <see cref="SetMotionCalls"/>).</summary>
     public static readonly List<(uint Motion, bool On)> MotionCalls = new();
+    /// <summary>The movement keys held in the client, whoever holds them; a test adds the player's.</summary>
+    public static readonly HashSet<uint> MotionsHeld = new();
     /// <summary>Movement and cast calls in the order they reached the engine ("autorun on/off", "stop",
     /// "motion 0x.. on/off", "cast N").</summary>
     public static readonly List<string> Sent = new();
@@ -334,7 +336,7 @@ internal static unsafe class FakeHost
         Vitals = default; BaseVitals = default; WorldName = ""; AccountName = "";
         HeadingDeg = 0; Wcids.Clear(); Heights.Clear(); Options2 = null; Spellbook.Clear(); PlayerIdValue = 0;
         Logs.Clear(); Chat.Clear(); ChatTypes.Clear(); ChatCommands.Clear(); AfterCastSpell = null;
-        AutoRunCalls.Clear(); AutoRun = false; NoTurnOrAutoRun = false; Jumps = 0; TapJumpCalls = false; TapJumps = 0; TapJumpRefuse = false; Order.Clear(); Turns = 0; Casts.Clear(); CastRefused = false; CastsRefused = 0; StopCalls = false; Stops = 0; SetMotionCalls = false; MotionCalls.Clear(); AttackSendCalls = false; AttackCalls.Clear(); NativeAttackCalls = false; CancelAttackCalls = false; CancelAttacks = 0; Sent.Clear(); GiveCalls = false; Gives.Clear(); GiveLands = true; GiveHandler = null;
+        AutoRunCalls.Clear(); AutoRun = false; NoTurnOrAutoRun = false; Jumps = 0; TapJumpCalls = false; TapJumps = 0; TapJumpRefuse = false; Order.Clear(); Turns = 0; Casts.Clear(); CastRefused = false; CastsRefused = 0; StopCalls = false; Stops = 0; SetMotionCalls = false; MotionCalls.Clear(); MotionsHeld.Clear(); AttackSendCalls = false; AttackCalls.Clear(); NativeAttackCalls = false; CancelAttackCalls = false; CancelAttacks = 0; Sent.Clear(); GiveCalls = false; Gives.Clear(); GiveLands = true; GiveHandler = null;
         Uses.Clear(); IdRequests.Clear(); TargetCalls = false; HealthQueries.Clear(); IdTimes.Clear(); Moves.Clear(); Appraised.Clear(); WeaponCalls = false; ContentsCalls = false; CombatModeValue = 1;
         RequestIdAccepts = true; RefusedIdRequests = 0; UseObjectAccepts = true;
         VTankFlags = -1; VTankSeq = 0; LogCostMicros = 0;
@@ -951,7 +953,12 @@ internal static unsafe class FakeHost
     private static int MissileAttack(uint target, int height, float power) { AttackCalls.Add(("missile", target, height, power)); return 1; }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    private static int SetMotion(uint motion, int on) { MotionCalls.Add((motion, on != 0)); Sent.Add($"motion 0x{motion:X8} {(on != 0 ? "on" : "off")}"); return 1; }
+    private static int SetMotion(uint motion, int on)
+    {
+        MotionCalls.Add((motion, on != 0)); Sent.Add($"motion 0x{motion:X8} {(on != 0 ? "on" : "off")}");
+        if (on != 0) { MotionsHeld.Add(motion); return 1; }
+        return MotionsHeld.Remove(motion) ? 1 : 2;   // 2: nobody held it (the engine since 2026-12-25)
+    }
 
     // The fake character turns instantly.
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]

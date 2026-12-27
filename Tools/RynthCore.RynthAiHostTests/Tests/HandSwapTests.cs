@@ -120,6 +120,7 @@ internal static partial class HandSwapTests
         r.Add("wand to wand (hunt report 11-07): the next monster's caster goes in through peace, then Magic (no client use, no bare-hands stance)", WandToWandFromMagic);
         r.Add("wand to wand from peace (Peace Mode When Idle between targets): the old caster out, the new one in, then Magic; no peace request", WandToWandFromPeace);
         r.Add("wand to wand: the swap tracker records the swap (no swap straight back for the same fight)", WandToWandTracked);
+        r.Add("fast swap: a melee weapon for a melee weapon goes through peace, the shield stays on; for a two-hander the shield comes off first", MeleeToMelee);
         r.Add("WandSwapRules.UseHandsSwap: a swap away from a caster goes through peace, a caster wanted too", UseHandsSwapRules);
         r.Add("WandSwapRules.EquipCastHoldMs: the first cast waits for the stance after a wield, never past the old 3 s", EquipCastHoldRules);
         r.Add("equip gate: held while the stance settles, then the cast goes; one log line per wield", EquipGateHolds);
@@ -835,6 +836,48 @@ internal static partial class HandSwapTests
         finally { ActionPacer.Enabled = false; EquippedState.Clock = null; EquippedState.Invalidate(); }
     }
 
+    private static void MeleeToMelee()
+    {
+        foreach (var (twoHander, burst) in new[] { (false, false), (false, true), (true, false) })
+        {
+            try
+            {
+                var rig = new CombatRig(putCalls: burst);
+                FakeHost.Names[Shield] = "Kite Shield"; FakeHost.ItemTypes[Shield] = 0x2; FakeHost.Ints[(Shield, 9)] = Off; FakeHost.Ints[(Shield, 51)] = 4;
+                FakeHost.Ints[(Acid, 51)] = 1; FakeHost.Ints[(Frost, 51)] = twoHander ? 5 : 1;
+                if (twoHander) FakeHost.Ints[(Frost, 9)] = Two;
+                FakeHost.Equipped.Clear();
+                FakeHost.Equipped[Acid] = (uint)Melee; FakeHost.Equipped[Shield] = (uint)Off;
+                FakeHost.CombatModeValue = CombatMode.Melee;
+                EquippedState.Invalidate();
+                rig.C.CanCastOverride = _ => false;
+                rig.S.MonsterRules = new List<MonsterRule> { new() { Name = "Default", WeaponId = I(Frost) } };
+                rig.C.LastVitalCastAt = () => DateTime.MinValue;
+                rig.C.SwapBurstEnabled = () => burst;
+                rig.Fighting();
+                double ready = rig.Fight(3000);
+                if (twoHander)
+                {
+                    Check.True(ready > 0, "a two-hander: ready: " + Trail());
+                    Check.Eq(string.Join(",", FakeHost.Moves.Select(m => FakeHost.Names[m.Id])), "Kite Shield,Acid Hand Wraps", "the shield first, then the old weapon");
+                    Check.True(rig.Logged("off hand 0x80000604 'Kite Shield' -> pack"), "the shield's own step takes it off (it remembers the shield for later): " + Trail());
+                    continue;
+                }
+                Check.True(ready > 0 && ready <= 1000, $"ready {ready:0} ms in: " + Trail());
+                Check.False(FakeHost.Uses.Any(), "no use of the weapon");
+                Check.Eq(string.Join(",", FakeHost.CombatModeRequests), "1,2", "peace, then Melee");
+                if (burst) Check.True(FakeHost.Puts.Count == 1 && FakeHost.Puts[0].Id == Acid && FakeHost.Moves.Count == 0, "one frame: only the old weapon into the pack");
+                else Check.True(FakeHost.Moves.Count == 1 && FakeHost.Moves[0].Id == Acid, "only the old weapon into the pack");
+                Check.True(FakeHost.Wields.Count == 1 && FakeHost.Wields[0] == (Frost, (uint)Melee),
+                    "the shield is on already: no wield of it, the server refuses that: " + string.Join(", ", FakeHost.Wields.Select(w => $"{w.Id:X8}@{w.Mask:X}")));
+                Check.Eq(rig.C.SwapTracker.Next(I(Acid), I(Frost), RynthClock.Now, forKey: rig.Target.Id), WeaponSwapTracker.Step.Hold, "the swap is recorded: not straight back for the same fight");
+                Check.True(FakeHost.Equipped.ContainsKey(Shield) && FakeHost.Equipped.ContainsKey(Frost), "the shield stays on");
+                Check.Eq(rig.Gate.HeldBy, "", "the gate is free");
+            }
+            finally { ActionPacer.Enabled = false; EquippedState.Clock = null; EquippedState.Invalidate(); }
+        }
+    }
+
     private static void UseHandsSwapRules()
     {
         const int MagicKind = CombatMode.Magic, MeleeKind = CombatMode.Melee;
@@ -843,6 +886,14 @@ internal static partial class HandSwapTests
         Check.False(WandSwapRules.UseHandsSwap(true, false, 1, 2, MagicKind), "the swap tracker held it: no swap");
         Check.False(WandSwapRules.UseHandsSwap(true, true, 1, 1, MagicKind), "the wanted caster is in hand: no swap");
         Check.False(WandSwapRules.UseHandsSwap(true, true, 0, 2, 0), "nothing in hand: combat's own wield");
+        const int MissileKind = CombatMode.Missile;
+        Check.True(WandSwapRules.UseSameKindSwap(true, true, 1, 2, MissileKind, MissileKind, ammoChanges: false), "a bow for a bow, the same ammo");
+        Check.True(WandSwapRules.UseSameKindSwap(true, true, 1, 2, MeleeKind, MeleeKind, ammoChanges: false), "a sword for a sword");
+        Check.False(WandSwapRules.UseSameKindSwap(true, true, 1, 2, MissileKind, MissileKind, ammoChanges: true), "other ammo: the launcher swap's own way");
+        Check.False(WandSwapRules.UseSameKindSwap(true, true, 1, 2, MeleeKind, MissileKind, ammoChanges: false), "another kind: as before");
+        Check.False(WandSwapRules.UseSameKindSwap(false, true, 1, 2, MeleeKind, MeleeKind, ammoChanges: false), "Fast Weapon Swap off");
+        Check.False(WandSwapRules.UseSameKindSwap(true, false, 1, 2, MeleeKind, MeleeKind, ammoChanges: false), "the swap tracker held it");
+        Check.False(WandSwapRules.UseSameKindSwap(true, true, 0, 2, 0, MeleeKind, ammoChanges: false), "nothing in hand");
         Check.False(WandSwapRules.UseHandsSwap(true, true, 1, 2, MeleeKind), "a melee weapon in hand: combat's own swap, as before");
         Check.False(WandSwapRules.UseHandsSwap(true, true, 1, 0, MagicKind), "nothing chosen");
     }

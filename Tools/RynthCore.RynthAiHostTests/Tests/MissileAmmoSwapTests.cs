@@ -55,7 +55,9 @@ internal static class MissileAmmoSwapTests
         r.Add("missile ammo swap through peace (R-20261208-144857-31e2): bow -> crossbow in Missile mode: peace, arrows off, crossbow, quarrels, one Missile request", PeaceFirstSwap);
         r.Add("missile ammo swap through peace: infinite arrows -> infinite quarrels (typed and of no type) go through peace too", PeaceFirstInfinite);
         r.Add("missile ammo swap through peace: a sword in Melee mode -> crossbow goes through peace", PeaceFirstFromMelee);
-        r.Add("missile ammo swap through peace: bow -> bow with the same arrows on: no peace, the arrows stay (as before)", PeaceNotForSameAmmo);
+        r.Add("missile ammo swap through peace: bow -> bow with the same arrows on, Fast Weapon Swap off: no peace, the arrows stay (as before)", PeaceNotForSameAmmo);
+        r.Add("fast swap (R-20261227-013656-063a): bow -> bow with the same arrows on: through peace, the arrows stay", FastSameAmmo);
+        r.Add("fast swap: a bow the server refuses ends the swap at once, and the first bow goes back in the hand", FastSameAmmoRefused);
         r.Add("missile ammo swap through peace: thrown weapons, melee weapons and the wand: no peace step (as before)", PeaceNotForOtherSwaps);
         r.Add("missile ammo swap through peace: a peace request the engine turns away is not a try; one the server never answers is sent again, 3 tries, then the old way", PeaceRetries);
         r.Add("missile ammo swap through peace: a refused launcher wield and an unanswered ammo wield are retried in peace", PeaceWieldRetries);
@@ -813,7 +815,7 @@ internal static class MissileAmmoSwapTests
             Sim.Item(Bow2, "Yew Longbow", 0x100, MissileSlot, ammoType: 1);
             Wield(Bow, MissileSlot);
             Wield(Arrows, AmmoSlot);
-        }, new[] { Bow, Bow2 });
+        }, new[] { Bow, Bow2 }, fastSwap: false);
         sim.Sv.Shuffle = true;
         sim.Wants(Bow2);
 
@@ -825,6 +827,53 @@ internal static class MissileAmmoSwapTests
         Check.False(FakeHost.Logs.Any(l => l.Contains("goes through peace mode")), "no peace step logged");
         Check.True(FakeHost.Logs.Any(l => l.Contains("[EquipDiag] swap: ") && l.Contains("Yew Longbow")), "the swap as before");
         Check.Eq(sim.DryReady, 0, "no dry fire");
+    }
+
+    /// <summary>A bow in hand, its arrows on, another bow of the same ammo picked for the monster (Fast Weapon Swap on).</summary>
+    private static Sim SameAmmoBows()
+    {
+        var sim = new Sim(() =>
+        {
+            PlainArrowsAndQuarrels();
+            Sim.Item(Bow2, "Yew Longbow", 0x100, MissileSlot, ammoType: 1);
+            Wield(Bow, MissileSlot);
+            Wield(Arrows, AmmoSlot);
+        }, new[] { Bow, Bow2 });
+        sim.Sv.Shuffle = true;
+        sim.Wants(Bow2);
+        return sim;
+    }
+
+    // R-20261227-013656-063a: Fast Weapon Swap did nothing for a bow -> bow swap.
+    private static void FastSameAmmo()
+    {
+        using var sim = SameAmmoBows();
+        double start = sim.SimMs;
+        Check.True(sim.RunUntilShooting(3000), "shooting with the other bow:" + sim.Why());
+        double took = sim.SimMs - start;
+        Check.True(On(Bow2, MissileSlot) && On(Arrows, AmmoSlot), "the other bow in hand, the same arrows on");
+        Check.False(FakeHost.Uses.Any(), "no use of the bow (the client's own swap)");
+        Check.Eq(string.Join(",", FakeHost.CombatModeRequests), "1,4", "peace, then Missile");
+        Check.True(FakeHost.Moves.Count == 1 && FakeHost.Moves[0].Id == Bow, "only the old bow into the pack");
+        Check.Eq(sim.Sv.Refusals.Count, 0, "nothing refused: " + string.Join("; ", sim.Sv.Refusals));
+        Check.Eq(sim.DryReady, 0, "no dry fire");
+        Check.True(took <= 1200, $"shooting {took:0} ms after the swap began");
+        Check.Eq(sim.Gate.HeldBy, "", "the swap gate is free");
+    }
+
+    private static void FastSameAmmoRefused()
+    {
+        using var sim = SameAmmoBows();
+        Check.True(RunUntil(sim, () => FakeHost.Wields.Any(w => w.Id == Bow2), 2000), "the wield goes out:" + sim.Why());
+        FakeHost.Equipped.Remove(Bow2);
+        FakeHost.WeenieError(CombatManager.SkillTooLowErr, 0x00A0, Bow2);
+        double refusedAt = sim.SimMs;
+        sim.Tick();
+        Check.True(sim.C.SkillTooLowFor(I(Bow2)), "'skill too low' is noted, as after the client's own use:" + sim.Why());
+        Check.True(FakeHost.Logs.Any(l => l.Contains("the server refused") && l.Contains("Yew Longbow")), "the swap ends at the refusal");
+        Check.Eq(sim.Gate.HeldBy, "", "the swap gate is free");
+        Check.True(RunUntil(sim, () => On(Bow, MissileSlot), 4000), "the first bow goes back in the empty hand:" + sim.Why());
+        Check.True(sim.SimMs - refusedAt < 3500, $"{sim.SimMs - refusedAt:0} ms after the refusal");
     }
 
     private static void PeaceNotForOtherSwaps()

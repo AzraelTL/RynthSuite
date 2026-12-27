@@ -49,7 +49,7 @@ public sealed partial class RynthNavPlugin
         lock (_moveGate) { _desiredRun = 0; _turnState = 0; }
         if (_appliedTurn == -1) Host.SetMotion(MotionTurnLeft, false);
         else if (_appliedTurn == 1) Host.SetMotion(MotionTurnRight, false);
-        if (_appliedRun == 2) Host.StopMovement(MotionWalkBackward, HoldKeyRun);
+        if (_appliedRun == 2) Host.SetMotion(MotionWalkBackward, false);
         else if (_appliedRun == 1) Host.SetAutoRun(false);
         _appliedRun = 0; _appliedTurn = 0;
         AutoRun.Forget();

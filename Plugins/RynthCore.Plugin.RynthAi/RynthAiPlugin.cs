@@ -658,6 +658,7 @@ public sealed partial class RynthAiPlugin : RynthPluginBase
             // Jump waypoints go through the UB-style jumper (turn, charge, jump, then
             // it hands navigation back). Forward jump; shift = walking jump.
             Jump = (heading, shift, ms) => _jumper?.Start(shift ? "ws" : "w", heading, ms),
+            Hop = (ahead, ms) => _jumper?.Hop(ahead, ms) == true,
             FindObjectByName = name =>
             {
                 if (_objectCache == null || string.IsNullOrEmpty(name)) return 0;

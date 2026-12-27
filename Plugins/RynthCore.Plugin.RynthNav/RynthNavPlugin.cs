@@ -73,7 +73,6 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
     private const uint MotionWalkBackward = 0x45000006;
     private const uint MotionTurnLeft = 0x6500000E;
     private const uint MotionTurnRight = 0x6500000D;
-    private const int HoldKeyRun = 1;
 
     private readonly object _gate = new();     // guards _status / _lastPath
     private string _status = "idle";
@@ -621,7 +620,7 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
         {
             _wasGoto = false;
             Host.SetAutoRun(false);
-            Host.StopMovement(MotionWalkBackward, HoldKeyRun);
+            Host.SetMotion(MotionWalkBackward, false);
             Host.SetMotion(MotionTurnLeft, false);
             Host.SetMotion(MotionTurnRight, false);
             Host.StopCompletely();
@@ -634,7 +633,7 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
         if (halt)
         {
             Host.SetAutoRun(false);
-            Host.StopMovement(MotionWalkBackward, HoldKeyRun);
+            Host.SetMotion(MotionWalkBackward, false);
             Host.SetMotion(MotionTurnLeft, false);
             Host.SetMotion(MotionTurnRight, false);
             Host.StopCompletely();
@@ -645,16 +644,17 @@ public sealed partial class RynthNavPlugin : RynthPluginBase
         if (desiredRun != _appliedRun)
         {
             if (_appliedRun == 1) Host.SetAutoRun(false);
-            else if (_appliedRun == 2) Host.StopMovement(MotionWalkBackward, HoldKeyRun);
+            else if (_appliedRun == 2) Host.SetMotion(MotionWalkBackward, false);
             if (desiredRun == 1) Host.SetAutoRun(true);
-            else if (desiredRun == 2) Host.DoMovement(MotionWalkBackward, 1.0f, HoldKeyRun);
+            else if (desiredRun == 2) Host.SetMotion(MotionWalkBackward, true);
             _appliedRun = desiredRun;
             _moveHeartbeat = 0;
         }
         else if (desiredRun != 0 && (++_moveHeartbeat % 15) == 0)
         {
+            // Walking back is a held key, like the turns: pressed once. (It was DoMovement until 2026-12-25,
+            // a message that only asks the server to move the character; ACE has no handler, so nothing moved.)
             if (desiredRun == 1) Host.SetAutoRun(true);
-            else if (desiredRun == 2) Host.DoMovement(MotionWalkBackward, 1.0f, HoldKeyRun);
         }
 
         if (turnState != _appliedTurn)
