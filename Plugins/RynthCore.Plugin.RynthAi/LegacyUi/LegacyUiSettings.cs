@@ -681,7 +681,8 @@ public sealed class LegacyUiSettings
     /// mode (2026-10-22, HandSwapSequence): with the server quiet, peace, the moves out of the hands and
     /// the wields go in one frame (the burst: the wand in hand 0.1-0.26 s after the swap begins on
     /// Drakkon); else each step the moment the server answers the last (about 1 s). Before: 4-7 s.
-    /// Also combat's own equip when a monster comes with the wand in hand (2026-10-23).
+    /// Also combat's own equip when a monster comes with the wand in hand (2026-10-23), and a weapon for
+    /// another of its kind: bow to bow with the same ammo, melee to melee (R-20261227-013656-063a).
     /// On by default since 2026-10-23, saved under a new name: the opt-in build saved "FastWeaponSwap":
     /// false into every profile it touched, and that no longer loads. Off: the swap as before (*.LegacySwap.cs).
     /// </summary>

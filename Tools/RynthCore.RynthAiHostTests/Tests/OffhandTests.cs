@@ -169,6 +169,7 @@ internal static class OffhandTests
             FakeHost.WeenieErrorCalls = weenieErrors;
             FakeHost.WieldCalls = wieldCalls;
             FakeHost.CombatModeValue = CombatMode.Melee;
+            S.FastWeaponSwap = false;                 // the client's own use, one step at a time (the fast way: HandSwapTests.MeleeToMelee)
             Item(Sword, "Long Sword", 0x1, MeleeSlot, combatUse: 1);
             Item(Dagger, "Dagger", 0x1, MeleeSlot, combatUse: 1);
             Item(Great, "Greatsword", 0x1, TwoHandedSlot, combatUse: 5);

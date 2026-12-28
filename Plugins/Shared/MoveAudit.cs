@@ -71,18 +71,28 @@ internal static class MoveAudit
     {
         if (HeldForAction(host, who, "StopCompletely()", isStop: true, deferAs: PendingStop.Complete())) return false;
         Note(host, who, "StopCompletely", "", collapseByKindOnly: false);
-        lock (Gate) { _autoRunOn = false; _motionsOn.Clear(); ClearPendingLocked(); _movementSends++; }   // clears everything AC has on
+        lock (Gate) { _autoRunOn = false; _motionsOn.Clear(); _letGoAsked.Clear(); ClearPendingLocked(); _movementSends++; }   // clears everything AC has on
         Changed("StopCompletely()");
         return host.StopCompletely();
     }
 
     public static bool SetMotionBy(this RynthCoreHost host, string who, uint motion, bool on)
     {
+        // An off for a motion RynthAi has already switched off (2026-12-25). Nav and combat ask for these
+        // many times a second, and each counted as a movement change that casts waited for. But someone
+        // else may hold that turn (the player's key, another plugin), and the server doesn't finish a
+        // cast while a turn is held, so it is still let go: LetGoOfOthers.
+        if (!on && !IsExemptFromActionHold(who) && who != "UI")
+        {
+            bool knownOff;
+            lock (Gate) { knownOff = _motionsKnownOff.Contains(motion); if (knownOff) _letGoAsked[motion] = who; }
+            if (knownOff) { LetGoOfOthers(host); return true; }
+        }
         if (on && HeldForUse(host, who, $"SetMotion(0x{motion:X8}, True)")) return false;
         if (HeldForAction(host, who, $"SetMotion(0x{motion:X8}, {(on ? "True" : "False")})", isStop: !on, motion, on ? null : PendingStop.MotionOff(motion))) return false;
         if (on) FlushPendingStops(host, "before a start");
         Note(host, who, "SetMotion", $"0x{motion:X8}, {(on ? "True" : "False")}", collapseByKindOnly: false);
-        lock (Gate) { if (on) { _motionsOn.Add(motion); _lastStartMs = NowMs(); } else { _motionsOn.Remove(motion); _pendingMotionOff.Remove(motion); } _movementSends++; }
+        lock (Gate) { if (on) { _motionsOn.Add(motion); _motionsKnownOff.Remove(motion); _letGoAsked.Remove(motion); _lastStartMs = NowMs(); } else { _motionsOn.Remove(motion); _motionsKnownOff.Add(motion); _letGoSentMs[motion] = NowMs(); _pendingMotionOff.Remove(motion); } _movementSends++; }
         Changed($"SetMotion(0x{motion:X8}, {(on ? "True" : "False")})");
         return host.SetMotion(motion, on);
     }
@@ -93,7 +103,7 @@ internal static class MoveAudit
         if (HeldForAction(host, who, $"DoMovement(0x{motion:X8})", isStop: false)) return false;
         FlushPendingStops(host, "before a start");
         Note(host, who, "DoMovement", $"0x{motion:X8}, {speed:0.##}, {holdKey}", collapseByKindOnly: false);
-        lock (Gate) { _motionsOn.Add(motion); _lastStartMs = NowMs(); _movementSends++; }
+        lock (Gate) { _motionsOn.Add(motion); _motionsKnownOff.Remove(motion); _lastStartMs = NowMs(); _movementSends++; }
         Changed($"DoMovement(0x{motion:X8})");
         return host.DoMovement(motion, speed, holdKey);
     }
@@ -124,6 +134,57 @@ internal static class MoveAudit
     /// RynthAi sending a stop, so an old "on" must not hold casts back forever.</summary>
     internal const long OwnMovementFreshMs = 3000;
     private static readonly System.Collections.Generic.HashSet<uint> _motionsOn = new();
+    /// <summary>Motions whose off went out and that nothing of ours switched on since. Empty after a
+    /// load, so the first off of each always goes: a copy of the plugin before this one may have left it on.</summary>
+    private static readonly System.Collections.Generic.HashSet<uint> _motionsKnownOff = new();
+    /// <summary>Asks to switch off a motion that is already off on our side (motion, last caller): sent by LetGoOfOthers.</summary>
+    private static readonly System.Collections.Generic.Dictionary<uint, string> _letGoAsked = new();
+    private static readonly System.Collections.Generic.Dictionary<uint, long> _letGoSentMs = new();
+    private const long LetGoEveryMs = 1000;
+
+    /// <summary>
+    /// Lets go of a turn someone else holds, when nav or combat asked for that motion off: at most once a
+    /// second per motion, and not while the server is still answering an action. The engine does nothing
+    /// when nobody holds it and says so (2); only a real release counts as movement and is waited for.
+    /// </summary>
+    private static void LetGoOfOthers(RynthCoreHost host)
+    {
+        lock (Gate) { if (_letGoAsked.Count == 0) return; }
+        if (ActionPacer.Enabled && ActionPacer.Current(host) != null) return;
+        long now = NowMs();
+        var due = new System.Collections.Generic.List<(uint motion, string who)>();
+        lock (Gate)
+        {
+            foreach (var ask in _letGoAsked)
+                if (!_letGoSentMs.TryGetValue(ask.Key, out long sent) || now - sent >= LetGoEveryMs) due.Add((ask.Key, ask.Value));
+            foreach (var d in due) { _letGoAsked.Remove(d.motion); _letGoSentMs[d.motion] = now; }
+        }
+        foreach (var (motion, who) in due)
+        {
+            if (TryReleaseMotion(host, motion) != 1) continue;
+            lock (Gate) _movementSends++;
+            Changed($"SetMotion(0x{motion:X8}, False)");
+            if (!Enabled) continue;
+            try { host.Log($"[Move] {PluginName}/{who} let go of 0x{motion:X8}, held by the player or another plugin"); }
+            catch { }
+        }
+    }
+
+    // ReleaseMotion came without a new API number, so a player can have this plugin on an older core,
+    // whose shared SDK has no such method. There the release is skipped, as before it existed.
+    private static bool _noReleaseMotion;
+
+    internal static int TryReleaseMotion(RynthCoreHost host, uint motion)
+    {
+        if (_noReleaseMotion) return 0;
+        try { return ReleaseMotionNow(host, motion); }
+        catch (System.MissingMethodException) { _noReleaseMotion = true; return 0; }
+    }
+
+    // Kept apart and never inlined: a missing method throws when the method naming it is compiled.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static int ReleaseMotionNow(RynthCoreHost host, uint motion) => host.ReleaseMotion(motion);
+
     private static readonly System.Collections.Generic.HashSet<string> _actionHoldLogged = new();
     private static long _actionHoldLoggedFor = long.MinValue;
     private static readonly System.Collections.Generic.HashSet<string> _handHoldLogged = new();
@@ -258,6 +319,7 @@ internal static class MoveAudit
     /// </summary>
     internal static bool FlushPendingStops(RynthCoreHost host, string why, bool force = false)
     {
+        if (!force) LetGoOfOthers(host);   // not in a cast's own frame: a real release must settle first
         lock (Gate) { if (!HasPendingLocked()) return false; }
         if (!force && ActionPacer.Current(host) != null) return false;
 
@@ -307,7 +369,7 @@ internal static class MoveAudit
                 {
                     if (!host.HasSetMotion) break;
                     host.SetMotion(m.Key, false);
-                    lock (Gate) { _motionsOn.Remove(m.Key); _deferredStopsSent++; _movementSends++; }
+                    lock (Gate) { _motionsOn.Remove(m.Key); _motionsKnownOff.Add(m.Key); _deferredStopsSent++; _movementSends++; }
                     sent.Add($"SetMotion(0x{m.Key:X8}, False) for {m.Value}");
                 }
                 foreach (var s in stopMovement)
@@ -431,6 +493,9 @@ internal static class MoveAudit
             _heldLoggedAt = 0;
             _autoRunOn = false;
             _motionsOn.Clear();
+            _motionsKnownOff.Clear();
+            _letGoAsked.Clear();
+            _letGoSentMs.Clear();
             _lastStartMs = long.MinValue / 2;
             _actionHoldLogged.Clear();
             _actionHoldLoggedFor = long.MinValue;

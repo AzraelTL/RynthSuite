@@ -407,11 +407,12 @@ internal static class NavEngineTests
         }
         Check.Eq(nav.Idx, 1, "moved on");
 
-        FakeHost.Reset(); At(9.6, 0);
+        FakeHost.Reset(); FakeHost.TapJumpCalls = true; At(9.6, 0);
         var plain = Pt(10, 0, T.Jump); plain.JumpMs = 500;
         var bare = new Nav(Route(RT.Circular, plain, Pt(30, 0)));
         bare.Tick();
-        Check.Eq(FakeHost.Jumps, 1, "without the plugin's jump, the engine jump is used");
+        Check.Eq(FakeHost.TapJumps, 1, "without the plugin's jump, the keyboard jump is used");
+        Check.Eq(FakeHost.Jumps, 0, "never JumpNonAutonomous (ACE ignores it)");
     }
 
     // ── Recalls ───────────────────────────────────────────────────────────────
@@ -1448,11 +1449,11 @@ internal static class NavEngineTests
 
     private static void RejoinAhead()
     {
-        FakeHost.Reset(); At(10.5, 2);
+        FakeHost.Reset(); FakeHost.TapJumpCalls = true; At(10.5, 2);
         var p = new FakePlanner { GivePlan = true };
         var nav = new Nav(Line(RT.Circular, 16, 3), idx: 1, planner: p);   // points every 3 yd
         StuckUntilDetour(nav);
-        Check.Eq(FakeHost.Jumps, 1, "first stuck: the jump rung");
+        Check.Eq(FakeHost.TapJumps, 1, "first stuck: the jump rung");
         Check.Eq(p.PlanTargets.Count, 1, "second stuck: a detour is planned");
         Check.Eq(IndexOf(nav, p.PlanTargets.FirstOrDefault()), 3, "rejoins at [3], the nearest point ahead (passing [2])");
         Check.True(nav.Recovery.Contains("-> [3]"), $"the detour heads for [3] ({nav.Recovery})");
@@ -1511,7 +1512,7 @@ internal static class NavEngineTests
 
     private static void AreaHold()
     {
-        FakeHost.Reset(); At(30, 0);
+        FakeHost.Reset(); FakeHost.TapJumpCalls = true; At(30, 0);
         var p = new FakePlanner { Area = NavAreaCheck.Mismatch };
         var nav = new Nav(Route(RT.Circular, Pt(0, 0), Pt(50, 0)), idx: 1, planner: p);
         nav.Tick();
@@ -1527,7 +1528,7 @@ internal static class NavEngineTests
         // 1 for the waypoint, 1 for the one look along the route for a waypoint here (not repeated), 4 rechecks.
         Check.True(p.AreaCalls >= 5 && p.AreaCalls <= 6, $"asked again every 3 s while held ({p.AreaCalls} calls in 12 s)");
         Check.Eq(p.PlanTargets.Count, 0, "no detour is tried");
-        Check.Eq(FakeHost.Jumps, 0, "no escape jumps");
+        Check.Eq(FakeHost.TapJumps, 0, "no escape jumps");
         Check.Eq(nav.Idx, 1, "the waypoint is kept");
     }
 
@@ -1580,7 +1581,7 @@ internal static class NavEngineTests
 
     private static void AreaGraceWalk()
     {
-        FakeHost.Reset(); At(0.5, 0);
+        FakeHost.Reset(); FakeHost.TapJumpCalls = true; At(0.5, 0);
         var p = new FakePlanner { Area = NavAreaCheck.Mismatch };
         var nav = new Nav(Route(RT.Circular, Pt(-20, 0), Pt(0, 0), Pt(900, 0)), idx: 2, planner: p);
         nav.Tick();
@@ -1588,7 +1589,7 @@ internal static class NavEngineTests
         Check.True(nav.S.NavStatusLine.Contains("walking on through"), "status says so");
         Check.Eq(FakeHost.Chat.Count(c => c.Contains("different area")), 0, "no chat line yet");
         nav.Run(5.8);
-        Check.Eq(FakeHost.Jumps, 0, "the stuck watchdog does not jump during the hold");
+        Check.Eq(FakeHost.TapJumps, 0, "the stuck watchdog does not jump during the hold");
         nav.Run(0.4);
         Check.False(FakeHost.AutoRun, "after 6 s: holds");
         Check.Eq(FakeHost.Chat.Count(c => c.Contains("different area")), 1, "and says so once");

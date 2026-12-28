@@ -73,6 +73,8 @@ internal static class ActionPacingTests
         r.Add("pacing: the stall onset replayed - the idle peace swap waits for the corpse use's answer, then goes; no swap to the mode you're in", OnsetModeChangeHeld);
         r.Add("pacing: moves and turns wait while the server answers; a stop with nothing of ours moving waits too, is never dropped; a real stop and the cast nudge go through", MovesHeld);
         r.Add("pacing (stop burst, flight 63260): a held stop goes out once the server answers, before the next start", HeldStopSentAfterAnswer);
+        r.Add("pacing: a turn-off for a turn that is already off goes out once a second at most, and isn't waited for", NeedlessTurnOffsDropped);
+        r.Add("pacing: a turn the player or another plugin holds is still let go, and a cast waits for that to settle", OthersHeldTurnLetGo);
         r.Add("pacing (stop burst): no cast goes out while a stop is held - the stop is sent first", CastWaitsForHeldStop);
         r.Add("pacing (stop burst): a stop for our own autorun goes through however long ago it was turned on", OldAutorunStopGoesThrough);
         r.Add("pacing: no answer - each kind's time limit lets the next action go, logged, and nothing is force-cleared", TimeLimits);
@@ -351,6 +353,71 @@ internal static class ActionPacingTests
         FakeHost.Sent.Clear();
         Check.True(host.SetAutoRunBy("Nav", true), "nav runs again");
         Check.True(FakeHost.Sent.SequenceEqual(new[] { "stop", "autorun on" }), $"the held stop, then the start ({string.Join(", ", FakeHost.Sent)})");
+    });
+
+    /// <summary>2026-12-25: 15,336 turn-offs in a week's logs with no turn on; each can send the server a
+    /// movement message, and buffs waited for them to settle.</summary>
+    private static void NeedlessTurnOffsDropped() => Paced(() =>
+    {
+        World();
+        FakeHost.SetMotionCalls = true;
+        var host = FakeHost.Create(Player);
+        Check.True(host.SetMotionBy("Nav", 0x6500000D, false), "the first off after a load goes out: it may have been left on");
+        Check.Eq(FakeHost.MotionCalls.Count, 1, "sent");
+        _t += MoveAudit.MoveSettleMaxMs;
+        long sends = MoveAudit.MovementSends;
+        for (int i = 0; i < 90; i++) { Check.True(host.SetMotionBy(i % 2 == 0 ? "Nav" : "Combat", 0x6500000D, false), "off again"); _t += 33; }
+        Check.Eq(FakeHost.MotionCalls.Count, 4, "3 s of asking every tick, from nav and combat: one check a second");
+        FakeHost.MotionCalls.RemoveRange(1, 3);
+        Check.Eq(MoveAudit.MovementSends, sends, "not counted as movement");
+        Check.False(MoveAudit.SettleHolds(host, out _), "and a buff doesn't wait for them");
+
+        Check.True(host.SetMotionBy("Meta", 0x6500000D, true), "a turn on");
+        Check.True(host.SetMotionBy("Nav", 0x6500000D, false), "its off");
+        Check.Eq(FakeHost.MotionCalls.Count, 3, "both sent");
+        Check.True(MoveAudit.SettleHolds(host, out _), "a real change: the settle wait applies");
+        host.SetMotionBy("Command", 0x6500000D, false);
+        host.SetMotionBy("MacroStop", 0x6500000D, false);
+        Check.Eq(FakeHost.MotionCalls.Count, 5, "a typed stop and a macro stop are always sent");
+
+        host.UseFor(Corpse, "Loot", "open the claimed corpse");
+        Check.True(host.SetMotionBy("Nav", 0x6500000D, false), "already off during a use: nothing to hold");
+        Check.False(MoveAudit.HasPendingStop, "no stop is kept for later");
+    });
+
+    /// <summary>The server doesn't finish a cast while the client holds a turn, whoever holds it.</summary>
+    private static void OthersHeldTurnLetGo() => Paced(() =>
+    {
+        const uint Right = 0x6500000D;
+        World();
+        FakeHost.SetMotionCalls = true;
+        var host = FakeHost.Create(Player);
+        host.SetMotionBy("Combat", Right, false);
+        _t += 200;
+        FakeHost.MotionsHeld.Add(Right);                       // the player presses the turn key
+        host.SetMotionBy("Combat", Right, false);              // a target switch
+        Check.True(FakeHost.MotionsHeld.Contains(Right), "within a second of the last one: not yet");
+        _t += 900;
+        long sends = MoveAudit.MovementSends;
+        MoveAudit.FlushPendingStops(host, "tick");
+        Check.False(FakeHost.MotionsHeld.Contains(Right), "asked once: let go on a later tick");
+        Check.Eq(MoveAudit.MovementSends, sends + 1, "a real movement change");
+        Check.True(MoveAudit.SettleHolds(host, out _), "a cast waits for it to settle");
+        Check.True(Logged("let go of 0x6500000D"), "logged");
+
+        _t += 2000;
+        FakeHost.MotionsHeld.Add(Right);
+        int calls = FakeHost.MotionCalls.Count;
+        MoveAudit.FlushPendingStops(host, "tick");
+        Check.Eq(FakeHost.MotionCalls.Count, calls, "nobody asked for it since: the player's turn is left alone");
+
+        host.UseFor(Corpse, "Loot", "open the claimed corpse");
+        host.SetMotionBy("Nav", Right, false);
+        MoveAudit.FlushPendingStops(host, "tick");
+        MoveAudit.FlushPendingStops(host, "before a cast", force: true);
+        Check.Eq(FakeHost.MotionCalls.Count, calls, "not while the server is answering a use, nor in a cast's own frame");
+        host.SetMotionBy("Meta", Right, true);
+        Check.True(FakeHost.MotionsHeld.Contains(Right), "still held");
     });
 
     private static void CastWaitsForHeldStop() => Paced(() =>

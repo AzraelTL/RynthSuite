@@ -26,6 +26,8 @@ internal static class AnimStuckNavTests
     {
         r.Add("anim stuck nav (R-20261211-215549-ea15): standing still with the animation stuck, no jump, no escape, no stuck count; one line says why", NavWaits);
         r.Add("anim stuck nav (R-20261211-215549-ea15): standing still without the stuck animation, the jump and escapes run as before", NavStuckAsBefore);
+        r.Add("nav stuck: the jump leaves the ground, without pausing nav, and the next step follows if still stuck", StuckJumpIsReal);
+        r.Add("nav stuck: with a portal straight ahead the jump goes straight up", StuckJumpKeepsOffPortals);
         r.Add("anim stuck nav (R-20261211-215549-ea15): the hunt records no snag and leaves nothing out while the animation reads stuck", HuntNoSnag);
         r.Add("anim stuck: reads stuck after 3 s busy with nothing of ours in flight, not before, not with a use or cast open", ReadsStuck);
         r.Add("anim stuck (R-20261217-232733-5ad9): once stuck, the reading holds with ours in flight and drops only when the queue clears", ReadingHolds);
@@ -78,6 +80,42 @@ internal static class AnimStuckNavTests
         Check.True(lines.Any(l => l.Contains("escape burst")), "then the escapes");
         Check.Eq(FakeHost.Logs.Count(l => l.Contains("waiting on the animation")), 0, "no animation line");
     }
+
+    /// <summary>2026-12-25: the stuck jump used a call that never leaves the ground.</summary>
+    private static void StuckJumpIsReal()
+    {
+        FakeHost.Reset();
+        FakeHost.TapJumpCalls = true;
+        At(0, 0);
+        var e = Engine(false, Walk(false, 30), out var s);
+        var jumper = new Jumper(FakeHost.Create(), s, static _ => { });
+        e.Hop = (ahead, ms) => { Hops.Add((ahead, ms)); return jumper.Hop(ahead, ms); };
+        Hops.Clear();
+        bool navOn = true;
+        for (int i = 0; i < 160; i++) { _now += 100; e.Tick(); jumper.Tick(); navOn &= s.EnableNavigation; }
+        Check.Eq(FakeHost.Jumps, 0, "the call the server ignores is gone");
+        Check.True(Hops.Count >= 1 && Hops[0] == (true, 500), "a jump ahead, 500 ms: " + string.Join(", ", Hops));
+        Check.Eq(FakeHost.TapJumps, 1, "it reached the client");
+        Check.True(navOn, "nav isn't paused for it");
+        Check.True(FakeHost.Logs.Any(l => l.StartsWith("Nav: stuck x2", StringComparison.Ordinal)), "still stuck: on to the next step");
+    }
+
+    private static void StuckJumpKeepsOffPortals()
+    {
+        FakeHost.Reset();
+        At(0, 0);
+        var e = Engine(false, Walk(false, 30), out _);
+        Hops.Clear();
+        e.Hop = (ahead, ms) => { Hops.Add((ahead, ms)); return true; };
+        var me = FakeHost.PlayerPose;
+        double x = ((me.Cell >> 24) & 0xFF) * 192.0 + me.X, y = ((me.Cell >> 16) & 0xFF) * 192.0 + me.Y;
+        var portals = new[] { (x, y + 3.0, (double)me.Z) };   // the waypoint is due north
+        e.EscapePortals = () => portals;
+        for (int i = 0; i < 60; i++) { _now += 100; e.Tick(); }
+        Check.True(Hops.Count >= 1 && !Hops[0].Ahead, "a portal ahead: straight up, not into it: " + string.Join(", ", Hops));
+    }
+
+    private static readonly System.Collections.Generic.List<(bool Ahead, int Ms)> Hops = new();
 
     private static void HuntNoSnag()
     {

@@ -412,7 +412,7 @@ internal sealed partial class NavigationEngine
         if (_flStucks >= 2)
         {
             if (Jump != null && TryGetQuaternionHeading(out float h)) Jump(h, false, 300);
-            else _host.JumpNonAutonomous(0.3f);
+            else if (_host.HasTapJump) _host.TapJump();
         }
     }
 

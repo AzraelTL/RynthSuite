@@ -2743,6 +2743,23 @@ internal sealed partial class NavigationEngine
     /// <summary>Performs a Jump waypoint: face heading, jump with power ms (set by the plugin).</summary>
     public Action<float, bool, int>? Jump;
 
+    /// <summary>The stuck jump: ahead (true) or straight up, with power ms, nav not paused (set by the plugin).</summary>
+    public Func<bool, int, bool>? Hop;
+    private const int StuckJumpMs = 500;
+
+    /// <summary>
+    /// Jumps to get loose: ahead, or straight up where ahead runs at a portal (it fires on touch) or
+    /// the heading can't be read. It was JumpNonAutonomous until 2026-12-25, which never left the
+    /// ground: that only asks the server to jump the character, and ACE has no handler for it.
+    /// </summary>
+    private void StuckJump(bool ahead)
+    {
+        double offset = 0.0;
+        if (ahead) ahead = TryGetQuaternionHeading(out float deg) && PortalSafeEscapeOffset(deg, ref offset, out _) && offset == 0.0;
+        if (Hop != null) Hop(ahead, StuckJumpMs);
+        else if (_host.HasTapJump) _host.TapJump();
+    }
+
     private void FireJump(NavPoint pt, int idx)
     {
         StopMovement();
@@ -2750,7 +2767,7 @@ internal sealed partial class NavigationEngine
         int ms = (int)Math.Clamp(Math.Round(pt.JumpMs), 0, 1000);
         _host.Log($"Nav: jump at [{idx}] heading={heading:F0} hold={ms}ms shift={pt.JumpShift}");
         if (Jump != null) Jump(heading, pt.JumpShift, ms);
-        else _host.JumpNonAutonomous(ms / 1000f);
+        else if (_host.HasTapJump) _host.TapJump();
     }
 
     /// <summary>
@@ -3049,7 +3066,7 @@ internal sealed partial class NavigationEngine
             _recoveryKind  = RecoveryKind.Jump;
             _recoveryUntil = Now + (long)RecoveryMs;
             _inRecovery    = true;
-            _host.JumpNonAutonomous(0.5f);
+            StuckJump(ahead: true);
             return;
         }
 
@@ -3071,7 +3088,7 @@ internal sealed partial class NavigationEngine
             _recoveryKind  = RecoveryKind.Jump;
             _recoveryUntil = Now + (long)RecoveryMs;
             _inRecovery    = true;
-            _host.JumpNonAutonomous(0.5f);
+            StuckJump(ahead: false);
             return;
         }
         if (portalNote != null) _host.Log($"Nav: stuck x{_stuckCount} — {portalNote} | {where}");
@@ -3895,7 +3912,7 @@ internal sealed partial class NavigationEngine
 
     private void ClearTurnMotions()
     {
-        // Mode-0/legacy motion keys are local cmdinterp toggles — cheap, always clear.
+        // Asking every tick is cheap: MoveAudit passes on a turn that is already off once a second at most.
         _host.SetMotionBy("Nav", MotionTurnRight, false);
         _host.SetMotionBy("Nav", MotionTurnLeft,  false);
 

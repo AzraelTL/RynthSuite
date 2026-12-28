@@ -22,6 +22,9 @@ namespace RynthCore.Plugin.RynthAi;
 /// Caster to caster (2026-11-11, WandSwapRules): a fight that wants another caster than the one in hand
 /// swaps the same way (peace, the old caster out, the new one into the Held slot, then Magic) instead of
 /// the client's own use, which went Magic, peace, bare hands, peace, Magic.
+///
+/// A melee weapon for a melee weapon and a launcher for a launcher with the same ammo (R-20261227-013656-063a,
+/// WandSwapRules.UseSameKindSwap): the same way.
 /// </summary>
 public partial class CombatManager
 {
@@ -42,6 +45,10 @@ public partial class CombatManager
     // started from, so the swap tracker records the swap (its no-flip-flop and window cap) as it
     // does for the client's own use. 0 for every other hands swap (as before).
     private int _handsSwapFrom;
+
+    // A weapon for one of its kind (WandSwapRules.UseSameKindSwap): only the main hand changes. The off hand
+    // stays on, and its own step (OffhandFollowUp) sees to it afterwards, as after the client's own use.
+    private bool _handsSwapMainOnly;
 
     // The first cast after a wield waits for the stance (WandSwapRules.EquipCastHoldMs).
     private bool _equipGateHeld;            // AttackWithMagic held its cast for it this tick
@@ -114,27 +121,83 @@ public partial class CombatManager
             if (prep == AmmoPrep.Busy) return true;
             if (prep == AmmoPrep.Blocked) return false;
         }
+        bool mainOnly = desiredMode != CombatMode.Magic && WeaponKind(InHandWeaponId()) == desiredMode;
+        List<(int Id, int Slot)>? mainWants = mainOnly ? MainOnlyWants(mainId) : null;
+        if (mainOnly && mainWants == null) return false;   // a shield has to come off for it: that step remembers it
         if (_weaponSwapGate != null && !_weaponSwapGate.TryBeginSwap("combat-hands-swap")) return true;
 
         // A caster goes in alone: a Held-slot caster needs both hands empty (the off hand comes off too).
-        var wants = desiredMode == CombatMode.Magic
+        var wants = mainWants != null ? mainWants : desiredMode == CombatMode.Magic
             ? new List<(int Id, int Slot)> { (mainId, HandSwapSequence.HeldSlot) }
             : FightWants(target, rule, mainId);
         StartHandsSwapForFight(now, wants, desiredMode, target);
+        _handsSwapMainOnly = mainOnly;
         RearmSwapAdvance(now);
         return true;
+    }
+
+    /// <summary>
+    /// <paramref name="mainId"/> in the main hand and the off hand as it is; null when what the off hand holds
+    /// can't stay beside it (a shield, and a two-hander or launcher wanted).
+    /// </summary>
+    private List<(int Id, int Slot)>? MainOnlyWants(int mainId)
+    {
+        var wants = new List<(int Id, int Slot)> { (mainId, MainSlotFor(mainId)) };
+        int off = OffhandInSlot(fresh: true);
+        if (off == 0) return wants;
+        if (off == mainId || _worldFilter[off] is not WorldObject offWo
+            || !OffhandRules.OffhandAllowed(MainKindOf(_worldFilter[mainId]), IsShieldItem(offWo)))
+            return null;
+        wants.Add((off, HandSwapSequence.ShieldSlot));
+        return wants;
+    }
+
+    /// <summary>
+    /// A same-kind swap's wield the server refused, or answered 'too busy': the swap tracker hears of it (tries,
+    /// rests, 'skill too low') and the swap ends, so combat puts a weapon back in the empty hand at once.
+    /// One it never answers ends too, and that weapon goes the client's own way for a while.
+    /// </summary>
+    private bool SameKindSwapRefused(DateTime now)
+    {
+        if (!_handsSwapForFight || !_handsSwapMainOnly || _rearmWants.Count == 0) return false;
+        int main = _rearmWants[0].Id;
+        if (SwapTracker.PendingId != main || EquippedState.IsWielded(_host, main) == true) return false;
+        FoldServerAnswer(SwapTracker, now);
+        if (SwapTracker.PendingId == main)
+        {
+            // No answer for as long as the tracker gives a wield: not another 4 s with an empty hand.
+            if (!_rearmSwap.InFlight || (now - _lastEquipTime).TotalMilliseconds < SwapTracker.EffectiveResolveMs) return false;
+            FinishRearmSwap(now, done: false, why: $"0x{(uint)main:X8} '{WeaponName(main)}' wasn't answered");
+            NoteFightSwapFailed(now);
+            return true;
+        }
+        FinishRearmSwap(now, done: false, why: $"the server refused 0x{(uint)main:X8} '{WeaponName(main)}'");
+        return true;
+    }
+
+    /// <summary>A bow for a bow, a sword for a sword: the hands swap through peace (WandSwapRules.UseSameKindSwap).</summary>
+    private bool SameKindHandsSwap(bool allowWield, int inHand, int chosen, int desiredMode)
+        => _host.HasWieldItem && WandSwapRules.UseSameKindSwap(_settings.FastWeaponSwap, allowWield, inHand, chosen, WeaponKind(inHand), desiredMode,
+                                         ammoChanges: desiredMode == CombatMode.Missile && !AmmoStaysFor(chosen));
+
+    /// <summary>The ammo on is ammo <paramref name="launcherId"/> takes too: it stays on. False for a thrown weapon or no ammo on.</summary>
+    private bool AmmoStaysFor(int launcherId)
+    {
+        int lt = LauncherTypeOf(_worldFilter[launcherId]);
+        return lt != 0 && PackAmmo().FirstOrDefault(a => a.Wielded) is { } on && MissileAmmo.Fits(lt, on.AmmoType);
     }
 
     private void StartHandsSwapForFight(DateTime now, List<(int Id, int Slot)> wants, int desiredMode, WorldObject target)
     {
         int mode = CurrentCombatMode;
         _rearmWants = wants;
-        // A caster for a caster: record where it came from (the swap tracker). The wield step reads the
-        // hands after the old one went into the pack, so it would see empty hands.
+        // A weapon for another of its kind: record where it came from (the swap tracker). The wield step
+        // reads the hands after the old one went into the pack, so it would see empty hands.
         int from = InHandWeaponId();
-        _handsSwapFrom = desiredMode == CombatMode.Magic && from != 0 && WeaponKind(from) == CombatMode.Magic ? from : 0;
+        _handsSwapFrom = from != 0 && WeaponKind(from) == desiredMode ? from : 0;
         _rearmSwap.Start("weapons for the fight", now, wants, peaceFirst: mode != CombatMode.NonCombat);
         _handsSwapForFight = true;
+        _handsSwapMainOnly = false;
         _handsSwapFightMode = desiredMode;
         _handsGateBy = "combat-hands-swap";
         _weaponSwapGate?.Hold(_handsGateBy, (long)_rearmSwap.GiveUpMs + 1000);
@@ -173,6 +236,15 @@ public partial class CombatManager
             return false;
         }
         _curOffhandMode = OffhandChoiceFor(target, rule).Mode;
+        if (wasFight && _handsSwapMainOnly)
+        {
+            // A same-kind swap goes on for its weapon; for another one the step on its way lands first,
+            // then combat's own equip decides again (the swap tracker's cap and no-flip-flop).
+            if (_rearmSwap.Wants.Count > 0 && _rearmSwap.Wants[0].Id == mainId) return true;
+            if (_rearmSwap.InFlight) return true;
+            FinishRearmSwap(now, done: false, why: $"another weapon for '{target.Name}'");
+            return false;
+        }
         var wants = FightWants(target, rule, mainId);
         int mode = WeaponKind(mainId);
         if (SameWants(_rearmSwap.Wants, wants))

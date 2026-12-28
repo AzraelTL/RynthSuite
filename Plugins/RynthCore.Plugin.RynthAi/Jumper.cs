@@ -22,6 +22,8 @@ internal sealed class Jumper
     private bool _charging;
     private bool _waitingForJump;
 
+    private bool _hop;   // Hop: nav isn't paused, and the jumper is free again sooner
+
     private bool _addW, _addX, _addZ, _addC, _addShift;
     private int _msToHoldDown;
     private float _targetHeading;
@@ -114,6 +116,7 @@ internal sealed class Jumper
             return false;
         }
 
+        _hop = false;
         _msToHoldDown = msToHoldDown;
         _addW     = directionLetters.Contains('w');
         _addX     = directionLetters.Contains('x');
@@ -155,6 +158,23 @@ internal sealed class Jumper
         return true;
     }
 
+    /// <summary>
+    /// Navigation's own jump when it is stuck: <paramref name="ahead"/> or straight up, the way the
+    /// character faces. Nav is not paused (it waits in its own recovery meanwhile): a pause would look
+    /// like someone else took over. False, without a word, when a jump or a turn is already running.
+    /// </summary>
+    public bool Hop(bool ahead, int msToHoldDown)
+    {
+        if (IsBusy) return false;
+        _hop = true;
+        _msToHoldDown = Math.Clamp(msToHoldDown, 0, 1000);
+        _addW = ahead;
+        _addX = _addZ = _addC = _addShift = false;
+        _needToJump = true;
+        RynthLog.Write(LogCat.Jumper, $"[Jumper] Hop {(ahead ? "ahead" : "in place")} hold={_msToHoldDown}ms");
+        return true;
+    }
+
     public void Cancel()
     {
         RestoreNav();
@@ -186,7 +206,7 @@ internal sealed class Jumper
             if (_needToJump && !_isTurning)
             {
                 _needToJump = false;
-                _enableNavTimer = TimeSpan.FromMilliseconds(_msToHoldDown + 2000);
+                _enableNavTimer = TimeSpan.FromMilliseconds(_hop ? 1000 : _msToHoldDown + 2000);
                 BeginJump();
             }
 

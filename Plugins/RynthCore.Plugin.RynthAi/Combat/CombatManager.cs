@@ -6715,6 +6715,7 @@ public partial class CombatManager : IDisposable
     /// </summary>
     private bool RearmSwapAdvance(DateTime now)
     {
+        if (SameKindSwapRefused(now)) return false;
         var hands = EquippedState.ReadFresh(_host, _worldFilter);
         var step = _rearmSwap.Next(hands, CurrentCombatMode, now);
         switch (step.Act)
@@ -6844,7 +6845,8 @@ public partial class CombatManager : IDisposable
         }
         if (!_host.ChangeCombatModeFor(CombatMode.NonCombat, "Combat", $"{HandsSwapLabel} burst: peace, the wand out and the weapons on at once")) return 1;
         foreach (int id in moves) _host.PutItemInContainer(unchecked((uint)id), unchecked((uint)pack), 0);
-        var wants = _rearmWants;
+        // Only what isn't in its hand yet: the server refuses a wield of a shield that is on already.
+        var wants = _rearmWants.FindAll(w => !hands.TryGetValue(w.Id, out int at) || (at & w.Slot) == 0);
         foreach (var (id, slot) in wants)
         {
             _host.WieldItem(unchecked((uint)id), unchecked((uint)slot));
@@ -6922,6 +6924,7 @@ public partial class CombatManager : IDisposable
         string what = HandsSwapLabel;
         _rearmSwap.Cancel();
         _handsSwapForFight = false;
+        _handsSwapMainOnly = false;
         _handsSwapFrom = 0;
         _weaponSwapGate?.Release(_handsGateBy, _rearmLastMoved);
         LastRearmSwapMs = ms;
@@ -7621,6 +7624,7 @@ public partial class CombatManager : IDisposable
         // A debuff wand detour (CombatManager.DebuffWand.cs): both of its legs go this way, the weapon to the
         // wand too (peace, the weapons into the pack, the wand, Magic), Fast Weapon Swap on or off.
         if ((WandSwapRules.UseHandsSwap(_settings.FastWeaponSwap, allowWield, inHand, targetWeaponId, WeaponKind(inHand))
+             || SameKindHandsSwap(allowWield, inHand, targetWeaponId, desiredMode)
              || DetourHandsSwap(allowWield, inHand, targetWeaponId))
             && TryStartFightHandsSwap(target, rule, targetWeaponId, desiredMode))
         {
