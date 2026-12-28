@@ -883,7 +883,7 @@ public partial class CombatManager : IDisposable
     private bool IsLiveMonster(int id)
     {
         var wo = _worldFilter[id];
-        return wo != null && (int)wo.ObjectClass == (int)AcObjectClass.Monster
+        return wo != null && IsFightClass(wo)
                && _worldFilter.GetHealthRatio(id) != 0f;
     }
 
@@ -1410,10 +1410,10 @@ public partial class CombatManager : IDisposable
             Ghosts.ExpireSuspects(RynthClock.Now);
         }
 
-        foreach (var wo in _worldFilter.GetLandscape())
+        foreach (var wo in ScanCandidates())
         {
             if (wo.Id == playerId) continue;
-            if ((int)wo.ObjectClass != (int)AcObjectClass.Monster) continue;
+            if (!IsFightClass(wo)) continue;   // monsters, and the player a target lock is on (CombatManager.TargetLock.cs)
 
             // Never acquire our own spell projectiles (mis-classified as
             // Monster, no health record). A real monster is never named
@@ -1466,8 +1466,9 @@ public partial class CombatManager : IDisposable
                     _beyondRange.Add(new PassedOverMonster { Id = wo.Id, Distance = dist, Why = "" });
                 continue;
             }
-            // A player or a player's pet or summon is never fought, whatever the cache calls it.
-            if (IsPlayerOrPet != null && IsPlayerOrPet(wo.Id)) continue;
+            // A player or a player's pet or summon is never fought, whatever the cache calls it
+            // (but the one player a target lock is on, with the setting that allows it).
+            if (NeverFought(wo.Id)) continue;
             // The hunt fence (RynthAiPlugin.HuntFence.cs): a monster outside it is left alone. The one
             // being fought is kept.
             if (!isEngaged && !isForced && SkipTarget != null && SkipTarget(wo.Id)) continue;
@@ -2983,7 +2984,7 @@ public partial class CombatManager : IDisposable
         if (id == 0 || _recentlyKilled.ContainsKey(id)) return true;
         if (_worldFilter.GetHealthRatio(id) == 0f) return true;
         var wo = _worldFilter[id];
-        return wo != null && (int)wo.ObjectClass != (int)AcObjectClass.Monster;
+        return wo != null && !IsFightClass(wo);
     }
 
     /// <summary>
@@ -4379,7 +4380,7 @@ public partial class CombatManager : IDisposable
             }
             // Found out to be a player or a player's pet after it was locked (its player flag or pet
             // owner came later): dropped before any attack, melee and missile included, not only magic.
-            else if (IsPlayerOrPet != null && IsPlayerOrPet(activeTargetId))
+            else if (NeverFought(activeTargetId))
             {
                 ForgetScanned(activeTargetId);
                 DropTarget("a player or a player's pet: never fought");
@@ -4392,7 +4393,7 @@ public partial class CombatManager : IDisposable
             }
             else if (target != null && IsSpellProjectileName(target.Name))
                 DropTarget("spell projectile (not a monster)");
-            else if (target != null && (int)target.ObjectClass != (int)AcObjectClass.Monster)
+            else if (target != null && !IsFightClass(target))
             {
                 ForgetScanned(activeTargetId);
                 DropTarget("became corpse");
@@ -8875,7 +8876,7 @@ public partial class CombatManager : IDisposable
         // casting this spell", "This spell cannot be cast on Corpse of ..."), sent nothing, and combat waited
         // for a server answer that never came: 7 s, a jump, Peace mode, about 13 s stood still each time.
         if (activeTargetId == 0) return;
-        if (IsPlayerOrPet != null && IsPlayerOrPet(target.Id))
+        if (NeverFought(target.Id))
         {
             DropTarget("a player or a player's pet: never fought");
             return;

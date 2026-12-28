@@ -946,6 +946,9 @@ internal sealed class LegacyAdvancedSettingsUi
                 ImGui.Checkbox("Fight the monster I select", ref _settings.FightSelectedTarget);
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip(LegacyUiSettings.FightSelectedTargetTip);
+                ImGui.Checkbox("Allow players as lock targets", ref _settings.AllowPlayerTargets);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(LegacyUiSettings.AllowPlayerTargetsTip);
                 ImGui.Checkbox("Melee through walls", ref _settings.MeleeThroughWalls);
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip(LegacyUiSettings.MeleeThroughWallsTip);

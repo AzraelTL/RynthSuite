@@ -857,6 +857,7 @@ public sealed partial class RynthAiPlugin : RynthPluginBase
         _combatManager.HoldNewTargetThroughThreat = BoostLootHoldsThroughThreat;   // corpses first (RynthAiPlugin.BoostLootFirst.cs)
         _combatManager.SkipTarget = FenceSkipsTarget;   // the hunt fence: monsters outside it are left alone
         _combatManager.IsPlayerOrPet = id => IsPlayerOrPet(unchecked((uint)id));   // players and their pets: never a target
+        _combatManager.IsLockablePlayer = id => IsLockablePlayer(unchecked((uint)id));   // but, with the setting on, a player under /ra targetlock
         _combatManager.ManaReserveHold = spellId => _buffManager?.OffensiveCastHold(spellId);   // the mana reserve
         _combatManager.ManaCanEverAfford = spellId => _buffManager?.CanEverAfford(spellId) ?? true;   // script hook: never-payable spells
         _combatManager.SetStaleBusyCallback(OnCombatBusyStale);
@@ -2913,6 +2914,21 @@ public sealed partial class RynthAiPlugin : RynthPluginBase
     /// own row in the Damage tab, 2026-10-11). Checked without the cache: the id, the player
     /// guid range, the weenie's player flag, a pet owner, and the player weenies.
     /// </summary>
+    /// <summary>
+    /// Another player's character that /ra targetlock may be put on: the "Allow players as lock targets" setting
+    /// is on, and it is a player (the weenie's player flag, the player guid range, or the cache's Player class),
+    /// not you and not anybody's pet or summon.
+    /// </summary>
+    private bool IsLockablePlayer(uint objectId)
+    {
+        if (objectId == 0 || _dashboard?.Settings is not { AllowPlayerTargets: true }) return false;
+        if (objectId == _playerId || objectId == Host.GetPlayerId()) return false;
+        if (Host.TryGetObjectInstanceIdProperty(objectId, PropIidPetOwner, out uint owner) && owner != 0) return false;
+        if (Host.HasGetObjectBitfield && Host.TryGetObjectBitfield(objectId, out uint bf) && (bf & BfPlayer) != 0) return true;
+        if (CreatureData.PlayerWeenies.IsPlayerGuid(objectId)) return true;
+        return _objectCache?[unchecked((int)objectId)] is { ObjectClass: AcObjectClass.Player };
+    }
+
     private bool IsPlayerOrPet(uint objectId, uint wcid = 0)
     {
         if (objectId == 0) return false;

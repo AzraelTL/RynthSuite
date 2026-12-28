@@ -60,6 +60,8 @@ public sealed partial class RynthAiPlugin
             case "setmetastate":
             case "metastate":     HandleSetMetaStateCommand(parts); return true;
             case "targetlock":    HandleTargetLockCommand(parts); return true;
+            case "pvplock":
+            case "playertargets": HandlePvpLockCommand(parts); return true;
             case "fightselected":
             case "fightselect":   HandleFightSelectedCommand(parts); return true;
             case "meleewalls":
@@ -170,7 +172,19 @@ public sealed partial class RynthAiPlugin
             return;
         }
 
-        uint selected = Host.HasGetSelectedItemId ? Host.GetSelectedItemId() : _currentTargetId;
+        // "/ra targetlock <name>" (what a meta sends): the nearest monster, or lockable player, of that name.
+        uint selected;
+        if (arg.Length > 0)
+        {
+            string want = string.Join(" ", parts, 2, parts.Length - 2).Trim();
+            selected = FindLockTargetByName(cm, want);
+            if (selected == 0)
+            {
+                ReplyFail($"[RynthAi] Target lock: nothing named '{want}' in sight that can be locked onto.");
+                return;
+            }
+        }
+        else selected = Host.HasGetSelectedItemId ? Host.GetSelectedItemId() : _currentTargetId;
         int id = unchecked((int)selected);
         // Already fought because the player selected it (Fight the monster I select): now the
         // explicit lock, which later selections don't move.
@@ -197,6 +211,57 @@ public sealed partial class RynthAiPlugin
         string note = s == null ? "" : !s.IsMacroRunning ? " (the macro is off: it attacks once started)"
             : !s.EnableCombat ? " (Combat is off: it attacks once Combat is on)" : "";
         ReplyOk($"[RynthAi] Target lock: attacking {name}{note}.");
+    }
+
+    /// <summary>
+    /// The nearest thing in sight with this name that a target lock may be put on (ForcedTargetRefusal says so):
+    /// the exact name first, any case, else a name that starts with it. 0 when there is none.
+    /// </summary>
+    private uint FindLockTargetByName(CombatManager cm, string want)
+    {
+        var cache = _objectCache;
+        if (cache == null || want.Length == 0 || _playerId == 0) return 0;
+        int me = unchecked((int)_playerId);
+        int best = 0;
+        bool bestExact = false;
+        double bestDist = double.MaxValue;
+        foreach (WorldObject wo in cache.GetLandscapeObjects())
+        {
+            if (wo.Id == me || string.IsNullOrEmpty(wo.Name)) continue;
+            bool exact = wo.Name.Equals(want, StringComparison.OrdinalIgnoreCase);
+            if (!exact && !wo.Name.StartsWith(want, StringComparison.OrdinalIgnoreCase)) continue;
+            if (bestExact && !exact) continue;
+            if (cm.ForcedTargetRefusal(wo.Id) != null) continue;
+            double d = cache.Distance(me, wo.Id);
+            if ((exact && !bestExact) || d < bestDist) { best = wo.Id; bestExact = exact; bestDist = d; }
+        }
+        return unchecked((uint)best);
+    }
+
+    // ── Allow players as lock targets ────────────────────────────────────────
+
+    private void HandlePvpLockCommand(string[] parts)
+    {
+        var dash = _dashboard;
+        var s = dash?.Settings;
+        if (s == null) { ReplyFail("[RynthAi] Settings not ready."); return; }
+        string arg = parts.Length >= 3 ? parts[2].ToLowerInvariant() : "";
+        bool? set = arg switch
+        {
+            "" or "toggle" => !s.AllowPlayerTargets,
+            "on" or "1" or "true" => true,
+            "off" or "0" or "false" => false,
+            _ => null,
+        };
+        if (set is not bool on)
+        {
+            ReplyFail($"[RynthAi] Allow players as lock targets: unknown '{arg}'. Usage: /ra pvplock [on|off] (now {(s.AllowPlayerTargets ? "on" : "off")}).");
+            return;
+        }
+        s.AllowPlayerTargets = on;
+        dash!.SaveSettings();
+        ReplyOk(on ? "[RynthAi] Allow players as lock targets: on. /ra targetlock (on your selection) or /ra targetlock <name> may now lock onto a player. The macro still never picks a player by itself."
+                   : "[RynthAi] Allow players as lock targets: off. A lock on a player is released.");
     }
 
     // ── Fight the monster I select ───────────────────────────────────────────

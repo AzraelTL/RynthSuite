@@ -36,6 +36,44 @@ public partial class CombatManager
     private DateTime _forcedSince = DateTime.MinValue;
     private DateTime _forcedLastInScan = DateTime.MinValue;
 
+    // ── Players as lock targets (the AllowPlayerTargets setting, off unless the player turns it on) ──
+    // The macro never picks a player by itself: the scan, the Targeting setting, the rule tiers, rings and
+    // "Fight the monster I select" leave players alone exactly as before. With the setting on, a target lock
+    // (/ra targetlock, which a meta can send) may be put on another player, and that one player is then
+    // fought like a locked monster until the lock ends.
+
+    /// <summary>The plugin's answer: the setting is on and this is another player's character (not you, not a
+    /// pet or summon). Null: never (the setting doesn't exist for this host).</summary>
+    public Func<int, bool>? IsLockablePlayer { get; set; }
+
+    /// <summary>The player the target lock is on, while the setting allows it.</summary>
+    private bool IsLockedPlayer(int id) =>
+        id != 0 && id == ForcedTargetId && IsLockablePlayer != null && IsLockablePlayer(id);
+
+    /// <summary>A monster, or the locked player (the cache files a player as Player or, sometimes, as Monster).</summary>
+    private bool IsFightClass(WorldObject wo) =>
+        (int)wo.ObjectClass == (int)AcObjectClass.Monster
+        || ((int)wo.ObjectClass == (int)AcObjectClass.Player && IsLockedPlayer(wo.Id));
+
+    /// <summary>
+    /// What the target scan looks through: the cache's creatures (its monsters), and the locked player when the
+    /// cache files them as a Player, which its creature list leaves out.
+    /// </summary>
+    private System.Collections.Generic.IEnumerable<WorldObject> ScanCandidates()
+    {
+        System.Collections.Generic.IEnumerable<WorldObject> creatures = _worldFilter.GetLandscape();
+        int fid = ForcedTargetId;
+        if (fid == 0 || !IsLockedPlayer(fid)) return creatures;
+        WorldObject? locked = _worldFilter[fid];
+        if (locked == null || (int)locked.ObjectClass != (int)AcObjectClass.Player) return creatures;
+        var list = new System.Collections.Generic.List<WorldObject>(creatures);
+        if (!list.Exists(w => w.Id == fid)) list.Add(locked);
+        return list;
+    }
+
+    /// <summary>A player or a player's pet, which is never fought: all of them but the locked player.</summary>
+    private bool NeverFought(int id) => IsPlayerOrPet != null && IsPlayerOrPet(id) && !IsLockedPlayer(id);
+
     /// <summary>The monster the player locked combat onto (0 = none). Any thread.</summary>
     public int ForcedTargetId => Volatile.Read(ref _forcedTargetId);
 
@@ -46,9 +84,17 @@ public partial class CombatManager
         if (unchecked((uint)id) == _playerId) return "that's you";
         var wo = _worldFilter[id];
         if (wo == null) return "it isn't known yet (try again in a moment)";
-        if ((int)wo.ObjectClass != (int)AcObjectClass.Monster || IsSpellProjectileName(wo.Name)) return $"{wo.Name} isn't a monster";
-        // The scan never fights one, so a lock on it would only wait and time out: say so now.
-        if (IsPlayerOrPet != null && IsPlayerOrPet(id)) return $"{wo.Name} is a player or a player's pet";
+        // Another player: only with "Allow players as lock targets" on (AllowPlayerTargets), and never a pet.
+        bool lockablePlayer = IsLockablePlayer != null && IsLockablePlayer(id);
+        if (!lockablePlayer)
+        {
+            if ((int)wo.ObjectClass == (int)AcObjectClass.Player)
+                return $"{wo.Name} is a player (turn on \"Allow players as lock targets\", /ra pvplock on, to lock onto one)";
+            if ((int)wo.ObjectClass != (int)AcObjectClass.Monster || IsSpellProjectileName(wo.Name)) return $"{wo.Name} isn't a monster";
+            // The scan never fights one, so a lock on it would only wait and time out: say so now.
+            if (IsPlayerOrPet != null && IsPlayerOrPet(id))
+                return $"{wo.Name} is a player or a player's pet (for a player: turn on \"Allow players as lock targets\", /ra pvplock on)";
+        }
         if (_host.HasObjectIsAttackable && !_host.ObjectIsAttackable(unchecked((uint)id))) return $"{wo.Name} can't be attacked";
         if (_worldFilter.GetHealthRatio(id) == 0f || _recentlyKilled.ContainsKey(id)) return $"{wo.Name} is dead";
         return null;
@@ -146,7 +192,9 @@ public partial class CombatManager
     {
         if (_recentlyKilled.ContainsKey(fid)) return "killed";
         var wo = _worldFilter[fid];
-        if (wo != null && (int)wo.ObjectClass != (int)AcObjectClass.Monster) return "it died";
+        if (wo != null && !IsFightClass(wo)) return IsPlayerOrPet != null && IsPlayerOrPet(fid) ? "players can't be lock targets now" : "it died";
+        // The setting went off (or it turned out to be a pet) with the lock on a player: let go at once.
+        if (IsPlayerOrPet != null && IsPlayerOrPet(fid) && !IsLockedPlayer(fid)) return "players can't be lock targets now";
         if (wo != null && _worldFilter.GetHealthRatio(fid) == 0f) return "it died";
         if (_blacklistManager.IsBlacklisted(fid)) return "it can't be reached (blacklisted)";
         DateTime seen = _forcedLastInScan != DateTime.MinValue ? _forcedLastInScan : _forcedSince;

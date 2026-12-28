@@ -463,6 +463,19 @@ public sealed class LegacyUiSettings
     // setting and the Priority tiers, until it dies, can't be reached, or the player selects
     // another monster / deselects. The automatic form of /ra targetlock (CombatManager.SelectedTarget.cs).
     // Off by default; a profile saved before this setting loads it as off.
+    // Allow players as lock targets (2026-12-28, a PvP server): with it on, /ra targetlock may lock onto another
+    // player's character, and that one player is fought like a locked monster. The macro never picks a player by
+    // itself, on or off: the scan, Targeting, the rule tiers, rings and "Fight the monster I select" skip players.
+    // Off by default; a profile saved before this setting loads it as off. A meta sets it with the setting key
+    // AllowPlayerTargets and locks with the chat command /ra targetlock <name>.
+    public bool AllowPlayerTargets;
+    internal const string AllowPlayerTargetsTip =
+        "On: /ra targetlock may lock onto another PLAYER (select them and type /ra targetlock, or\n" +
+        "/ra targetlock <name>), and the macro fights that one player until they die, get out of reach,\n" +
+        "or the lock is released (/ra targetlock off). The macro never picks a player by itself:\n" +
+        "Targeting, Priority, rings and \"Fight the monster I select\" still leave every player alone.\n" +
+        "Pets and summons are never fought. Off: players can't be targets at all.\n" +
+        "/ra pvplock [on|off]. In a meta: the setting AllowPlayerTargets, then the chat command /ra targetlock <name>.";
     public bool FightSelectedTarget;
     internal const string FightSelectedTargetTip =
         "On: in a fight, a monster YOU select (click it, or pick it on the radar or in a Selection window)\n" +
@@ -1897,6 +1910,7 @@ public sealed class SettingsBridgePayload
     public int? TargetSelection { get; set; }
     public bool? TargetLock { get; set; }
     public bool? FightSelectedTarget { get; set; }
+    public bool? AllowPlayerTargets { get; set; }            // Allow players as lock targets; absent (an engine without the row) = unchanged
     public bool? MeleeThroughWalls { get; set; }            // Melee through walls; absent (an engine without the row) = unchanged
     public bool? DebuffAllBeforeAttacking { get; set; }     // Debuff every monster in range before attacking; absent = unchanged
     public bool? DebuffsOnly { get; set; }     // Debuffs only (no attack spells); absent = unchanged

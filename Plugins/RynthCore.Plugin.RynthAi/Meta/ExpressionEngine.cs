@@ -3809,6 +3809,7 @@ internal sealed partial class ExpressionEngine
             ["TargetSelection"]     = (() => I(s.TargetSelection),     v => { if (int.TryParse(v, out int i)) s.TargetSelection  = Math.Clamp(i, 0, 3); }),
             ["TargetLock"]          = (() => B(s.TargetLock),          v => s.TargetLock          = ToDouble(v) != 0),
             ["FightSelectedTarget"] = (() => B(s.FightSelectedTarget), v => s.FightSelectedTarget = ToDouble(v) != 0),
+            ["AllowPlayerTargets"]  = (() => B(s.AllowPlayerTargets),  v => s.AllowPlayerTargets  = ToDouble(v) != 0),
             ["MeleeThroughWalls"]   = (() => B(s.MeleeThroughWalls),   v => s.MeleeThroughWalls   = ToDouble(v) != 0),
             ["DebuffAllBeforeAttacking"] = (() => B(s.DebuffAllBeforeAttacking), v => s.DebuffAllBeforeAttacking = ToDouble(v) != 0),
             ["DebuffsOnly"] = (() => B(s.DebuffsOnly), v => s.DebuffsOnly = ToDouble(v) != 0),

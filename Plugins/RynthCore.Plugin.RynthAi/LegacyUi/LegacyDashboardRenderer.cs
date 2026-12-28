@@ -1668,6 +1668,7 @@ internal sealed partial class LegacyDashboardRenderer
                 TargetSelection            = s.TargetSelection,
                 TargetLock                 = s.TargetLock,
                 FightSelectedTarget        = s.FightSelectedTarget,
+                AllowPlayerTargets         = s.AllowPlayerTargets,
                 MeleeThroughWalls          = s.MeleeThroughWalls,
                 DebuffAllBeforeAttacking   = s.DebuffAllBeforeAttacking,
                 DebuffsOnly = s.DebuffsOnly,
@@ -2003,6 +2004,7 @@ internal sealed partial class LegacyDashboardRenderer
             if (p.TargetSelection is int targeting) s.TargetSelection = Math.Clamp(targeting, 0, 3);   // absent = unchanged
             if (p.TargetLock is bool targetLock) s.TargetLock = targetLock;                           // absent = unchanged
             if (p.FightSelectedTarget is bool fightSel) s.FightSelectedTarget = fightSel;             // absent = unchanged
+            if (p.AllowPlayerTargets is bool pvpLock) s.AllowPlayerTargets = pvpLock;                 // absent = unchanged
             if (p.MeleeThroughWalls is bool meleeWalls) s.MeleeThroughWalls = meleeWalls;               // absent = unchanged
             if (p.DebuffAllBeforeAttacking is bool debuffAll) s.DebuffAllBeforeAttacking = debuffAll;  // absent = unchanged
             if (p.DebuffsOnly is bool debuffsonly) s.DebuffsOnly = debuffsonly;  // absent = unchanged
@@ -2621,6 +2623,7 @@ internal sealed partial class LegacyDashboardRenderer
         dst.TargetSelection          = Math.Clamp(tmp.TargetSelection, 0, 3);
         dst.TargetLock               = tmp.TargetLock;
         dst.FightSelectedTarget      = tmp.FightSelectedTarget;
+        dst.AllowPlayerTargets       = tmp.AllowPlayerTargets;
         dst.MeleeThroughWalls        = tmp.MeleeThroughWalls;
         dst.DebuffAllBeforeAttacking = tmp.DebuffAllBeforeAttacking;
         dst.DebuffsOnly = tmp.DebuffsOnly;
