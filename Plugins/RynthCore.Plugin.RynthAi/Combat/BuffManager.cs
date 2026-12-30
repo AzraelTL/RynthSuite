@@ -2260,6 +2260,7 @@ public partial class BuffManager : IDisposable
                 // every family would read "active"), and the set must still be
                 // populated — it is what the audit iterates.
                 AuditBatchSatisfied();
+                NoteRunEnded(wasAutoBatch, _forceRebuffCastFamilies.Count);
                 ClearRunFamilies();
                 _chain.PassEnd("complete", s => _host.Log(s));
                 // Force Rebuff Complete always shows (it answers the player's button; RynthSelfTest waits for it).
@@ -3610,6 +3611,7 @@ public partial class BuffManager : IDisposable
             // /god kicks off auto-batch → cooldown cleared → cast → silent
             // no-show → re-park → another auto-batch → loop. Hard-reject
             // cooldowns are short-lived (120s) so they expire on their own.
+            NoteRunStartedBy(BuildDynamicBuffList(), rebuffLine);   // before the run's own rules apply
             _isForceRebuffing = true;
             _isAutoBatchRebuff = true;
             ClearRunFamilies();
@@ -4098,6 +4100,14 @@ public partial class BuffManager : IDisposable
             rebufferSecOverride = Math.Max(_settings.RebuffTopOffSecondsRemaining, BatchRebuffLineSec);
         }
 
+        // Given by an item that is in a pack for now (the buffing wand while the sword is out): back
+        // when the item is, so never due, and never the start of a rebuff (BuffManager.HeldItemBuffs.cs).
+        if (ComesBackWithHeldItem(targetSpell))
+        {
+            _lastArmorRecastReason.Remove(targetSpell.Family);
+            return true;
+        }
+
         int targetLevel = GetSpellLevel(targetSpell);
         // Recast when remaining duration drops below this many seconds.
         // User-configurable via Advanced Settings → Buffing; overridden during
@@ -4503,6 +4513,7 @@ public partial class BuffManager : IDisposable
 
         _ramBuffTimers.Clear();
         _familyLiveEntries.Clear();
+        var permanentNow = new Dictionary<int, (int Level, string Name)>();   // BuffManager.HeldItemBuffs.cs
         for (int i = 0; i < count; i++)
         {
             var spellInfo = SpellTableStub.GetById((int)spellIds[i]);
@@ -4585,6 +4596,8 @@ public partial class BuffManager : IDisposable
             if (!_familyLiveEntries.TryGetValue(spellInfo.Family, out var familyEntries))
                 _familyLiveEntries[spellInfo.Family] = familyEntries = new List<(int, DateTime, bool)>();
             familyEntries.Add((level, candidate.Expiration, isPermanent));
+            if (isPermanent && (!permanentNow.TryGetValue(spellInfo.Family, out var had) || had.Level < level))
+                permanentNow[spellInfo.Family] = (level, spellInfo.Name);
 
             // Learn the real ceiling this family lands at (Incantations cap below
             // their nominal tier) so IsBuffActive stops chasing an unreachable tier.
@@ -4611,6 +4624,8 @@ public partial class BuffManager : IDisposable
         // Restore item enchantment timers that weren't covered by player enchantments
         foreach (var kvp in preservedItemTimers)
             _ramBuffTimers.TryAdd(kvp.Key, kvp.Value);
+
+        UpdateHeldItemGrants(permanentNow);
 
         SaveBuffTimers();
         // NOTE: do NOT set _liveBuffsRefreshed here. The login gate in OnHeartbeat

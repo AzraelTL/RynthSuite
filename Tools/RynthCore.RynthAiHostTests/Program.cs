@@ -246,6 +246,7 @@ internal static class Program
         PluginFixTests.Register(runner);
         BuffChainTests.Register(runner);
         ShieldBuffTests.Register(runner);
+        HeldItemBuffTests.Register(runner);
         BuffTimerAgeTests.Register(runner);
         WeaponAuraTests.Register(runner);
         RebuffWhenIdleTests.Register(runner);
