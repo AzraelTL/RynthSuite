@@ -504,6 +504,18 @@ internal sealed class RynthRadarUi
         if (_corpseKillers.Count > 512) _corpseKillers.Clear();
     }
 
+    private const uint PropIntPkStatus = 134;                    // PropertyInt PlayerKillerStatus
+    private const int PkStatusPk = 0x4, PkStatusPkLite = 0x40;
+
+    /// <summary>A player killer (or PK Lite): the PK status the server sends for them where there is one, since the
+    /// description bitfield does not always carry it for other players; the bitfield otherwise.</summary>
+    private bool IsPlayerKiller(uint id)
+    {
+        if (_host.HasGetObjectIntProperty && _host.TryGetObjectIntProperty(id, PropIntPkStatus, out int status) && status != 0)
+            return (status & (PkStatusPk | PkStatusPkLite)) != 0;
+        return _host.HasGetObjectBitfield && _host.TryGetObjectBitfield(id, out uint bf) && (bf & (BfPlayerKiller | BfPkLite)) != 0;
+    }
+
     private void AddCreature(RadarSnapshotPayload payload, WorldObject wo, string petPrefix, float x, float y, float z)
     {
         string name = wo.Name ?? string.Empty;
@@ -519,8 +531,7 @@ internal sealed class RynthRadarUi
         if (kind == KindPlayer && IsFellowId?.Invoke(wo.Id) == true)
             kind = KindFellow;
         // Changes while they stand there too (a death takes it off for a while): asked live.
-        bool pk = kind == KindPlayer && _host.HasGetObjectBitfield
-            && _host.TryGetObjectBitfield((uint)wo.Id, out uint pbf) && (pbf & (BfPlayerKiller | BfPkLite)) != 0;
+        bool pk = kind == KindPlayer && IsPlayerKiller((uint)wo.Id);
         payload.Markers.Add(new RadarMarker
         {
             Kind = kind,
