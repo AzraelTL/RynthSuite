@@ -19,12 +19,16 @@ namespace RynthRadar
     public sealed class RadarPlugin : RynthPluginBase
     {
         internal static readonly IntPtr NamePointer = Marshal.StringToHGlobalAnsi("RynthRadar");
-        internal static readonly IntPtr VersionPointer = Marshal.StringToHGlobalAnsi("0.2.0");
+        internal static readonly IntPtr VersionPointer = Marshal.StringToHGlobalAnsi("0.3.0");
         internal const string WindowTitle = "Radar";
+        internal const string SettingsTitle = "Radar Settings", SettingsSurface = "window:radarsettings";
         internal static readonly byte[] SectionsJson = Encoding.UTF8.GetBytes(
             "{\"version\":1,\"windows\":[{\"id\":\"radar\",\"title\":\"" + WindowTitle + "\",\"surface\":\"window:radar\"," +
             "\"icon\":\"\",\"width\":300,\"height\":300,\"minWidth\":150,\"minHeight\":150,\"bar\":true,\"edgeToEdge\":true," +
-            "\"takeOver\":true,\"chrome\":\"none\",\"fitHeight\":true,\"corner\":\"topRight\",\"server\":\"\"}]}\0");
+            "\"takeOver\":true,\"chrome\":\"none\",\"fitHeight\":true,\"corner\":\"topRight\",\"server\":\"\"}," +
+            "{\"id\":\"radar-settings\",\"title\":\"" + SettingsTitle + "\",\"surface\":\"" + SettingsSurface + "\"," +
+            "\"icon\":\"\",\"width\":330,\"height\":520,\"minWidth\":260,\"minHeight\":240,\"bar\":false,\"edgeToEdge\":false," +
+            "\"takeOver\":false,\"chrome\":\"\",\"fitHeight\":false,\"server\":\"\"}]}\0");
 
         // windows (sections manifest, render embed) and the live object list are newer than the SDK baseline
         public override uint MinimumApiVersion => 90;
@@ -32,6 +36,7 @@ namespace RynthRadar
         internal Things Things { get; } = new Things();
         private MapWorld _world;
         private RadarView _view;
+        private readonly SettingsView _settingsView = new SettingsView();
         private Settings _set;
         private bool _toldNoDats;
         private CommandReply _reply;
@@ -73,6 +78,7 @@ namespace RynthRadar
         public override void OnTick()
         {
             Things.Refresh(Host);
+            if (_view != null && _view.WantSettings) { _view.WantSettings = false; Host.SetPanelOpen(SettingsTitle, RynthPanelOpen.Toggle); }
             FollowRynthNavArrow();
             _set.SaveIfDue();
             _reply?.Flush();
@@ -194,12 +200,16 @@ namespace RynthRadar
                     _set.NorthUp = !_set.NorthUp; _set.Changed();
                     _reply.Ok(_set.NorthUp ? "North up." : "Heading up.");
                     break;
+                case "settings": Host.SetPanelOpen(SettingsTitle, RynthPanelOpen.Toggle); break;
+                case "labels on": case "labels off":
+                    _set.PortalLabels = _set.PlaceLabels = arg.EndsWith("on"); _set.Changed();
+                    _reply.Ok(_set.PortalLabels ? "Labels on." : "Labels off."); break;
                 case "on": case "open": Host.SetPanelOpen(WindowTitle, RynthPanelOpen.Open); break;
                 case "off": case "close": Host.SetPanelOpen(WindowTitle, RynthPanelOpen.Close); break;
                 case "":
                     Host.SetPanelOpen(WindowTitle, RynthPanelOpen.Toggle); break;
                 default:
-                    _reply.Fail("/radar [on|off|north|units metric|units imperial|levels all|levels mine|arrow <coords>|arrow off]"); break;
+                    _reply.Fail("/radar [on|off|settings|labels on|labels off|north|units metric|units imperial|levels all|levels mine|arrow <coords>|arrow off]"); break;
             }
         }
 
@@ -229,6 +239,7 @@ namespace RynthRadar
             // fitHeight (12-16): the height asked for is the width and the plate's strip under the ring, so the ring stays
             // round and the host draws no resize grip of its own (the radar's gold corner sizes it)
             wantWidth = width; wantHeight = width + (surface == "window:radar" ? RadarView.PlateRoom : 0);
+            if (surface == SettingsSurface) { wantHeight = height; _settingsView.Draw(_set, _view.Pal); return 1; }
             if (surface != "window:radar") return 0;
             _view.Imperial = _set.Imperial;
             _view.AllLevels = _set.AllLevels;

@@ -48,14 +48,48 @@ namespace RynthRadar
         private static uint Scale(uint c, float k) => U(V(c) * k);
 
         /// <summary>Re-worked out when the theme's colours change.</summary>
-        public void Update()
+        private int _colorVersion = -1;
+        private Settings _from;
+
+        /// <summary>0xRRGGBB (as the settings keep a colour) from a picker's red, green, blue (0..1).</summary>
+        public static uint ToRgb(Vector3 v) =>
+            ((uint)Math.Clamp((int)MathF.Round(v.X * 255), 0, 255) << 16) | ((uint)Math.Clamp((int)MathF.Round(v.Y * 255), 0, 255) << 8) | (uint)Math.Clamp((int)MathF.Round(v.Z * 255), 0, 255);
+        private static uint FromRgb(uint rgb) => Rgb((int)((rgb >> 16) & 0xFF), (int)((rgb >> 8) & 0xFF), (int)(rgb & 0xFF));
+
+        /// <summary>The colour now in use for a settings key (Settings.ColorKeys).</summary>
+        public uint Shown(string key) => key switch
+        {
+            "pkEnemy" => PkEnemy, "pkAlly" => PkAlly, "player" => Player, "monster" => Monster, "npc" => Npc, "vendor" => Vendor,
+            "portal" => Portal, "door" => Door, "corpse" => Corpse, "lifestone" => Life, "selection" => Gold, _ => 0xFFFFFFFF,
+        };
+
+        /// <summary>The theme's colours, then the ones the player set (Radar Settings).</summary>
+        public void Update(Settings set)
+        {
+            if (set != null && (set.ColorVersion != _colorVersion || !ReferenceEquals(set, _from))) { _key = 0; _colorVersion = set.ColorVersion; _from = set; }
+            if (!Update() || set == null) return;
+            if (set.TryColor("pkEnemy", out uint c)) PkEnemy = FromRgb(c);
+            if (set.TryColor("pkAlly", out c)) PkAlly = FromRgb(c);
+            if (set.TryColor("player", out c)) Player = FromRgb(c);
+            if (set.TryColor("monster", out c)) Monster = FromRgb(c);
+            if (set.TryColor("npc", out c)) Npc = FromRgb(c);
+            if (set.TryColor("vendor", out c)) Vendor = FromRgb(c);
+            if (set.TryColor("portal", out c)) { Portal = FromRgb(c); PortalGlow = A(Portal, 70); }
+            if (set.TryColor("door", out c)) Door = FromRgb(c);
+            if (set.TryColor("corpse", out c)) Corpse = FromRgb(c);
+            if (set.TryColor("lifestone", out c)) Life = FromRgb(c);
+            if (set.TryColor("selection", out c)) Gold = A(FromRgb(c), 240);
+        }
+
+        /// <summary>True when the colours were worked out again (the theme changed).</summary>
+        public bool Update()
         {
             uint acc = RynthUi.Color(RynthUiColor.Accent), hi = RynthUi.Color(RynthUiColor.Highlight), bg = RynthUi.Color(RynthUiColor.Background);
             uint title = RynthUi.Color(RynthUiColor.TitleBar), button = RynthUi.Color(RynthUiColor.Button), border = RynthUi.Color(RynthUiColor.Border);
             uint txt = RynthUi.Color(RynthUiColor.Text), mut = RynthUi.Color(RynthUiColor.TextMuted);
             uint red = RynthUi.Color(RynthUiColor.Red), green = RynthUi.Color(RynthUiColor.Green);
             uint key = acc * 31 + hi * 17 + bg * 13 + button * 7 + border * 5 + txt * 3 + mut + red * 11 + green * 19 + title * 23;
-            if (key == _key && _key != 0) return;
+            if (key == _key && _key != 0) return false;
             _key = key;
             uint black = Rgb(0, 0, 0), white = Rgb(255, 255, 255);
 
@@ -120,6 +154,7 @@ namespace RynthRadar
             Letter = A(Mix(Rgb(250, 236, 200), Mix(hi, txt, 0.4f), 0.35f), 255);   // brighter, full opacity (12-15)
             NorthUp = Mix(Rgb(250, 120, 90), red, 0.4f);
             NorthHead = Mix(Rgb(120, 220, 240), acc, 0.5f);
+            return true;
         }
 
         public uint Grade(uint terrain) => Mix(terrain, TerrainTint, TerrainTintK);
@@ -164,6 +199,11 @@ namespace RynthRadar
         private Things _things;
         private RynthCoreHost _h;
         private readonly Palette _pal = new Palette();
+        internal Palette Pal => _pal;
+        private Settings _set;
+        /// <summary>The gear (or a right click) was pressed: the plugin opens or closes Radar Settings.</summary>
+        public bool WantSettings;
+        private Vector2 _gearMin, _gearMax;
         private Vector2 _nAt = new Vector2(-999), _coordsMin, _coordsMax;
         private string _coordsCopy, _plateTown;
         private readonly List<(Vector2 At, uint Id, string Name, Kind Kind, uint Color)> _hits = new List<(Vector2, uint, string, Kind, uint)>();
@@ -188,7 +228,8 @@ namespace RynthRadar
             Vector2 origin = ImGui.GetCursorScreenPos();
             if (w < 40 || hgt < 40) return;
             _h = h;
-            _pal.Update();
+            _pal.Update(set);
+            _set = set;
             float side = Math.Min(w, Math.Max(w / 2, hgt - PlateRoom));   // the ring's square; the plate is under it
             _half = side / 2;
             _c = origin + new Vector2(w / 2, side / 2);
@@ -267,16 +308,17 @@ namespace RynthRadar
             if (world == null) Note("no map files (client_cell_1.dat)");
             else if (_out) DrawOutdoors(world);
             else DrawDungeon(world);
-            if (!Panned) Rings();   // distances from me: they'd sit off centre
+            if (!Panned && set.RangeRings) Rings();   // distances from me: they'd sit off centre
             DrawThings(things, world);
             DrawMe();
             // ScaleBar() removed 12-15: the labelled range rings already give the distances
-            Captions();
+            if (set.Plate) Captions();
             Bezel();
-            RimMarks();
+            if (set.RimMarks) RimMarks();
             GoalArrow();
-            DayNight();
+            if (set.Clock) DayNight();
             MeButton();
+            GearButton();
             ResizeMark();
             if (_resizing && Math.Abs(side - WantSide) > 2)   // the size it will be when let go
             {
@@ -287,7 +329,7 @@ namespace RynthRadar
 
             Vector2 mouse = ImGui.GetMousePos();
             var pick = hovered ? Pick(mouse) : default;
-            if (pick.Id != 0 && !string.IsNullOrEmpty(pick.Name))
+            if (set.HoverNames && pick.Id != 0 && !string.IsNullOrEmpty(pick.Name))
             {
                 Vector2 sz = ImGui.CalcTextSize(pick.Name);
                 Vector2 at = new Vector2(Math.Max(_c.X - _r, Math.Min(_c.X + _r - sz.X, pick.At.X - sz.X / 2)), pick.At.Y - sz.Y - 9);
@@ -299,6 +341,7 @@ namespace RynthRadar
             {
                 _dragOk = false;
                 if (InTri(mouse, _rmA, _rmB, _rmC)) { _resizing = true; _rsMouse = mouse; _rsSide = w; }
+                else if (mouse.X >= _gearMin.X && mouse.X <= _gearMax.X && mouse.Y >= _gearMin.Y && mouse.Y <= _gearMax.Y) WantSettings = true;
                 else if (_meBtn && mouse.X >= _meBtnMin.X && mouse.X <= _meBtnMax.X && mouse.Y >= _meBtnMin.Y && mouse.Y <= _meBtnMax.Y) { _panX = _panY = 0; }
                 else if (Vector2.DistanceSquared(mouse, _nAt) <= (_b / 2 + 4) * (_b / 2 + 4)) { set.NorthUp = !set.NorthUp; set.Changed(); }
                 else if (_coordsCopy != null && mouse.X >= _coordsMin.X && mouse.X <= _coordsMax.X && mouse.Y >= _coordsMin.Y && mouse.Y <= _coordsMax.Y)
@@ -310,6 +353,7 @@ namespace RynthRadar
                 else if (Vector2.DistanceSquared(mouse, _c) <= _r * _r) _panning = true;   // in the map: pan
                 else _dragOk = true;   // the rim and the corners: move the window
             }
+            if (hovered && ImGui.IsMouseClicked(ImGuiMouseButton.Right)) WantSettings = true;
             if (hovered && pick.Id != 0 && ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left)) h.UseObject(pick.Id);
             if (_dragOk && active) h.PanelDragWithLastItem(); else if (!active) _dragOk = false;
         }
@@ -862,7 +906,7 @@ namespace RynthRadar
 
         // ------------------------------------------------------------------ rings, marks, me
 
-        private float Rad() => Math.Max(2.6f, Math.Min(5.5f, _s * 0.75f));
+        private float Rad() => Math.Max(2.6f, Math.Min(5.5f, _s * 0.75f)) * (_set?.DotSize ?? 1f);
 
         /// <summary>The rings: round steps inside the bow shot (up to three, 16 px apart at least), the thrown ring
         /// (40 m) and the bow ring (78 m), 100 m steps past it; labels north-east of me where they fit.</summary>
@@ -922,10 +966,11 @@ namespace RynthRadar
             Kind[] order = { Kind.Lifestone, Kind.Door, Kind.Corpse, Kind.Npc, Kind.Vendor, Kind.Player, Kind.Portal, Kind.Monster };
             Vector2 selAt = new Vector2(-999);
             var portalNames = new List<(float D, string Name, Vector2 At, float R)>();
+            var playerNames = new List<(Vector2 At, string Name)>();
             foreach (Kind pass in order)
                 foreach (Thing t in things.Shown)
                 {
-                    if (t.Kind != pass) continue;
+                    if (t.Kind != pass || !_set.Shows(t.Kind)) continue;
                     float x, y;
                     if (_out) { x = ((t.Lb >> 8) & 0xFF) * 192f + t.X; y = (t.Lb & 0xFF) * 192f + t.Y; }
                     else
@@ -938,14 +983,16 @@ namespace RynthRadar
                     if (!Inside(p, 2)) continue;
                     Mark(t, p, r, x, y);
                     if (t.Id == sel) selAt = p;
-                    if (t.Kind == Kind.Portal && Things.PortalName(t.Name) is string pn)
+                    if (t.Kind == Kind.Player && _set.PlayerNames && !string.IsNullOrEmpty(t.Name)) playerNames.Add((p, t.Name));
+                    if (_set.PortalLabels && t.Kind == Kind.Portal && Things.PortalName(t.Name) is string pn)
                         portalNames.Add(((x - _meX) * (x - _meX) + (y - _meY) * (y - _meY), pn, p, r * 1.3f));
                 }
-            if (selAt.X > -999) _dl.AddCircle(selAt, r + 4, _pal.Gold, 24, 2f);
+            if (selAt.X > -999 && _set.SelectionRing) _dl.AddCircle(selAt, r + 4, _pal.Gold, 24, 2f);
+            foreach (var n in playerNames) Label(n.Name, n.At, r);   // players first: theirs matter most
             // names: live portals, then the catalog's (outdoors); nearest first, each name once
             portalNames.Sort((a, b) => a.D.CompareTo(b.D));
             foreach (var n in portalNames) if (_labelled.Add(n.Name)) Label(n.Name, n.At, n.R);
-            if (_pendingPlaceLabels != null)
+            if (_pendingPlaceLabels != null && _set.PlaceLabels)
             {
                 _pendingPlaceLabels.Sort((a, b) => a.D.CompareTo(b.D));
                 foreach (var n in _pendingPlaceLabels) if (_labelled.Add(n.Name)) Label(n.Name, n.At, n.R);
@@ -1238,6 +1285,28 @@ namespace RynthRadar
                 _dl.PathArcTo(body, br + grow, (float)Math.PI, (float)(2 * Math.PI), 20);
                 _dl.PathFillConvex(col);
             }
+        }
+
+        /// <summary>12-29: a gear at the bottom-left corner; a click opens or closes Radar Settings.</summary>
+        private void GearButton()
+        {
+            float side = Math.Max(20f, ImGui.GetFontSize() * 1.6f);
+            Vector2 at = _c + new Vector2(-_half + 6, _half - side - 4);
+            _gearMin = at; _gearMax = at + new Vector2(side, side);
+            bool over = ImGui.IsMouseHoveringRect(_gearMin, _gearMax);
+            uint ink = Palette.Rgb(255, 226, 140);
+            _dl.AddRectFilled(_gearMin, _gearMax, Palette.A(over ? Palette.Rgb(60, 44, 16) : Palette.Rgb(10, 8, 20), 235), 4f);
+            _dl.AddRect(_gearMin, _gearMax, Palette.A(ink, over ? 255 : 190), 4f, ImDrawFlags.None, 1.5f);
+            Vector2 m = at + new Vector2(side / 2, side / 2);
+            float ro = side * 0.36f, ri = side * 0.24f;
+            for (int i = 0; i < 8; i++)   // eight teeth
+            {
+                double a = i * Math.PI / 4;
+                var d = new Vector2((float)Math.Cos(a), (float)Math.Sin(a));
+                _dl.AddLine(m + d * ri, m + d * ro, ink, Math.Max(2f, side * 0.14f));
+            }
+            _dl.AddCircle(m, ri, ink, 20, Math.Max(2f, side * 0.12f));
+            if (over) RynthCore.Plugin.Shared.SafeImGui.SetTooltip("Radar settings (or right-click the radar)");
         }
 
         /// <summary>12-16 (the window's resize grip is hard to see; the corner "up against the radar"): a gold
