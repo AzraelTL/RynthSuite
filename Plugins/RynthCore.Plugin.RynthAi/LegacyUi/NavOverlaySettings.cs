@@ -32,8 +32,7 @@ public sealed class NavOverlaySettings
     public bool ShowWaypointLabels = true;
     /// <summary>How many upcoming waypoints get a label (active included).</summary>
     public int LabelsAhead = 3;
-    /// <summary>Line from the player to the active waypoint (UB "breadcrumb" line).</summary>
-    public bool ShowGuideLine = true;
+    /// <summary>The HUD's direction arrow, and the guide line on a host without Nav3D (its switch is LegacyUiSettings.NavGuideLine).</summary>
     public uint ColorGuide = 0xFFFFDC28; // yellow
 
     // ── Breadcrumb trail ─────────────────────────────────────────────────────
@@ -66,9 +65,6 @@ public sealed class NavOverlaySettings
 
     /// <summary>Breadcrumb trail is drawn: tracking on and the trail display on.</summary>
     public bool TrailVisible() => TrackBreadcrumbs && ShowBreadcrumbs;
-
-    /// <summary>Guide line to the active waypoint is drawn (part of the route overlay).</summary>
-    public bool GuideLineVisible() => ShowRouteMarkers && ShowGuideLine;
 
     /// <summary>Waypoint labels are drawn (part of the route overlay).</summary>
     public bool LabelsVisible() => ShowRouteMarkers && ShowWaypointLabels;

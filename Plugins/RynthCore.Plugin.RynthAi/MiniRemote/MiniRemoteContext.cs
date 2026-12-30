@@ -166,17 +166,20 @@ internal static class MiniRemoteTabs
     public const string Remote = "";
     public const string Pets = "pets";
     public const string Crafting = "crafting";
+    /// <summary>The VirindiTank .usd importer (RynthILT's Gear tab draws the same one).</summary>
+    public const string VTankImport = "vtimport";
 
     /// <summary>
     /// The universal tabs in tab-bar order (after Remote, before RynthILT's tabs). The Quests tab
     /// moved to RynthOracle on 2026-10-13 (MiniRemoteController.QuestsMovedText).
     /// </summary>
-    public static readonly string[] Universal = { Pets, Crafting };
+    public static readonly string[] Universal = { Pets, Crafting, VTankImport };
 
     public static string Label(string id) => id switch
     {
         Pets => "Pets",
         Crafting => "Crafting",
+        VTankImport => "VTank import",
         _ => "Remote",
     };
 
@@ -185,6 +188,7 @@ internal static class MiniRemoteTabs
     {
         "pets" or "pet" => Pets,
         "crafting" or "craft" or "tinker" or "tinkering" => Crafting,
+        "vtimport" or "vtank" => VTankImport,
         _ => null,
     };
 
@@ -193,6 +197,7 @@ internal static class MiniRemoteTabs
     {
         Pets => new System.Numerics.Vector2(560, 580),
         Crafting => new System.Numerics.Vector2(680, 600),
+        VTankImport => new System.Numerics.Vector2(520, 420),
         _ => new System.Numerics.Vector2(520, 440),
     };
 }

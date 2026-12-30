@@ -80,13 +80,22 @@ internal static class BuffItemRules
     /// <summary>
     /// The built-in items: name, and the spell ids that mean its buff is already on (the
     /// Benediction and the Lesser one give the same +10% max health, so either counts for both).
+    /// Thorsten's casts Innervate (+200 stamina, 4 hours). Nuhmudira's hasn't been seen: Enliven, the
+    /// 4-hour mana spell, is a guess. For both, the spell read from the item in the pack wins (<see cref="ReadsItsSpell"/>).
     /// </summary>
     public static readonly (string Name, uint[] Spells)[] BuiltIns =
     {
         ("Asheron's Benediction",        new uint[] { 3810, 4024 }),
         ("Asheron's Lesser Benediction", new uint[] { 3810, 4024 }),
         ("Blackmoor's Favor",            new uint[] { 3811 }),
+        (ThorstensBenediction,           new uint[] { 3208 }),
+        (NuhmudirasBenediction,          new uint[] { 3206 }),
     };
+    public const string ThorstensBenediction = "Thorsten's Lesser Benediction";
+    public const string NuhmudirasBenediction = "Nuhmudira's Lesser Benediction";
+
+    /// <summary>A built-in a server adds itself: the spell its item says it casts is used over the one listed here.</summary>
+    public static bool ReadsItsSpell(string builtIn) => builtIn is ThorstensBenediction or NuhmudirasBenediction;
 
     /// <summary>The built-in item of that name (its own spelling), or null.</summary>
     public static string? BuiltInName(string? name)
@@ -229,12 +238,17 @@ internal sealed class BuffItemEntry
 
     public bool UsesTimer => SpellsKnown && Spells.Length == 0;
 
-    /// <summary>The built-ins (a blocked one is listed, not allowed), then the custom items.</summary>
-    public static List<BuffItemEntry> Build(IReadOnlyList<string>? blocked, IReadOnlyList<CustomBuffItem>? customs)
+    /// <summary>
+    /// The built-ins (a blocked one is listed, not allowed), then the custom items.
+    /// <paramref name="read"/>: built-ins' spells read from the items themselves, used over the listed ones.
+    /// </summary>
+    public static List<BuffItemEntry> Build(IReadOnlyList<string>? blocked, IReadOnlyList<CustomBuffItem>? customs,
+        IReadOnlyDictionary<string, uint[]>? read = null)
     {
         var list = new List<BuffItemEntry>();
         foreach (var (name, spells) in BuffItemRules.BuiltIns)
-            list.Add(new BuffItemEntry { Name = name, BuiltIn = true, Allowed = !BuffItemRules.IsBlocked(blocked, name), Spells = spells });
+            list.Add(new BuffItemEntry { Name = name, BuiltIn = true, Allowed = !BuffItemRules.IsBlocked(blocked, name),
+                Spells = read != null && read.TryGetValue(name, out var own) && own.Length > 0 ? own : spells });
         if (customs != null)
         {
             foreach (var c in customs)

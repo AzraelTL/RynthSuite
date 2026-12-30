@@ -277,7 +277,7 @@ public partial class CombatManager
         _inHandReadAt = DateTime.MinValue;   // read the hands fresh next tick
         _offSlotReadAt = DateTime.MinValue;
         // A launcher: only with fitting ammo on; otherwise the wielded branch puts it on, then asks.
-        bool ammoReady = mode != CombatMode.Missile || (HasWieldedAmmo() && !LauncherSwapHoldsStance(main));
+        bool ammoReady = mode != CombatMode.Missile || (MissileCanFire() && !LauncherSwapHoldsStance(main));
         // A caster (another caster's swap through peace): Magic at once, as for a melee weapon.
         _rearmStanceWanted = mode != 0 && CurrentCombatMode != mode && ammoReady ? mode : 0;
         _rearmStanceSince = now;

@@ -32,12 +32,14 @@ public partial class BuffManager
     private readonly Dictionary<int, DateTime> _buffItemIdAsked = new();
     /// <summary>How long an asked-for appraisal may take before the item counts as casting nothing we can read.</summary>
     private const double BuffItemAppraiseWaitSec = 10;
+    /// <summary>Built-ins whose spells were read from the item (<see cref="BuffItemRules.ReadsItsSpell"/>); empty: it casts none we can read.</summary>
+    private readonly Dictionary<string, uint[]> _builtInSpellsRead = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>PropertyDataId.Spell: the spell an item casts when used (CreateObject header).</summary>
     private const uint STypeDidSpell = 28;
 
     /// <summary>
     /// Uses a buff item whose buff isn't on the player: the built-ins (Asheron's Benediction, Asheron's
-    /// Lesser Benediction, Blackmoor's Favor) unless blocked, and the player's own allowed items. One
+    /// Lesser Benediction, Blackmoor's Favor, Thorsten's and Nuhmudira's Lesser Benedictions) unless blocked, and the player's own allowed items. One
     /// item per check, 3 s apart; the rest is BuffItemPicker's (15 s before the same item again, a rest
     /// after two uses whose buff didn't show, a repeat time for an item with no spell to check). Only
     /// items in the pack are used. Off with UseBuffItems.
@@ -51,7 +53,8 @@ public partial class BuffManager
 
         var inventory = _worldObjectCache.GetDirectInventory(forceRefresh: false);
         ReadCustomBuffItemSpells(inventory);
-        var entries = BuffItemEntry.Build(_settings.BlockedBuffItems, _settings.CustomBuffItems);
+        ReadBuiltInBuffItemSpells(inventory);
+        var entries = BuffItemEntry.Build(_settings.BlockedBuffItems, _settings.CustomBuffItems, _builtInSpellsRead);
         var pack = PackForBuffItems(inventory);
         var active = ReadActiveSpellIds();
 
@@ -105,6 +108,21 @@ public partial class BuffManager
             _host.Log($"[RynthAi] Buff item: {c.Name} " + (spells.Count > 0
                 ? $"casts {SpellNames(spells)}; its buff counts as on while that is on you."
                 : $"casts no spell RynthAi can check; it is used every {BuffItemRules.ClampRepeatMinutes(c.RepeatMinutes)} min."));
+        }
+    }
+
+    /// <summary>
+    /// A built-in a server adds itself (Thorsten's, Nuhmudira's): its spell is read once from the one in
+    /// the pack, so its buff is known whatever the server gave it. Until then the listed spell counts.
+    /// </summary>
+    private void ReadBuiltInBuffItemSpells(IReadOnlyList<WorldObject> inventory)
+    {
+        foreach (var wo in inventory)
+        {
+            if (BuffItemRules.BuiltInName(wo.Name) is not string name || !BuffItemRules.ReadsItsSpell(name) || _builtInSpellsRead.ContainsKey(name)) continue;
+            if (!TryReadItemUseSpells(wo.Id, out var spells)) continue;
+            _builtInSpellsRead[name] = spells.ToArray();
+            _host.Log($"[RynthAi] Buff item: {name} " + (spells.Count > 0 ? $"casts {SpellNames(spells)}." : "shows no spell on the item; going by the listed one."));
         }
     }
 
@@ -226,7 +244,7 @@ public partial class BuffManager
     /// <summary>The list as the window and /ra buffitems list show it: every line, its pack count and what it is doing. Pump thread.</summary>
     public List<BuffItemRow> DescribeBuffItems()
     {
-        var entries = BuffItemEntry.Build(_settings.BlockedBuffItems, _settings.CustomBuffItems);
+        var entries = BuffItemEntry.Build(_settings.BlockedBuffItems, _settings.CustomBuffItems, _builtInSpellsRead);
         var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         if (_worldObjectCache != null)
         {

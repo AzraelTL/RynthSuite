@@ -19,7 +19,8 @@ internal static class ServerMenuTests
     private static void UniversalTabs()
     {
         var tabs = RynthCore.Plugin.RynthAi.MiniRemote.MiniRemoteTabs.Universal;
-        Check.Eq(tabs.Length, 2, "RynthAi's own tabs: Pets and Crafting (the ILT tabs are RynthILT's)");
+        Check.Eq(tabs.Length, 3, "RynthAi's own tabs: Pets, Crafting, VTank import (the ILT tabs are RynthILT's)");
+        Check.Eq(tabs[2], "vtimport", "VTank import last");
         Check.Eq(tabs[0], "pets", "Pets leads the tab bar");
         Check.Eq(tabs[1], "crafting", "Crafting second (tinker benches and Rings work on any server)");
         Check.Null(RynthCore.Plugin.RynthAi.MiniRemote.MiniRemoteTabs.Parse("quests"), "no Quests tab: RynthOracle has it (2026-10-13)");

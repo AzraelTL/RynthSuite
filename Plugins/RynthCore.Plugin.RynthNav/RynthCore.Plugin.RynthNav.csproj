@@ -48,6 +48,9 @@
     <Compile Include="..\Shared\UseAudit.cs" Link="Shared\UseAudit.cs" />
     <!-- Text in the world on the Nav3D buffer (the path markers' labels; RynthAi's waypoint labels use it too). -->
     <Compile Include="..\Shared\Nav3DText.cs" Link="Shared\Nav3DText.cs" />
+    <Compile Include="..\Shared\NavMarkerArt.cs" Link="Shared\NavMarkerArt.cs" />
+    <Compile Include="..\Shared\NavMarkerArt.Mesh.cs" Link="Shared\NavMarkerArt.Mesh.cs" />
+    <Compile Include="..\Shared\NavMarkerArt.Comet.cs" Link="Shared\NavMarkerArt.Comet.cs" />
     <!-- Install folders (RynthAi's NavProfiles, where "save as nav route" writes). Read only. -->
     <Compile Include="..\Shared\RynthInstallPaths.cs" Link="Shared\RynthInstallPaths.cs" />
     <!-- How a chat command answers (2026-10-28): the shared reply queue and colours. -->

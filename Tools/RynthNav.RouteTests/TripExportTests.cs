@@ -29,6 +29,7 @@ internal static partial class Program
         Run(nameof(SaveRefusesToOverwrite), SaveRefusesToOverwrite);
         Run(nameof(MarkersBuiltFromTheTrip), MarkersBuiltFromTheTrip);
         Run(nameof(MarkersEmitNearTheCharacter), MarkersEmitNearTheCharacter);
+        Run(nameof(MarkersBeaconStyle), MarkersBeaconStyle);
         Run(nameof(MarkersNextWaypointAdvances), MarkersNextWaypointAdvances);
         Run(nameof(MarkersClearOffTheTrip), MarkersClearOffTheTrip);
         Run(nameof(PlanMarkersGoAtTheGoal), PlanMarkersGoAtTheGoal);
@@ -60,6 +61,22 @@ internal static partial class Program
         uint lb = start.Landblock;
         uint cell = (lb << 16) | 0x0001;
         return new PlannedTrip(id, steps, goal, goalNs, goalEw, startOnMap, start, cell, recalls, enterPortal, enterName);
+    }
+
+    private sealed class MeshRecorder : IMarkerSink, RynthCore.Plugin.Shared.INavMeshSink
+    {
+        public readonly List<uint> Lines = new();
+        public int Tris, Corners;
+        public bool WhiteLight;
+        public bool HasMesh => true;
+        public void Mesh(ReadOnlySpan<RynthCore.Plugin.Shared.NavCorner> corners, uint flags)
+        {
+            Corners += corners.Length;
+            foreach (var c in corners) if (flags == 1 && c.Argb >= 0xC8FFFFFF && (c.Argb & 0xFFFFFF) == 0xFFFFFF) WhiteLight = true;
+        }
+        public void Ring(float x, float y, float z, float radius, float thickness, uint colorArgb) { }
+        public void Line(float x1, float y1, float z1, float x2, float y2, float z2, float thickness, uint colorArgb) => Lines.Add(colorArgb);
+        public void Triangle(float x1, float y1, float z1, float x2, float y2, float z2, float x3, float y3, float z3, uint colorArgb) => Tris++;
     }
 
     private sealed class Recorder : IMarkerSink
@@ -351,6 +368,41 @@ internal static partial class Program
         PathMarkers.Emit(dense, new MarkerView(1100, 1000, 1, 100, false, false), cap);
         Check(cap.Rings.Count <= PathMarkers.MaxWaypointRings + 1 && cap.Lines.Count <= PathMarkers.MaxLines, $"capped ({cap.Rings.Count} rings, {cap.Lines.Count} lines)");
         Check(cap.Rings.Count(r => r.C == PathMarkers.NextColor) == 1, "the next waypoint in red");
+    }
+
+    // The Beacon style (Plugins/Shared/NavMarkerArt.cs), the default in the game.
+    private static void MarkersBeaconStyle()
+    {
+        var (trip, path) = MarkerTrip();
+        MarkerSnapshot s = PathMarkers.Build(trip, path, null);
+        WorldPt landing = WorldPt.FromMap(20.3, 20);
+        var rec = new Recorder();
+        int drawn = PathMarkers.Emit(s, new MarkerView(landing.X, landing.Y, 5.0, -1, false, true, true, 12.5, true), rec);
+        Check(drawn > 3 && rec.Rings.Count == 0 && rec.Tris > 100, $"beacon: {drawn} markers in {rec.Tris} triangles, no engine rings");
+        Check(rec.Lines[0].C == PathMarkers.GuideColor, "beacon: the guide line still goes in first");
+
+        var many = new List<Mark>();
+        for (int i = 0; i < 200; i++) many.Add(new Mark(new WorldPt(1000 + i, 1000, 1), i % 20 == 19 ? MarkKind.Portal : MarkKind.Waypoint, i % 20 == 19 ? "PORTAL" : "", 0, true));
+        var dense = new MarkerSnapshot(5, true, many.ToArray());
+        var cap = new Recorder();
+        PathMarkers.Emit(dense, new MarkerView(1100, 1000, 1, 100, false, false, true, 12.5, true, 0.5f), cap);
+        Check(cap.Tris <= PathMarkers.BeaconTriangleBudget && cap.Tris > 800, $"beacon: a dense trip keeps to its budget ({cap.Tris} of {PathMarkers.BeaconTriangleBudget})");
+        Check(cap.Lines.Count <= PathMarkers.MaxLines, $"beacon: lines capped ({cap.Lines.Count})");
+
+        // With the mesh call: everything there, the comet only while moving.
+        MeshRecorder Mesh(bool motion)
+        {
+            var r = new MeshRecorder();
+            PathMarkers.Emit(dense, new MarkerView(1100, 1000, 1, 101, false, false, true, 100 * 3.3 + 0.8, motion), r);
+            return r;
+        }
+        MeshRecorder still = Mesh(false), moving = Mesh(true);
+        Check(still.Tris == 0 && still.Lines.Count == 0 && still.Corners > 3000 && still.Corners % 3 == 0, $"mesh: all through it ({still.Corners} corners)");
+        Check(!still.WhiteLight && moving.WhiteLight, "mesh: the comet with motion on, none with it off");
+
+        var none = new Recorder();
+        WorldPt far = WorldPt.FromMap(80, 80);
+        Check(PathMarkers.Emit(s, new MarkerView(far.X, far.Y, 0, -1, true, true, true, 1, true), none) == 0 && none.Tris == 0 && none.Lines.Count == 0, "beacon: nothing far from the trip");
     }
 
     private static void MarkersNextWaypointAdvances()

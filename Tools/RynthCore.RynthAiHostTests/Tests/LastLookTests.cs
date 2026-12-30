@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using RynthCore.Plugin.RynthAi;
@@ -27,6 +28,9 @@ internal static class LastLookTests
         r.Add("last look: the bow's own repeats are cancelled at the first look that finds a wall", RepeatsStopped);
         r.Add("last look: and for a target combat has let go, with combat off, or while another activity has the tick", RepeatsStoppedAnyway);
         r.Add("last look: nothing is attacked while the walls are still being read after login; Enable Raycasting off doesn't wait", WallsLoading);
+        r.Add("no game files: a monster nothing hurts is given up on after the no-progress time, as with the files; not while they are being read", NoFilesNoProgress);
+        r.Add("no game files: chat says which files are missing and where they go; a broken file is said differently", NoFilesSaid);
+        r.Add("no game files: spells that land nothing are counted, not while the files are being read", NoFilesNoDamageCasts);
         r.Add("last look: a position that can't be read is no clear line", UnknownIsNotClear);
         r.Add("last look: a monster held at the last look again and again is left out 5 s, not stood in front of", HeldTooLong);
         r.Add("portal in mid-fight: the seconds nothing can be sent are no stall, and the monster in front is no ghost", PortalIsNoStall);
@@ -41,6 +45,7 @@ internal static class LastLookTests
         /// <summary>What a look finds: (monster, how many looks this tick had before).</summary>
         public Func<int, int, bool> Wall = (_, _) => false;
         public int Looks;
+        public Action? EachTick;
 
         public Rig(int mode, bool second = false, MonsterRule? rule = null)
         {
@@ -105,6 +110,7 @@ internal static class LastLookTests
         {
             Ms += 60;
             Looks = 0;
+            EachTick?.Invoke();
             S.BotAction = "Combat";
             C.OnHeartbeat();
         }
@@ -232,6 +238,73 @@ internal static class LastLookTests
         off.S.EnableRaycasting = false;
         off.C.WallsLoading = () => true;
         Check.True(off.Until(() => off.Sent > 0), "the player turned the check off: " + off.Why());
+    }
+
+    // rynth-host for a client on a PC without Asheron's Call: the raycast never loads, which read as "still
+    // warming up" for the whole session, and the monster behind a wall was attacked for good.
+    private static void NoFilesNoProgress()
+    {
+        foreach (var (mode, how) in Ways)
+        {
+            using var rig = new Rig(mode);
+            rig.C.LosBlockedOverride = null;
+            rig.S.EnableRaycasting = true;
+            rig.S.TargetNoProgressTimeoutSec = 4;   // before the stall watchdog and the out-of-reach check have their say
+            rig.S.BlacklistAttempts = 1000;   // only the no-progress time may end it
+            rig.C.WallsLoading = () => false;
+            rig.EachTick = () => rig.C.OnServerObjectUpdate(Mob);   // the server talks about it: no ghost
+            bool GaveUp() => FakeHost.Chat.Any(l => l.Contains("No progress on", StringComparison.Ordinal));
+            Check.True(rig.Until(() => rig.Sent > 0), how + ": without the files it still attacks: " + rig.Why());
+            Check.False(rig.Until(GaveUp, 45), how + ": not after 2.7 s");
+            Check.True(rig.Until(GaveUp, 45), how + ": given up after 4 s of no damage: " + rig.Why());
+
+            using var slow = new Rig(mode);
+            slow.C.LosBlockedOverride = null;
+            slow.S.EnableRaycasting = true;
+            slow.S.TargetNoProgressTimeoutSec = 4;
+            slow.C.WallsLoading = () => true;
+            slow.EachTick = () => slow.C.OnServerObjectUpdate(Mob);
+            Check.False(slow.Until(GaveUp, 300), how + ": still being read after 18 s: the monster isn't blamed");
+        }
+    }
+
+    private static void NoFilesSaid()
+    {
+        string dir = Path.Combine(AppContext.BaseDirectory, "no-files-test");
+        Directory.CreateDirectory(dir);
+        string cell = Path.Combine(dir, "client_cell_1.dat"), portal = Path.Combine(dir, "client_portal.dat");
+        File.Delete(cell); File.Delete(portal);
+        string Said()
+        {
+            var geo = new GeometryLoader();
+            Check.False(geo.Initialize(dir), "not loaded");
+            return string.Join("\n", RynthAiPlugin.NoWallsLines(geo));
+        }
+        Check.True(Said().Contains("weren't found", StringComparison.Ordinal), "an empty folder: not found");
+        File.WriteAllBytes(portal, new byte[16]);
+        string s = Said();
+        Check.True(s.Contains("client_portal.dat and client_cell_1.dat", StringComparison.Ordinal), "only one of them: names both: " + s);
+        File.WriteAllBytes(cell, new byte[16]);
+        s = Said();
+        Check.True(s.Contains("couldn't be read", StringComparison.Ordinal), "there but broken: another line: " + s);
+        Directory.Delete(dir, true);
+    }
+
+    private static void NoFilesNoDamageCasts()
+    {
+        int Dropped(bool loading)
+        {
+            using var rig = new Rig(CombatMode.Magic);
+            rig.S.EnableRaycasting = true;
+            rig.S.BlacklistAttempts = 3;
+            rig.S.BlacklistCastSettleMs = 0;
+            rig.C.WallsLoading = () => loading;
+            rig.C.EngageForTest(unchecked((int)Mob));
+            for (int i = 0; i < 6; i++) { rig.Ms += 1000; rig.C.RecordOffensiveCast(unchecked((int)Mob)); }
+            return FakeHost.Chat.Count(l => l.Contains("casts with no damage", StringComparison.Ordinal));
+        }
+        Check.Eq(Dropped(loading: false), 1, "no files: three casts that land nothing set it aside");
+        Check.Eq(Dropped(loading: true), 0, "while they are being read: not counted");
     }
 
     private static void UnknownIsNotClear()

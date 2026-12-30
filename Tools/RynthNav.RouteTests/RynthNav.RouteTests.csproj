@@ -21,6 +21,7 @@
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthNav\Atlas.cs" Link="Linked\Atlas.cs" />
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthNav\AtlasStore.cs" Link="Linked\AtlasStore.cs" />
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthNav\NavReplies.cs" Link="Linked\NavReplies.cs" />
+    <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthNav\WandChoice.cs" Link="Linked\WandChoice.cs" />
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthNav\ArrowGuide.cs" Link="Linked\ArrowGuide.cs" />
     <!-- One target at a time (TargetSwitchTests). -->
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthNav\TargetSwitch.cs" Link="Linked\TargetSwitch.cs" />
@@ -44,6 +45,9 @@
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthNav\PathMarkers.cs" Link="Linked\PathMarkers.cs" />
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthNav\NavRouteExport.cs" Link="Linked\NavRouteExport.cs" />
     <Compile Include="..\..\Plugins\Shared\Nav3DText.cs" Link="Linked\Nav3DText.cs" />
+    <Compile Include="..\..\Plugins\Shared\NavMarkerArt.cs" Link="Linked\NavMarkerArt.cs" />
+    <Compile Include="..\..\Plugins\Shared\NavMarkerArt.Mesh.cs" Link="Linked\NavMarkerArt.Mesh.cs" />
+    <Compile Include="..\..\Plugins\Shared\NavMarkerArt.Comet.cs" Link="Linked\NavMarkerArt.Comet.cs" />
     <!-- The route maker's parts that need no navmesh (RouteMakerTests): requests, jobs, loop order and
          the nav file, routeinfo, a plan's figures, the building outlines. -->
     <Compile Include="..\..\Plugins\RynthCore.Plugin.RynthNav\RouteRequest.cs" Link="Linked\RouteRequest.cs" />

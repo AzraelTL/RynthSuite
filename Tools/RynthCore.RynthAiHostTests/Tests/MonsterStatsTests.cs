@@ -1140,6 +1140,6 @@ internal static class MonsterStatsTests
         Check.True(error.Length == 0 && alone.Windows.Length == 1 && alone.Windows[0].Id == "monsterstats", "without the dashboard (Classic look)");
         SectionManifest none = SectionManifestParser.Parse("RynthAi", SectionsManifest.Build(SectionsManifest.Views(), SectionsManifest.OwnSections), out _);
         Check.Eq(none.Windows.Length, 0, "an engine before v89: no window declared");
-        Check.Eq(none.Contributions.Length, 5, "the section views are unchanged");
+        Check.Eq(none.Contributions.Length, 6, "the section views are unchanged");
     }
 }

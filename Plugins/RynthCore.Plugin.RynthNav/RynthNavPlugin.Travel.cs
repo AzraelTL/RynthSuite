@@ -887,6 +887,7 @@ public sealed partial class RynthNavPlugin
         if (!Host.HasGetLiveObjectIds || !Host.HasUseObject) return;
         uint me = Host.HasGetPlayerId ? Host.GetPlayerId() : 0;
         if (me == 0) return;
+        var packCasters = new System.Collections.Generic.List<uint>();
         foreach (uint id in Host.GetLiveObjectIds())
         {
             if (!Host.TryGetItemType(id, out uint type) || (type & ItemTypeCaster) == 0) continue;
@@ -894,11 +895,12 @@ public sealed partial class RynthNavPlugin
             if (wielder == me) return;   // already in hand: the stance is refused for another reason
             bool mine = container == me
                 || (container != 0 && Host.TryGetObjectOwnershipInfo(container, out uint outer, out _, out _) && outer == me);
-            if (!mine) continue;
-            Host.UseFor(id, "Recall", "wield a caster for the recall spell", UseKind.Asked);
-            Host.Log($"[RynthNav] recall: wielding caster 0x{id:X8}");
-            return;
+            if (mine) packCasters.Add(id);
         }
+        uint pick = _wandChoice.Pick(packCasters, NowMs);   // not one the server has refused
+        if (pick == 0) return;
+        Host.UseFor(pick, "Recall", "wield a caster for the recall spell", UseKind.Asked);
+        Host.Log($"[RynthNav] recall: wielding caster 0x{pick:X8}");
     }
 
     // ── Saving ───────────────────────────────────────────────────────────────
@@ -1087,7 +1089,7 @@ public sealed partial class RynthNavPlugin
         "/rnav pause — stop walking, keep the trip on the map (drive by hand meanwhile) | resume — carry on\n" +
         "/rnav times — how long this character's trips take (run speed, portals, recalls, portal space)\n" +
         "/rnav avoid — show; avoid portals on|off|<m> | walls on|off|<m> | corners <m>\n" +
-        "/rnav markers on|off | markers clear | markers labels on|off | markers guide on|off — the trip on the ground (clear: this trip's, now)\n" +
+        "/rnav markers on|off | markers clear | markers labels on|off | markers guide on|off | markers style beacon|classic | markers motion on|off — the trip on the ground (clear: this trip's, now)\n" +
         "/rnav mesh on|off | floor on|off | walls on|off | radius <m> | triangles <n> — draw the navmesh: green floor, red walls\n" +
         "/rnav saveroute [name] [overwrite] — save the last trip as a RynthAi nav route (NavProfiles)\n" +
         "/rnav makeroute <name> to <place|coords> [overwrite] — plan a trip and save it as a nav route in one go, no walking\n" +

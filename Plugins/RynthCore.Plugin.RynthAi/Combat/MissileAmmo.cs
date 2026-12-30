@@ -153,13 +153,14 @@ internal static class MissileAmmo
     ///      <paramref name="demoteId"/> (the stack just taken off the other launcher: it is that one's);
     ///   4. the element: <paramref name="elementRank"/> (lower = better) of the element the
     ///      launcher would do with it; ammo of no known element counts as Pierce;
-    ///   5. quality (Deadly > Greater > plain), then the stack already wielded, then list / pack order.
+    ///   5. ammo named <paramref name="sameAs"/>, the kind the launcher was shooting when its stack ran out;
+    ///   6. quality (Deadly > Greater > plain), then the stack already wielded, then list / pack order.
     /// </summary>
     public static AmmoCandidate? Choose(int launcherType, string launcherElement, IReadOnlyList<AmmoCandidate> pack,
-        Func<string, int> elementRank, int demoteId = 0)
+        Func<string, int> elementRank, int demoteId = 0, string sameAs = "")
     {
         AmmoCandidate? best = null;
-        (int, int, int, int, int, int, int, int) bestKey = default;
+        (int, int, int, int, int, int, int, int, int) bestKey = default;
         for (int i = 0; i < pack.Count; i++)
         {
             var a = pack[i];
@@ -170,6 +171,7 @@ internal static class MissileAmmo
                        a.Untyped ? 1 : 0,
                        demoteId != 0 && a.Id == demoteId ? 1 : 0,
                        elementRank(e.Length > 0 ? e : "Pierce"),
+                       sameAs.Length > 0 && SameKind(a.Name, sameAs) ? 0 : 1,
                        -a.Quality,
                        a.Wielded ? 0 : 1,
                        a.Listed ? a.ListIndex : 100000 + i);
@@ -178,18 +180,25 @@ internal static class MissileAmmo
         return best;
     }
 
+    /// <summary>Two stacks are the same kind of ammo: the same name, ignoring case and spaces.</summary>
+    public static bool SameKind(string a, string b) => AmmoRecipes.Normalize(a ?? "") == AmmoRecipes.Normalize(b ?? "");
+
     /// <summary>
-    /// An element ranking for <see cref="Choose"/>: the Monsters rule's damage type first (when
-    /// set), then the weakness tie groups from weakest; anything else after. With neither, all equal.
+    /// An element ranking for <see cref="Choose"/>: the Monsters rule's damage type first (when set),
+    /// then <paramref name="launcherElement"/>, the elemental launcher's own (its damage bonus counts only
+    /// with ammo of its element, and a fire bow picked for a monster kept shooting Pierce arrows:
+    /// R-20261229-211734-7c76), then the weakness tie groups from weakest; anything else after. With none
+    /// of them, all equal.
     /// </summary>
-    public static Func<string, int> RankBy(string ruleElement, IReadOnlyList<List<string>>? weakGroups)
+    public static Func<string, int> RankBy(string ruleElement, IReadOnlyList<List<string>>? weakGroups, string launcherElement = "")
     {
         return e =>
         {
             if (ruleElement.Length > 0 && e == ruleElement) return 0;
+            if (launcherElement.Length > 0 && e == launcherElement) return 1;
             if (weakGroups != null)
                 for (int g = 0; g < weakGroups.Count; g++)
-                    if (weakGroups[g].Contains(e)) return 1 + g;
+                    if (weakGroups[g].Contains(e)) return 2 + g;
             return 1000;
         };
     }

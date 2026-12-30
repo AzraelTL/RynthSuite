@@ -112,13 +112,13 @@ internal static class SectionsTests
         Check.True(views.All(v => v.Server.Length == 0), "every view is every world's: no server's tab is listed by RynthAi");
         foreach (string tab in new[] { "gear", "charms", "banking", "games", "vaulted", "character" })
             Check.False(views.Any(v => v.Surface == SectionsManifest.SurfaceOf(tab)), tab + ": not RynthAi's (RynthILT lists its own tabs)");
-        Check.Eq(SectionsManifest.OwnSections.Length, 0, "no section of RynthAi's own (Games went with RynthILT's tabs)");
+        Check.Eq(SectionsManifest.OwnSections.Length, 1, "one section of RynthAi's own: VTank import");
 
         string json = SectionsManifest.Build(views, SectionsManifest.OwnSections);
         SectionManifest m = SectionManifestParser.Parse("RynthAi", json, out string error);
         Check.Eq(error, string.Empty, "no parse error");
-        Check.Eq(m.Contributions.Length, 5, "Session stats, Pets, Crafting, Spells, Fellowship");
-        Check.Eq(m.Sections.Length, 0, "no own sections");
+        Check.Eq(m.Contributions.Length, 6, "Session stats, Pets, Crafting, Spells, Fellowship, VTank import");
+        Check.Eq(m.Sections.Length, 1, "the VTank import section");
         for (int i = 0; i < views.Count; i++)
         {
             SectionsManifest.View v = views[i];

@@ -922,6 +922,7 @@ public sealed partial class RynthAiPlugin
         TakeChestKeyRequest();           // the Item Tool's chest looter (RynthAiPlugin.ItemTool.cs)
         TakeManualChest(settings);       // Pickup with macro off (RynthAiPlugin.ChestLoot.cs)
         TickManualChestReopen(settings, CorpseNowMs);   // ... and its one reopen of a chest the client closed
+        HoldLootChestOpen(CorpseNowMs);  // AC's range check stays off the chest being looted
 
         // ── Macro off / looting disabled / nav-boost — full stop and reset ──
         // Must come before the Buffing check so that turning off the macro always
@@ -1500,6 +1501,9 @@ public sealed partial class RynthAiPlugin
 
             double dist = _objectCache.Distance(playerId, candidate.Id);
             if (dist > maxMeters)
+                continue;
+            // Camp holding a spot: only corpses within its loot reach of the spot (RynthAiPlugin.Camp.cs).
+            if (!CampAllowsLootAt(candidate.Id))
                 continue;
 
             // Your own corpse beats any other corpse in range, whatever the distances.
@@ -4042,7 +4046,7 @@ public sealed partial class RynthAiPlugin
                 continue;
 
             double dist = _objectCache.Distance(playerId, candidate.Id);
-            if (dist <= maxMeters)
+            if (dist <= maxMeters && CampAllowsLootAt(candidate.Id))   // Camp: within its loot reach of the spot
             {
                 _lootableInRange.Add(candidate.Id);
                 if (!_corpseWaitingSince.ContainsKey(candidate.Id))

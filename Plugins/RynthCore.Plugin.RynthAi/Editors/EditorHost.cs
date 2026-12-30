@@ -78,6 +78,8 @@ internal static class EditorHost
     {
         get
         {
+            if (!OperatingSystem.IsWindows())
+                return System.Runtime.InteropServices.NativeLibrary.TryLoad("cimgui", typeof(ImGuiNET.ImGui).Assembly, null, out IntPtr h) ? h : IntPtr.Zero;
             IntPtr m = GetModuleHandleA("RynthCore.cimgui.dll");
             return m != IntPtr.Zero ? m : GetModuleHandleA("cimgui.dll");
         }

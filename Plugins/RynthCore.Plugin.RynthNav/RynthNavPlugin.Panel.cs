@@ -168,7 +168,8 @@ public sealed partial class RynthNavPlugin
           .Append(",\"triangles\":").Append(_meshBudget).Append(",\"drawn\":").Append(_meshDrawn).Append('}');
         PlannedTrip? trip = _trip;
         sb.Append(",\"markers\":{\"on\":").Append(_markersOn ? 1 : 0).Append(",\"labels\":").Append(_markerLabels ? 1 : 0)
-          .Append(",\"guide\":").Append(_markerGuide ? 1 : 0).Append(",\"shown\":").Append(trip != null && _tripShown ? 1 : 0)
+          .Append(",\"guide\":").Append(_markerGuide ? 1 : 0)
+          .Append(",\"beacon\":").Append(_markerBeacon ? 1 : 0).Append(",\"motion\":").Append(_markerMotion ? 1 : 0).Append(",\"shown\":").Append(trip != null && _tripShown ? 1 : 0)
           .Append(",\"status\":\"").Append(Esc(_markerStatus)).Append("\"}");
         // Someone inside a dungeon (RynthNavPlugin.Inside.cs): the walk inside handed to RynthAi, on or off, and
         // whether it fights on the way (off: a walk only).

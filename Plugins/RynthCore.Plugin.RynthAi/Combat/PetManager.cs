@@ -68,7 +68,7 @@ namespace RynthCore.Plugin.RynthAi;
 /// essence is summoned anyway (ACE puts a passive pet away for a combat pet, and answers "is
 /// already active" for a combat pet, which then holds the slot).
 /// </summary>
-internal sealed class PetManager
+internal sealed partial class PetManager
 {
     private readonly RynthCoreHost    _host;
     private readonly LegacyUiSettings _settings;
@@ -572,6 +572,7 @@ internal sealed class PetManager
                 GoIdle();
                 return;
             }
+            if (OnSummoningTooLow(text)) return;
             // "The <item> cannot be used": not a pet essence (or not one this character may use).
             // Nothing started, so no essence waits on it; the rest of the list is tried now.
             if (text.Contains("cannot be used", StringComparison.OrdinalIgnoreCase))
@@ -745,8 +746,9 @@ internal sealed class PetManager
         // Best essence for the monster being fought first (Damage panel pet choice:
         // a specific essence, an element, or Auto = lowest learned resist), then the
         // rest in Items-panel order as fallbacks.
-        foreach (int deviceId in OrderDevicesForTarget(CombatDevices(EnumeratePetDevices(), now)))
+        foreach (int deviceId in UsableFirst(OrderDevicesForTarget(CombatDevices(EnumeratePetDevices(), now))))
         {
+            if (RefusedForSkill(deviceId, now)) continue;   // PetManager.SkillGate.cs
             if (_deviceCooldownUntil.TryGetValue(deviceId, out long until) && now < until)
                 continue;
 

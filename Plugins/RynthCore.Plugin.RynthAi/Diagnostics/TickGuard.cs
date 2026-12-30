@@ -49,6 +49,7 @@ internal enum TickStep
     BuffsAndVitals,
     ReloadBlocker,
     PatrolReroute,
+    Camp,
     AutoVendor,
     AutoTrade,
     TradeShop,

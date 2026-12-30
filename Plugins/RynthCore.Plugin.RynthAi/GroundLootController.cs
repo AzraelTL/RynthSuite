@@ -141,6 +141,8 @@ public sealed partial class RynthAiPlugin
             double dist = _objectCache.Distance(playerId, wo.Id);
             if (dist > maxMeters)
                 continue;
+            if (!CampAllowsLootAt(wo.Id))   // Camp holding a spot: within its loot reach of the spot
+                continue;
             if (!_objectCache.IsOnGround(wo.Id))
                 continue;
 

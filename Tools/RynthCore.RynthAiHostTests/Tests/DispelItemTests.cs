@@ -54,7 +54,7 @@ internal static class DispelItemTests
         // It stayed on: looked at after the verify time, not counted again.
         System.Threading.Thread.Sleep((int)BuffManager.DispelVerifyMs + 200);
         Check.False(b.TryDispelItem(), "the rune didn't take it off");
-        Check.True(FakeHost.Logs.Any(l => l.Contains("stayed on after the rune")), "said once");
+        Check.True(FakeHost.Logs.Any(l => l.Contains("stayed on after the dispel item")), "said once");
         System.Threading.Thread.Sleep((int)(BuffManager.DispelGapMs - BuffManager.DispelVerifyMs) + 300);
         Check.False(b.TryDispelItem(), "past the gap: not used again on the same debuff");
         Check.Eq(FakeHost.Uses.Count(u => u == Rune), 1, "still once");

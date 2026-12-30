@@ -110,6 +110,18 @@ public class MissileCraftingManager
     /// could equip ammo for the launcher being swapped away from, or start a craft mid-swap.
     /// </summary>
     public Func<bool>? HoldWhile { get; set; }
+    /// <summary>
+    /// While this says true no ammo is made or wielded: the Universal Quiver charm shoots from the empty slot, and
+    /// ammo wielded here would be used up first (CombatManager.UniversalQuiverActive).
+    /// </summary>
+    public Func<bool>? NoAmmoNeeded { get; set; }
+    /// <summary>
+    /// The name of the ammo the launcher (its id) was last shooting, "" = not known (CombatManager.AmmoKindOf).
+    /// With the slot empty, more of it comes first: carried, then made (not in a fight), then whatever is best.
+    /// </summary>
+    public Func<int, string>? KindWanted { get; set; }
+    // The kind the empty-slot path is making more of; it is wielded once made, whatever else the pack has.
+    private string _craftKind = string.Empty;
 
     /// <summary>
     /// Set by the plugin (RynthAiPlugin.FightIsOn): true while a fight is on. Crafting holds combat
@@ -223,19 +235,22 @@ public class MissileCraftingManager
         return look;
     }
 
-    private AmmoLook LookTopOff(List<WorldObject> inv)
+    /// <param name="only">Only this ammo (its name): the stacks carried of it and the bundles that make it.</param>
+    internal AmmoLook LookMore(string only) => LookTopOff(GetInventory(), only);
+
+    private AmmoLook LookTopOff(List<WorldObject> inv, string only = "")
     {
         if (!TryGetWieldedMissileCategory(inv, out WeaponCategory category, out _))
             return new AmmoLook(false, _lastWeaponCategory, 0, false, null, 0, "no bow, crossbow or atlatl in hand");
         _lastWeaponCategory = category;
-        int carried = CountAmmo(inv, category);
+        int carried = CountAmmo(inv, category, only);
         bool wielded = HasWieldedAmmo(inv, category);
 
         var fletching = _charSkills?[AcSkillType.Fletching];
         if (fletching != null && fletching.Training < 2)
             return new AmmoLook(true, category, carried, wielded, null, 0, "Fletching is untrained");
         int skill = fletching?.Buffed ?? 250;
-        var best = AmmoRecipes.BestCraftable(inv.Select(i => i.Name), category, skill, out var tooHard, Tier);
+        var best = AmmoRecipes.BestCraftable(inv.Select(i => i.Name), category, skill, out var tooHard, Tier, only);
         if (best == null)
         {
             string why = tooHard != null
@@ -252,13 +267,14 @@ public class MissileCraftingManager
     }
 
     /// <summary>Loose ammo for the launcher: the stack in the quiver and every stack in the packs.</summary>
-    private int CountAmmo(List<WorldObject> inv, WeaponCategory category)
+    private int CountAmmo(List<WorldObject> inv, WeaponCategory category, string only = "")
     {
         int n = 0;
         var seen = new HashSet<int>();
         foreach (var item in WornCandidates(inv))
         {
             if (!seen.Add(item.Id) || !IsLooseAmmo(item, category)) continue;
+            if (only.Length > 0 && !MissileAmmo.SameKind(item.Name, only)) continue;
             n += Math.Max(1, item.Values(LongValueKey.StackCount, 1));
         }
         return n;
@@ -281,15 +297,17 @@ public class MissileCraftingManager
     /// <paramref name="ended"/> hears how it ended and the combines made, and returns what the summary
     /// adds (the next try). Returns "" or why not.
     /// </summary>
-    internal string StartTopOff(int target, bool manual, string why, Func<KitStopKind, int, string>? ended)
+    /// <param name="only">Make only this ammo (one that ran out); target then counts that kind alone.</param>
+    internal string StartTopOff(int target, bool manual, string why, Func<KitStopKind, int, string>? ended, string only = "")
     {
         if (!_settings.EnableMissileCrafting) return "Enable Missile Crafting is off";
         if (State != CraftState.Idle) return "ammo crafting is already under way";
         if (HoldWhile?.Invoke() == true) return "a launcher swap is under way";
+        if (NoAmmoNeeded?.Invoke() == true) return "the Universal Quiver charm is on, no ammo is needed";
         if (InFight()) return "a fight is on";
         var inv = GetInventory(forceRefresh: true);
-        AmmoLook look = LookTopOff(inv);
-        LastLook = look;
+        AmmoLook look = LookTopOff(inv, only);
+        if (only.Length == 0) LastLook = look;
         if (!look.Launcher || look.Recipe == null || look.Combines <= 0) return look.PackWhy;
         if (look.Carried >= target) return $"{look.CarriedText} carried already (makes up to {target})";
 
@@ -434,7 +452,7 @@ public class MissileCraftingManager
     private void ProcessIdle()
     {
         if ((RynthClock.Now - _lastAmmoCheck).TotalMilliseconds < AMMO_CHECK_INTERVAL_MS) return;
-        if (HoldWhile?.Invoke() == true) return;
+        if (HoldWhile?.Invoke() == true || NoAmmoNeeded?.Invoke() == true) return;
         _lastAmmoCheck = RynthClock.Now;
 
         var inv = GetInventory(forceRefresh: true);
@@ -470,6 +488,31 @@ public class MissileCraftingManager
         // A better kind in the pack was passed over for skill: say so, so it is never a surprise.
         if (bestCraftable != null && tooHard != null)
             ChatLog(SkippedForSkill(tooHard, bestCraftable, fletching?.Buffed ?? 250));
+
+        // More of the ammo the launcher was shooting comes first (R-20261229-211734-7c76): carried, then made.
+        // In a fight nothing is made while there is other ammo: that goes on, and more is made between fights.
+        _craftKind = string.Empty;
+        string kind = TryGetWieldedMissileCategory(inv, out _, out WorldObject? inHand) ? KindWanted?.Invoke(inHand!.Id) ?? string.Empty : string.Empty;
+        if (kind.Length > 0)
+        {
+            var more = inv.FirstOrDefault(i => IsLooseAmmo(i, category) && MissileAmmo.SameKind(i.Name, kind));
+            if (more != null)
+            {
+                _equipTargetId = more.Id;
+                ChatNote($"Equipping {more.Name}");
+                SetState(CraftState.EquippingAmmo);
+                return;
+            }
+            var again = (fletching?.Training ?? 2) >= 2 && !InFight()
+                ? AmmoRecipes.BestCraftable(inv.Select(i => i.Name), category, fletching?.Buffed ?? 250, out _, Tier, kind)
+                : null;
+            if (again != null)
+            {
+                _craftKind = kind;
+                StartCrafting(again, inv, upgrade: inv.Any(i => IsLooseAmmo(i, category)));
+                return;
+            }
+        }
 
         int bestExistingPriority = 0;
         WorldObject? bestExistingAmmo = null;
@@ -921,6 +964,7 @@ public class MissileCraftingManager
         foreach (var item in inventory)
         {
             if (!IsLooseAmmo(item, category)) continue;
+            if (_craftKind.Length > 0 && MissileAmmo.SameKind(item.Name, _craftKind)) return item;
             int pri = GetAmmoPriority(item, category);
             if (pri > bestPri) { bestPri = pri; best = item; }
         }
@@ -962,6 +1006,7 @@ public class MissileCraftingManager
         _combinesCompleted = 0;
         _totalCombines = 0;
         _craftIsUpgrade = false;
+        _craftKind = string.Empty;
         _pendingBundlePairs.Clear();
     }
 

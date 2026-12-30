@@ -11,6 +11,10 @@
 //  until the server sends the member again. Until then the member is not picked, so a
 //  heal that landed (or a server that stopped sending) can't make RynthAi cast again
 //  and again at a stale low number. Pump thread only.
+//  The hold has a limit (2026-12-28): a heal that fizzled changes nothing, so the server
+//  sends nothing, and the member was never helped again. After HoldLimitMs the member is a
+//  pick again; each cast that goes unanswered doubles the limit, so a server that sends
+//  nothing at all costs few casts.
 //
 //  Top off (2026-12-18, optional, off by default): a member who dipped under a line and was
 //  cast on stays a pick for that vital after the line, until it reaches the line's "to" level
@@ -37,6 +41,7 @@ internal sealed class FellowVitalsBook
         public uint Health, Stamina, Mana;
         public DateTime UpdatedAt;
         public DateTime CastAt = DateTime.MinValue;   // RynthAi's last cast at this member
+        public int Unanswered;                        // casts in a row with no update from the server after them
 
         /// <summary>The top-off run for each vital (Health, Stamina, Mana).</summary>
         internal readonly TopOffRun[] TopOff = new TopOffRun[3];
@@ -52,6 +57,10 @@ internal sealed class FellowVitalsBook
 
         /// <summary>Cast at since the server last sent this member: its numbers are from before that cast.</summary>
         public bool AwaitingUpdate => CastAt != DateTime.MinValue && UpdatedAt <= CastAt;
+
+        /// <summary>Held after a cast: waiting for an update, and not yet for HoldLimitMs (doubled per unanswered cast).</summary>
+        public bool Held(DateTime now) => AwaitingUpdate
+            && (now - CastAt).TotalMilliseconds < HoldLimitMs * (1 << Math.Clamp(Unanswered - 1, 0, HoldDoublings));
     }
 
     /// <summary>A member's top-off run for one vital: begun by a cast, ended as the class comment says.</summary>
@@ -65,7 +74,22 @@ internal sealed class FellowVitalsBook
     /// <summary>A top-off run with no cast for this long lapses (the member walked off, or healed himself).</summary>
     internal const double TopOffHoldMs = 30000;
 
+    /// <summary>How long a member with no update after a cast is held (a cast and the server's answer take about 3 s).</summary>
+    internal const double HoldLimitMs = 6000;
+    private const int HoldDoublings = 3;   // 6, 12, 24, then 48 s
+
     private readonly Dictionary<uint, Member> _members = new();
+
+    /// <summary>When the server last sent any member (ourselves included): the updates are coming.</summary>
+    public DateTime LastHeardAt { get; private set; } = DateTime.MinValue;
+
+    /// <summary>A member cast at longer than <paramref name="ms"/> ago with no update since.</summary>
+    public bool AnyAwaitingLongerThan(double ms, DateTime now)
+    {
+        foreach (Member m in _members.Values)
+            if (m.AwaitingUpdate && (now - m.CastAt).TotalMilliseconds >= ms) return true;
+        return false;
+    }
 
     public int Count => _members.Count;
     public IEnumerable<Member> Members => _members.Values;
@@ -95,16 +119,20 @@ internal sealed class FellowVitalsBook
         mem.MaxHealth = maxH; mem.MaxStamina = maxS; mem.MaxMana = maxM;
         mem.Health = h; mem.Stamina = s; mem.Mana = m;
         mem.UpdatedAt = now;
+        mem.Unanswered = 0;
+        LastHeardAt = now;
     }
 
     public void Remove(uint id) => _members.Remove(id);
 
     public void Clear() => _members.Clear();
 
-    /// <summary>RynthAi cast at <paramref name="id"/>: hold it until the server sends it again.</summary>
+    /// <summary>RynthAi cast at <paramref name="id"/>: hold it until the server sends it again (or the limit passes).</summary>
     public void NoteCast(uint id, DateTime now)
     {
-        if (_members.TryGetValue(id, out Member? m)) m.CastAt = now;
+        if (!_members.TryGetValue(id, out Member? m)) return;
+        m.CastAt = now;
+        m.Unanswered++;
     }
 
     /// <summary>As above, and the cast's vital and the % it was cast at start or extend that vital's top-off run.</summary>
@@ -112,6 +140,7 @@ internal sealed class FellowVitalsBook
     {
         if (!_members.TryGetValue(id, out Member? m)) return;
         m.CastAt = now;
+        m.Unanswered++;
         m.TopOff[(int)vital] = new TopOffRun { On = true, LevelAtCast = pctAtCast, CastAt = now };
     }
 
@@ -139,7 +168,7 @@ internal sealed class FellowVitalsBook
             int bestPct = int.MaxValue;
             foreach (Member m in _members.Values)
             {
-                if (m.Id == selfId || m.MaxHealth == 0 || m.Health == 0 || m.AwaitingUpdate) continue;
+                if (m.Id == selfId || m.MaxHealth == 0 || m.Health == 0 || m.Held(now)) continue;
                 if (v == FellowVital.Stamina && m.MaxStamina == 0) continue;
                 if (v == FellowVital.Mana && m.MaxMana == 0) continue;
                 int pct = m.Pct(v);
@@ -160,7 +189,7 @@ internal sealed class FellowVitalsBook
                 int bestPct = int.MaxValue;
                 foreach (Member m in _members.Values)
                 {
-                    if (m.Id == selfId || m.MaxHealth == 0 || m.Health == 0 || m.AwaitingUpdate) continue;
+                    if (m.Id == selfId || m.MaxHealth == 0 || m.Health == 0 || m.Held(now)) continue;
                     if (v == FellowVital.Stamina && m.MaxStamina == 0) continue;
                     if (v == FellowVital.Mana && m.MaxMana == 0) continue;
                     ref TopOffRun run = ref m.TopOff[(int)v];

@@ -59,6 +59,9 @@ internal static class ImGuiNativeBinding
         if (!string.Equals(libraryName, "cimgui", StringComparison.OrdinalIgnoreCase) &&
             !string.Equals(libraryName, LegacyModule, StringComparison.OrdinalIgnoreCase))
             return IntPtr.Zero;
+        // RynthHost on Linux (DreamWeave Web, 2026-12-28): there is no kernel32 to ask, and the throw came out of the first
+        // ImGui call, so every window said "Waiting for RynthAi". The default search finds the one libcimgui the host loaded.
+        if (!OperatingSystem.IsWindows()) return IntPtr.Zero;
 
         string bound = EngineModule;
         IntPtr module = GetModuleHandleA(EngineModule);

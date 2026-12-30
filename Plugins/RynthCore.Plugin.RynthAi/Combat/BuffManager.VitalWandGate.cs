@@ -80,6 +80,7 @@ public partial class BuffManager
                     return NoteWandGateRefusal(label, what, "Stamina to Mana never swaps in a fight");
                 }
             }
+            else if (label == LabelDispel) allowed = "a dispel (asked for only out of a fight without a caster in hand)";
             else if (label == LabelHealOthers)
             {
                 // Heal Others (2026-12-14): no kit or potion of ours can heal someone else.

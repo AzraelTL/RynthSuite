@@ -28,6 +28,7 @@ internal static class BuffItemsTests
     public static void Register(Runner r)
     {
         r.Add("buff items (host): a blocked built-in isn't used, an allowed one is, only while its buff is off", BlockedBuiltIn);
+        r.Add("buff items (host): Nuhmudira's built-in goes by the spell its item says it casts", BuiltInReadsItsSpell);
         r.Add("buff items (host): a custom item's spell is read from the item; its buff on/off decides", CustomItemSpell);
         r.Add("buff items (host): an item with no spell is used on its repeat time; none in the pack, none used", TimerAndPack);
         r.Add("buff items (host): Add selected item / add by name / an unappraised item asks for its appraisal", AddPaths);
@@ -104,6 +105,24 @@ internal static class BuffItemsTests
         Check.Eq(rig.Check().Count, 0, "Use Buff Items off: nothing at all");
     });
 
+    private static void BuiltInReadsItsSpell() => Run(() =>
+    {
+        const uint Nuhmudira = 0x80000777;
+        var rig = new Rig(() =>
+        {
+            FakeHost.Names.Remove(Benediction);
+            FakeHost.Names.Remove(Favor);
+            FakeHost.Names[Nuhmudira] = "Nuhmudira's Lesser Benediction";
+            FakeHost.DataIds[(Nuhmudira, 28)] = 3204;   // not the listed one
+        });
+        Check.True(rig.Check().SequenceEqual(new[] { Nuhmudira }), "its buff is off: used, with nothing added to the list");
+        rig.Wait(20);
+        Check.Eq(rig.Check(3204).Count, 0, "the spell its item casts is on: not used again");
+        rig.Wait(20);
+        Check.True(rig.Check().SequenceEqual(new[] { Nuhmudira }), "that ran out: used again");
+        Check.True(rig.B.DescribeBuffItems().Single(r => r.Name.StartsWith("Nuhmudira")).BuiltIn, "a built-in line in the list");
+    });
+
     private static void CustomItemSpell() => Run(() =>
     {
         var rig = new Rig();
@@ -178,7 +197,7 @@ internal static class BuffItemsTests
         Check.True(BuffItemRules.FindCustom(rig.S.CustomBuffItems, "Not In My Pack") is { SpellsRead: false }, "spells read later");
 
         var rows = rig.B.DescribeBuffItems();
-        Check.Eq(rows.Count, 3 + 4, "the list: three built-ins and four of the player's");
+        Check.Eq(rows.Count, 5 + 4, "the list: five built-ins and four of the player's");
         Check.True(rows.First(r => r.Name == "Not In My Pack").Status == "not in your pack", "a missing item says so");
         Check.True(rows.First(r => r.Name == "Odd Draught").Status == "reading its spell", "the unappraised one waits");
     });

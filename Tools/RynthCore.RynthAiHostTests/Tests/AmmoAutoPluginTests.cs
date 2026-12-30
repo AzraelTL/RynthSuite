@@ -32,6 +32,7 @@ internal static class AmmoAutoPluginTests
         r.Add("ammo when low (plugin): an empty quiver between fights - the top-off wields the arrows it made", EquipsIntoEmptySlot);
         r.Add("ammo when low (plugin): blockers - no launcher, untrained, too hard, a launcher swap, Missile Crafting off, enough carried", Blockers);
         r.Add("ammo when low (plugin): /ra ammo make works with the macro off; /ra ammo stop stops it (10 min wait)", MakeNowAndStop);
+        r.Add("ammo that ran out (R-20261229-211734-7c76): more of it is made between fights, with Make ammo when low off", MakesWhatRanOut);
         r.Add("ammo when low: a combine's yield - 100 for a plain bundle, 1000 for a wrapped one", Yields);
     }
 
@@ -56,7 +57,8 @@ internal static class AmmoAutoPluginTests
         private static readonly DateTime Epoch = new(2026, 11, 23, 12, 0, 0);
 
         public Rig(int quiver = 40, int bundles = 10, int fletching = 400, int training = 3, bool bow = true,
-                   string heads = "Bundle of Greater Arrowheads", string shafts = "Bundle of Arrowshafts", int pack = 0)
+                   string heads = "Bundle of Greater Arrowheads", string shafts = "Bundle of Arrowshafts", int pack = 0,
+                   string quiverName = "Greater Arrow")
         {
             Bot = new TickIsolationTests.Bot(combat: true, heal: false, arrange: () =>
             {
@@ -74,7 +76,7 @@ internal static class AmmoAutoPluginTests
                 }
                 if (quiver > 0)
                 {
-                    Item(Quiver, "Greater Arrow", AmmoSlot, quiver);
+                    Item(Quiver, quiverName, AmmoSlot, quiver);
                     FakeHost.Wielded[Quiver] = AmmoSlot;
                 }
                 if (pack > 0) { Item(PackArrows, "Greater Arrow", AmmoSlot, pack); FakeHost.Containers[PackArrows] = Player; }
@@ -318,7 +320,7 @@ internal static class AmmoAutoPluginTests
             var rig = new Rig(quiver: 40);
             rig.Fight = true;
             string why = (string)typeof(MissileCraftingManager).GetMethod("StartTopOff", BindingFlags.Instance | BindingFlags.NonPublic)!
-                .Invoke(rig.Cm, new object?[] { 300, false, "test", null })!;
+                .Invoke(rig.Cm, new object?[] { 300, false, "test", null, "" })!;
             Check.Eq(why, "a fight is on", "StartTopOff refuses in a fight");
             Check.False(rig.Cm.IsCrafting, "nothing started");
         }
@@ -372,6 +374,37 @@ internal static class AmmoAutoPluginTests
             Check.False(rig.PeaceAsked, "off: no peace mode asked for");
             Check.Eq(rig.Status, "off", "status: off");
             Check.Eq(rig.Lines.Count, 0, "off: nothing said: " + Show(rig.Lines));
+        }
+        finally { Done(); }
+    }
+
+    private static void MakesWhatRanOut()
+    {
+        try
+        {
+            // Other arrows are on, standing in for the Greater Arrows that ran out.
+            var rig = new Rig(quiver: 40, quiverName: "Spectral Armor Piercing Arrow");
+            rig.S.MakeAmmoWhenLow = false;
+            const BindingFlags F = BindingFlags.Instance | BindingFlags.NonPublic;
+            rig.Combat.InHandOverride = () => unchecked((int)Bow);
+            var kinds = (Dictionary<int, AmmoCandidate>)typeof(CombatManager).GetField("_ammoKind", F)!.GetValue(rig.Combat)!;
+            for (int i = 0; i < 30; i++) rig.Tick();
+            Check.Eq(rig.Combines, 0, "nothing ran out: nothing made");
+
+            kinds[unchecked((int)Bow)] = new AmmoCandidate(1, "Greater Arrow", 1, "Pierce", false, 100, -1, false);
+            typeof(CombatManager).GetField("_ammoOwedFor", F)!.SetValue(rig.Combat, unchecked((int)Bow));
+            typeof(CombatManager).GetField("_ammoStandIn", F)!.SetValue(rig.Combat, "Spectral Armor Piercing Arrow");
+            Check.Eq(rig.Combat.AmmoOwed, "Greater Arrow", "Greater Arrows are owed");
+            rig.MonsterAt(10);
+            for (int i = 0; i < 80; i++) rig.Tick();
+            Check.Eq(rig.Combines, 0, "a monster near: nothing made yet");
+            rig.Combat.SetScannedTargetsForTests(Array.Empty<CombatManager.ScannedTarget>());
+            for (int i = 0; i < 400 && rig.Combines < 2; i++) rig.Tick();
+            rig.TickUntil(() => !rig.Cm.IsCrafting);
+            Check.Eq(rig.Combines, 2, "quiet: two combines: " + Show(rig.Lines) + " / " + rig.Status);
+            Check.True(rig.Lines.Any(l => l.Contains("Greater Arrow ran out")), "says why: " + Show(rig.Lines));
+            for (int i = 0; i < 60; i++) rig.Tick(5_000);
+            Check.Eq(rig.Combines, 2, "there are some again: no more made");
         }
         finally { Done(); }
     }

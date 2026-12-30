@@ -81,6 +81,8 @@ internal sealed partial class NavigationEngine
     private const double ResumeMovedYards    = 10.0;   // moved less while paused: carry on to the same waypoint
     private const double ResumeTeleportYards = 400.0;  // moved more: a teleport, which the portal handling owns
     private int    _linearDir  = 1;
+    /// <summary>The way a Linear route is being walked: 1 out, -1 back (the markers point that way).</summary>
+    internal int LinearDirection => _linearDir;
     private bool   _inPause;
     private int    _pauseIdx = -1;     // the Pause waypoint _pauseUntil belongs to
     private long   _pauseUntil;

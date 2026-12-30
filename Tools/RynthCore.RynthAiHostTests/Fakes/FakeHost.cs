@@ -252,6 +252,12 @@ internal static unsafe class FakeHost
     /// <summary>Opt-in (set before Create): CloseContainer (API v76; the host then reports at
     /// least v76) and GetGroundContainerId (answering <see cref="GroundContainer"/>).</summary>
     public static bool CloseContainerCalls;
+    /// <summary>Opt-in: RequestFellowshipUpdates (v106), counted in <see cref="FellowAsks"/>.</summary>
+    public static bool FellowUpdateCalls;
+    public static int FellowAsks;
+    /// <summary>API v108 HoldContainerOpen (opt-in), and every call: the container and the milliseconds (0 = the hold ends).</summary>
+    public static bool HoldContainerCalls;
+    public static readonly List<(uint Id, uint Ms)> Holds = new();
     /// <summary>Every CloseContainer (container id), in order (opt-in with <see cref="CloseContainerCalls"/>).</summary>
     public static readonly List<uint> Closes = new();
     /// <summary>The container the client has open (GetGroundContainerId), 0 = none.</summary>
@@ -315,6 +321,9 @@ internal static unsafe class FakeHost
 
     /// <summary>Opt-in: install the Nav3D calls (clear, ring, line, triangle) and record them.</summary>
     public static bool Nav3DCalls;
+    /// <summary>Opt-in: Nav3DAddMesh (v107): each call's flags and corners.</summary>
+    public static bool Nav3DMeshCalls;
+    public static readonly List<(uint Flags, RynthCore.PluginSdk.Nav3DVertex[] Corners)> Nav3DMeshes = new();
     public static readonly List<(float X, float Y, float Z, float Radius, uint Color)> Nav3DRings = new();
     public static readonly List<(float X1, float Y1, float Z1, float X2, float Y2, float Z2, float Thick, uint Color)> Nav3DLines = new();
     public static readonly List<(float X1, float Y1, float Z1, float X2, float Y2, float Z2, float X3, float Y3, float Z3, uint Color)> Nav3DTriangles = new();
@@ -326,7 +335,7 @@ internal static unsafe class FakeHost
 #if !RYNTHILT_TESTS
         RynthCore.Plugin.RynthAi.EquippedState.Invalidate();
 #endif
-        Nav3DCalls = false; Nav3DRings.Clear(); Nav3DLines.Clear(); Nav3DTriangles.Clear();
+        Nav3DMeshCalls = false; Nav3DMeshes.Clear(); Nav3DCalls = false; Nav3DRings.Clear(); Nav3DLines.Clear(); Nav3DTriangles.Clear();
         Names.Clear(); Positions.Clear(); ItemTypes.Clear();
         Ints.Clear(); Doubles.Clear(); Quads.Clear(); Bools.Clear(); Strings.Clear();
         Skills.Clear(); SkillLevels.Clear(); Attributes.Clear();
@@ -351,7 +360,8 @@ internal static unsafe class FakeHost
         SalvageCalls = false; ExternalMoves.Clear(); SalvageAdds.Clear(); SalvageExecutes.Clear();
         RefuseSalvageAdd.Clear(); OnSalvageExecute = null; Wielded.Clear(); _panelItems.Clear();
         SalvageDirectCalls = false; SalvageDirects.Clear(); SalvageDirectAnswer = null; OnSalvageDirect = null;
-        CloseContainerCalls = false; Closes.Clear(); GroundContainer = 0;
+        FellowUpdateCalls = false; FellowAsks = 0;
+        HoldContainerCalls = false; Holds.Clear(); CloseContainerCalls = false; Closes.Clear(); GroundContainer = 0;
         SelectedItem = 0;
         ObjectHeadings.Clear();
         UseOnCalls = false; UsesOn.Clear();
@@ -559,6 +569,21 @@ internal static unsafe class FakeHost
         {
             api.Version = Math.Max(api.Version, 74u);
             api.GetVTankStateFn = (IntPtr)(delegate* unmanaged[Cdecl]<int*, int>)&GetVTankState;
+        }
+        if (Nav3DMeshCalls)
+        {
+            api.Version = Math.Max(api.Version, 107u);
+            api.Nav3DAddMeshFn = (IntPtr)(delegate* unmanaged[Cdecl]<RynthCore.PluginSdk.Nav3DVertex*, int, uint, int>)&Nav3DAddMesh;
+        }
+        if (FellowUpdateCalls)
+        {
+            api.Version = Math.Max(api.Version, 106u);
+            api.RequestFellowshipUpdatesFn = (IntPtr)(delegate* unmanaged[Cdecl]<int>)&RequestFellowshipUpdates;
+        }
+        if (HoldContainerCalls)
+        {
+            api.Version = Math.Max(api.Version, 108u);
+            api.HoldContainerOpenFn = (IntPtr)(delegate* unmanaged[Cdecl]<uint, uint, int>)&HoldContainerOpen;
         }
         if (CloseContainerCalls)
         {
@@ -913,7 +938,7 @@ internal static unsafe class FakeHost
     private static uint GetPlayerId() => PlayerIdValue;
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    private static void Nav3DClear() { Nav3DRings.Clear(); Nav3DLines.Clear(); Nav3DTriangles.Clear(); }
+    private static void Nav3DClear() { Nav3DMeshes.Clear(); Nav3DRings.Clear(); Nav3DLines.Clear(); Nav3DTriangles.Clear(); }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static void Nav3DAddRing(float x, float y, float z, float radius, float thick, uint color) => Nav3DRings.Add((x, y, z, radius, color));
@@ -925,6 +950,13 @@ internal static unsafe class FakeHost
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static void Nav3DAddTriangle(float x1, float y1, float z1, float x2, float y2, float z2, float x3, float y3, float z3, uint color)
         => Nav3DTriangles.Add((x1, y1, z1, x2, y2, z2, x3, y3, z3, color));
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static int Nav3DAddMesh(RynthCore.PluginSdk.Nav3DVertex* corners, int count, uint flags)
+    {
+        Nav3DMeshes.Add((flags, new ReadOnlySpan<RynthCore.PluginSdk.Nav3DVertex>(corners, count).ToArray()));
+        return 1;
+    }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static uint GetSelectedItemId() => SelectedItem;
@@ -1070,6 +1102,12 @@ internal static unsafe class FakeHost
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static int CloseContainer(uint id) { Closes.Add(id); return 1; }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static int HoldContainerOpen(uint id, uint ms) { Holds.Add((id, ms)); return 1; }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static int RequestFellowshipUpdates() { FellowAsks++; return 1; }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static uint GetGroundContainerId() => GroundContainer;

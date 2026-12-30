@@ -1198,7 +1198,7 @@ function Actions.Blank(options, callback) end
 ---@param enabled boolean
 ---@return RynthLua.Action
 function Actions.SetAutorun(enabled, options, callback) end
----A tell by object id ("/t Name, message").
+---A tell by object id. An NPC that answers to a word hears it too.
 ---@param object RynthLua.ObjectRef
 ---@param message string
 ---@return RynthLua.Action

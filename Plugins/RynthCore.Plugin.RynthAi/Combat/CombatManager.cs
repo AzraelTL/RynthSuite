@@ -319,8 +319,8 @@ public partial class CombatManager : IDisposable
 
     /// <summary>
     /// True = leave this monster (its id) out of the scan. The hunt fence answers true for a monster
-    /// outside its circle (RynthAiPlugin.FenceSkipsTarget). The target being fought and a forced one
-    /// are never asked. Null = never skip.
+    /// outside its circle (RynthAiPlugin.FenceSkipsTarget), Camp for one too far from the spot it holds
+    /// (RynthAiPlugin.CampSkipsTarget). The target being fought and a forced one are never asked. Null = never skip.
     /// </summary>
     public Func<int, bool>? SkipTarget { get; set; }
 
@@ -1256,7 +1256,7 @@ public partial class CombatManager : IDisposable
         }
 
         bool hasAmmo = false;
-        try { hasAmmo = HasWieldedAmmo(); } catch { hasAmmo = false; }
+        try { hasAmmo = MissileCanFire(); } catch { hasAmmo = false; }
 
         return new()
         {
@@ -1470,6 +1470,8 @@ public partial class CombatManager : IDisposable
             if (IsPlayerOrPet != null && IsPlayerOrPet(wo.Id)) continue;
             // The hunt fence (RynthAiPlugin.HuntFence.cs): a monster outside it is left alone. The one
             // being fought is kept.
+            // Camp (RynthAiPlugin.Camp.cs): while it holds a spot, a monster too far from the spot is left
+            // alone, so melee doesn't chase out of the room. The one being fought is kept.
             if (!isEngaged && !isForced && SkipTarget != null && SkipTarget(wo.Id)) continue;
             // Left out below for a reason that can hide a monster worth fighting: noted for the
             // lock line's "passed over" (CombatManager.PassedOver.cs). In range, not the target.
@@ -3036,8 +3038,10 @@ public partial class CombatManager : IDisposable
     /// target — blacklist accrual must be suppressed here, otherwise the first
     /// mobs after login get sidelined for BlacklistTimeoutSec (default 300s)
     /// and nav runs the bot straight past them.
+    /// Only while the files are being read (<see cref="WallsLoading"/>): without them (rynth-host on a PC
+    /// without Asheron's Call) this was true all session, and a monster nothing could hurt was fought for good.
     /// </summary>
-    private bool RaycastWarmingUp => _settings.EnableRaycasting && !RaycastInitialized;
+    private bool RaycastWarmingUp => _settings.EnableRaycasting && !RaycastInitialized && WallsLoading?.Invoke() != false;
 
     /// <summary>
     /// Judge the cast awaiting a verdict. A cast becomes a "miss" only once
@@ -4765,7 +4769,7 @@ public partial class CombatManager : IDisposable
             }
 
             // Don't attack in missile mode without ammo
-            if (CurrentCombatMode == CombatMode.Missile && !HasWieldedAmmo())
+            if (CurrentCombatMode == CombatMode.Missile && !MissileCanFire())
             {
                 _lastMissileNoAmmoAt = RynthClock.Now;   // waiting on ammo is not a stall
                 LastCombatSkipReason = "no-ammo";      // D4 record-only
@@ -8655,7 +8659,7 @@ public partial class CombatManager : IDisposable
             _heldAtWall = false;
 
             // Don't fire in missile mode without ammo — let crafting manager handle it
-            if (isMissile && !HasWieldedAmmo())
+            if (isMissile && !MissileCanFire())
                 return false;
 
             // The server's attack is still bound to another mob that may be alive: ACE

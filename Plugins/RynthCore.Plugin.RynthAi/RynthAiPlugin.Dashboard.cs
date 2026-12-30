@@ -334,6 +334,9 @@ internal sealed class DashboardBridge : IDashboardHost
     public RechargeVital RechargeHeld => _p.RechargeHeld;
     public void SetRechargeHold(RechargeVital vitals, bool on) => Queue(() => _p.SetRechargeHold(vitals, on));
     public void ToggleSortWindow() => Queue(() => _p.SendSortCommand(string.Empty));
+    public void ToggleCamp() => Queue(_p.ToggleCamp);
+    public bool CampActive => _p.CampActive;
+    public void ToggleCampPanel() => _p.ToggleCampPanel();
     public void StartPatrol() => Queue(_p.HandleDungeonNavPatrol);
     public void ToggleHunt() => Queue(_p.ToggleHunt);
     public bool HuntActive => _p.HuntActive;

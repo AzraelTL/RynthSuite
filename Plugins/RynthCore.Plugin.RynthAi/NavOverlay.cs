@@ -12,6 +12,13 @@ internal static class NavLabelModes
     public static int Clamp(int mode) => mode is >= Off and <= Names ? mode : Off;
 }
 
+/// <summary>Settings ▸ Navigation ▸ "Marker Style" (LegacyUiSettings.NavMarkerStyle).</summary>
+internal static class NavMarkerStyles
+{
+    public const int Beacon = 0, Classic = 1;
+    public static int Clamp(int style) => style == Classic ? Classic : Beacon;
+}
+
 /// <summary>
 /// One tick's waypoint labels and guide line, worked out from the route on the plugin tick and
 /// then never changed: the emit step reads only this, never the route's lists. Positions are in
@@ -214,12 +221,12 @@ internal static class NavOverlay
     /// Each label as filled strokes (triangles). Returns the number of triangles used (at most
     /// <see cref="MaxLabelTriangles"/>).
     /// </summary>
-    public static int EmitLabels(NavOverlayFrame frame, INav3DSink sink)
+    public static int EmitLabels(NavOverlayFrame frame, INav3DSink sink, uint activeColor = ActiveLabelColor)
     {
         int tris = 0;
         foreach (NavLabel l in frame.Labels)
         {
-            if (!EmitLabel(l, frame.PlayerX, frame.PlayerZ, sink, ref tris)) break;
+            if (!EmitLabel(l.Color == ActiveLabelColor ? l with { Color = activeColor } : l, frame.PlayerX, frame.PlayerZ, sink, ref tris)) break;
         }
         return tris;
     }

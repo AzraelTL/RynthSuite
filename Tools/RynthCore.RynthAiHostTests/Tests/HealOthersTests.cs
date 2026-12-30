@@ -24,6 +24,8 @@ internal static class HealOthersTests
     {
         r.Add("heal others: off by default; on, Heal Other goes at the member under Heal Others At", OffByDefaultThenHeals);
         r.Add("heal others: a member cast at waits for the server's next update before another cast", HeldUntilUpdate);
+        r.Add("heal others: a cast the server never answers holds the member only so long, longer each time", HoldHasALimit);
+        r.Add("heal others: asks the server for the members' vitals when it comes on and when they stop", AsksForUpdates);
         r.Add("heal others: out of range or out of sight, dead, or ourselves: left alone", RangeSightDeadSelf);
         r.Add("heal others: health first, the lowest first; then stamina; infuse only while our mana can spare it", Order);
         r.Add("heal others: nothing castable backs off instead of holding the tick", NothingCastableBacksOff);
@@ -36,9 +38,10 @@ internal static class HealOthersTests
         r.Add("heal others top off: stamina and mana have their own To; settings load, default off", TopOffOtherVitalsAndSettings);
     }
 
-    private static (BuffManager B, LegacyUiSettings S, PlayerVitalsCache V) Rig(Action<LegacyUiSettings>? set = null)
+    private static (BuffManager B, LegacyUiSettings S, PlayerVitalsCache V) Rig(Action<LegacyUiSettings>? set = null, bool fellowCalls = false)
     {
         FakeHost.Reset();
+        FakeHost.FellowUpdateCalls = fellowCalls;
         FakeHost.WeaponCalls = true;
         FakeHost.CombatModeValue = CombatMode.Magic;
         foreach (var row in SpellTable.Rows) FakeHost.Spellbook.Add((uint)row.Id);
@@ -109,6 +112,92 @@ internal static class HealOthersTests
         System.Threading.Thread.Sleep(5);
         Member(r.B, Bob, "Bob", 90);
         Check.False(r.B.CheckOthersVitals(), "healed over the line: nothing");
+    }
+
+    private static void HoldHasALimit()
+    {
+        DateTime t = RynthClock.Now;
+        try
+        {
+            RynthClock.TestNow = () => t;
+            var r = Rig(s => s.HealOthersOn = true);
+            Member(r.B, Bob, "Bob", 30);
+            t = t.AddSeconds(1);
+            Check.True(r.B.CheckOthersVitals(), "first cast (it fizzles: the server sends nothing)");
+            t = t.AddSeconds(5);
+            Check.False(r.B.CheckOthersVitals(), "5 s: still held");
+            t = t.AddSeconds(2);
+            Check.True(r.B.CheckOthersVitals(), "7 s with no word: helped again");
+            t = t.AddSeconds(7);
+            Check.False(r.B.CheckOthersVitals(), "the second unanswered cast holds twice as long");
+            t = t.AddSeconds(6);
+            Check.True(r.B.CheckOthersVitals(), "13 s: again");
+            t = t.AddSeconds(1);
+            Member(r.B, Bob, "Bob", 35);
+            t = t.AddSeconds(1);
+            Check.True(r.B.CheckOthersVitals(), "an update frees him at once");
+            t = t.AddSeconds(7);
+            Check.True(r.B.CheckOthersVitals(), "and the limit is back to its first length");
+            Check.Eq(FakeHost.Casts.Count, 5, "five casts");
+        }
+        finally { RynthClock.TestNow = null; }
+    }
+
+    private static void AsksForUpdates()
+    {
+        DateTime t = RynthClock.Now;
+        try
+        {
+            RynthClock.TestNow = () => t;
+            var r = Rig(fellowCalls: true);
+            void Run(double seconds) { for (double d = 0; d < seconds - 1e-9; d += 0.25) { t = t.AddSeconds(0.25); r.B.TickFellowUpdates(); } }
+
+            Run(20);
+            Check.Eq(FakeHost.FellowAsks, 0, "Heal Others off: never asked");
+            r.S.HealOthersOn = true;
+            Run(20);
+            Check.Eq(FakeHost.FellowAsks, 1, "on, in no fellowship: asked once");
+
+            // In a fellowship with the updates coming: nothing more is asked.
+            for (int i = 0; i < 40; i++) { Member(r.B, Bob, "Bob", 90); Run(1); }
+            Check.Eq(FakeHost.FellowAsks, 1, "40 s of updates: not asked again");
+
+            // The Fellowship panel was closed: the updates stop.
+            Run(4);
+            Check.Eq(FakeHost.FellowAsks, 2, "quiet for 5 s: asked again");
+            Run(20);
+            Check.Eq(FakeHost.FellowAsks, 6, "still quiet: every 5 s, no faster");
+
+            // A cast with no answer, while our own updates keep coming.
+            Member(r.B, Bob, "Bob", 30);
+            t = t.AddSeconds(5);
+            Member(r.B, Player, "Me", 100, dx: 0f);
+            int before = FakeHost.FellowAsks;
+            Check.True(r.B.CheckOthersVitals(), "Bob is healed");
+            Run(2);
+            Check.Eq(FakeHost.FellowAsks, before, "2 s after the cast: the answer may still come");
+            Run(1.25);
+            Check.Eq(FakeHost.FellowAsks, before + 1, "3 s and no word of Bob: asked");
+
+            r.S.IsMacroRunning = false;
+            before = FakeHost.FellowAsks;
+            Run(20);
+            Check.Eq(FakeHost.FellowAsks, before, "macro off: not asked");
+            r.S.IsMacroRunning = true;
+            Run(0.25);
+            Check.Eq(FakeHost.FellowAsks, before + 1, "macro on again: asked at once");
+
+            var old = Rig(s => s.HealOthersOn = true);   // an engine without the call
+            old.B.TickFellowUpdates();
+            Check.Eq(FakeHost.FellowAsks, 0, "an older engine: nothing sent");
+            Check.True(old.B.HealOthersStatus().Contains("Fellowship panel open"), "and status says to keep the panel open: " + old.B.HealOthersStatus());
+
+            // The heartbeat keeps them coming even while nothing can be cast.
+            var hb = Rig(s => s.HealOthersOn = true, fellowCalls: true);
+            hb.B.OnHeartbeat();
+            Check.Eq(FakeHost.FellowAsks, 1, "asked from the heartbeat");
+        }
+        finally { RynthClock.TestNow = null; }
     }
 
     private static void RangeSightDeadSelf()

@@ -48,7 +48,7 @@ internal sealed class AutorunAction : LuaAction
     }
 }
 
-/// <summary>SendTellById(id, message): a tell to that object, by its name ("/t Name, message").</summary>
+/// <summary>SendTellById(id, message): a tell to that object. An NPC hears it too (engine API v108); on an older engine it goes by name, which reaches players only.</summary>
 internal sealed class TellAction : LuaAction
 {
     public readonly uint ObjectId;
@@ -83,6 +83,12 @@ internal sealed class TellAction : LuaAction
 
     protected override bool Send(long now)
     {
+        if (Host.HasSendTellById)
+        {
+            if (Host.SendTellById(ObjectId, Message)) { Succeed(DynValue.True); return false; }
+            Fail(ActionErrors.Exception, "the game didn't take the tell");
+            return false;
+        }
         Host.TryGetObjectName(ObjectId, out string name);
         if (Host.HasInvokeChatParser && Host.InvokeChatParser($"/t {name}, {Message}")) { Succeed(DynValue.True); return false; }
         Fail(ActionErrors.Exception, "the chat parser didn't take the tell");

@@ -1161,6 +1161,20 @@ internal static class MetaTests
         RunAction(rig, A.EmbeddedNavRoute, "Patrol");
         Check.Eq(rig.Ra.Count, 0, "an embedded route named Patrol is used instead");
         Check.Eq(rig.S.CurrentNavPath, "<embedded:Patrol>", "...and loaded");
+
+        // "Camp": Camp (hold a free spot in this dungeon), as /ra camp on; a real route called Camp wins.
+        rig.Ra.Clear();
+        rig.S.CurrentRoute = new NavRouteParser();
+        RunAction(rig, A.EmbeddedNavRoute, "Camp");
+        Check.Eq(string.Join("|", rig.Ra), "/ra camp on", "Camp starts Camp");
+        Check.Eq(rig.S.CurrentRoute.Points.Count, 0, "...and loads no route itself");
+        rig.Ra.Clear();
+        RunAction(rig, A.EmbeddedNavRoute, " camp ");
+        Check.Eq(rig.Ra.Count, 1, "Camp: any case, spaces trimmed");
+        rig.Ra.Clear();
+        rig.S.EmbeddedNavs["Camp"] = once;
+        RunAction(rig, A.EmbeddedNavRoute, "Camp");
+        Check.Eq(rig.Ra.Count, 0, "an embedded route named Camp is used instead");
     }
 
     // The CQ meta family on DreamWeave (C:\Games\metaf\CQHunt~0.af, decompiled by metaf): VTank's

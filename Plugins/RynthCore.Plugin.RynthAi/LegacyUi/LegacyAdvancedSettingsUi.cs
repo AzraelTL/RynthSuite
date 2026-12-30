@@ -49,6 +49,7 @@ internal sealed class LegacyAdvancedSettingsUi
     }
     private static readonly string[] NavLabelModeNames = { "Off", "Numbers", "Numbers and names" };
     private static readonly string[] NavRingStyleNames = { "Flat", "Band" };
+    private static readonly string[] NavMarkerStyleNames = { "Beacon", "Classic" };
     private const string NavResumeNearestTip =
         "On: starting the macro, loading a Circular or Linear route, and carrying on after a fight, loot, buff or door\n" +
         "that moved you 10 yd or more all head for the closest waypoint on the route. A waypoint you have already\n" +
@@ -855,6 +856,13 @@ internal sealed class LegacyAdvancedSettingsUi
 
                 ImGui.Spacing();
                 ImGui.Checkbox("Cast Dispel Self", ref _settings.CastDispelSelf);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("A debuff on you: casts the best dispel you know that takes only harmful spells off.\n" +
+                                     "In a fight only with a caster in hand; otherwise after it.");
+                ImGui.Checkbox("Use Dispel Items", ref _settings.UseDispelItems);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("A debuff on you: uses any dispel item in your pack that takes only harmful spells off.\n" +
+                                     "One listed in Items with Type Dispel is used with this off too.");
                 ImGui.Checkbox("Auto Fellowship Management", ref _settings.AutoFellowMgmt);
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip("VTank's Auto Fellow Mgmt., saved with the profile. Metas read it (AutoFellowMgmt).");
@@ -984,9 +992,16 @@ internal sealed class LegacyAdvancedSettingsUi
                 ImGui.Spacing();
                 ImGui.Text("Nav Marker Display");
                 ImGui.SetNextItemWidth(120);
+                ImGui.Combo("Marker Style", ref _settings.NavMarkerStyle, NavMarkerStyleNames, NavMarkerStyleNames.Length);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Beacon: arrows along the path the way it is walked, a beam of light at the waypoint nav is heading for, icons for what happens at a point. Classic: plain rings and lines.");
+                ImGui.Checkbox("Marker Motion", ref _settings.NavMarkerMotion);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("The Beacon markers' moving parts. Off: the same markers, standing still.");
+                ImGui.SetNextItemWidth(120);
                 ImGui.Combo("Ring Style", ref _settings.NavRingStyle, NavRingStyleNames, NavRingStyleNames.Length);
                 if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip("Flat: thin rings lying on the floor, the same in every client. Band: the client's own ring.");
+                    ImGui.SetTooltip("For Marker Style Classic. Flat: thin rings lying on the floor, the same in every client. Band: the client's own ring.");
                 ImGui.SetNextItemWidth(120);
                 ImGui.SliderFloat("Ring Thickness", ref _settings.NavRingThickness, 1.0f, 16.0f, "%.0f");
                 ImGui.SetNextItemWidth(120);

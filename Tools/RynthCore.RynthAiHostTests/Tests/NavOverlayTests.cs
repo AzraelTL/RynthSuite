@@ -126,7 +126,7 @@ internal static class NavOverlayTests
             FakeHost.SetNavPosition(NS0, EW0);
             Px = FakeHost.PlayerPose.X;
             Py = FakeHost.PlayerPose.Y;
-            S = new LegacyUiSettings { CurrentRoute = route, ActiveNavIndex = active, NavHeightOffset = 0f, NavSlopeSink = 0f, NavRingStyle = 1 };   // Band: rings through Nav3DAddRing, triangles are labels
+            S = new LegacyUiSettings { CurrentRoute = route, ActiveNavIndex = active, NavHeightOffset = 0f, NavSlopeSink = 0f, NavMarkerStyle = NavMarkerStyles.Classic, NavRingStyle = 1 };   // Classic, Band: rings through Nav3DAddRing, triangles are labels
             if (labels != 0) S.NavLabelMode = labels;
             if (guide) S.NavGuideLine = true;
             R = new NavMarkerRenderer(FakeHost.Create(), S);
@@ -307,6 +307,18 @@ internal static class NavOverlayTests
         var chat = new Rig(Route(Pt(5, 0), new NavPoint { Type = T.Chat, ChatCommand = "hi" }, Pt(10, 0)), guide: true, active: 1);
         chat.Submit();
         Check.False(FakeHost.Nav3DLines.Any(l => l.Color == NavOverlay.GuideColor), "no guide to an action point (placeholder coordinates)");
+
+        // Every nav line of a tick, both renderers: the breadcrumb overlay used to draw a guide of its own,
+        // on by default, that the Guide Line setting never turned off.
+        foreach (bool on in new[] { true, false })
+        {
+            var both = new Rig(Route(Pt(5, 0), Pt(10, 4)), guide: on, active: 1);
+            both.Submit();
+            var host = FakeHost.Create();
+            new NavOverlayRenderer(host, both.S, new NavBreadcrumbTracker(host, both.S, _ => null, _ => { })).SubmitNav3D();
+            int fromFeet = FakeHost.Nav3DLines.Count(l => Math.Abs(l.X1 - both.Px) < 1e-3 && Math.Abs(l.Z1 - both.Py) < 1e-3);
+            Check.Eq(fromFeet, on ? 1 : 0, on ? "Guide Line on: one line from the character" : "Guide Line off: none");
+        }
     }
 
     private static void FrameIsSnapshot()

@@ -73,6 +73,7 @@ namespace RynthRadar
         public override void OnTick()
         {
             Things.Refresh(Host);
+            while (_world != null && _world.TryTakeNote(out string note)) Log("[RynthRadar] " + note);
             FollowRynthNavArrow();
             _set.SaveIfDue();
             _reply?.Flush();

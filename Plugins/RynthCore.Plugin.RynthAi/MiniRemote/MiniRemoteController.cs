@@ -162,6 +162,7 @@ internal sealed class MiniRemoteController
         {
             case MiniRemoteTabs.Pets: Pets.Render(); return true;
             case MiniRemoteTabs.Crafting: Crafting.Render(); return true;
+            case MiniRemoteTabs.VTankImport: Usd.Render(); return true;
             default: return false;
         }
     }

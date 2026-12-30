@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using RynthCore.Plugin.Shared;
 
 namespace RynthCore.Plugin.RynthNav;
@@ -18,8 +19,9 @@ public sealed partial class RynthNavPlugin
 
     private long _wandStartMs, _wandLastActMs;
     private bool _wandReady;
+    private readonly WandChoice _wandChoice = new();
 
-    private void BeginWand() { _wandReady = false; _wandStartMs = NowMs; _wandLastActMs = 0; }
+    private void BeginWand() { _wandReady = false; _wandStartMs = NowMs; _wandLastActMs = 0; _wandChoice.Reset(); }
 
     /// <summary>True once a caster is in hand (or there is none to wield, or it's taking too long).</summary>
     private bool PrepareWand(long now)
@@ -33,7 +35,8 @@ public sealed partial class RynthNavPlugin
             return _wandReady = true;
         }
 
-        uint inHand = 0, caster = 0, packCaster = 0;
+        uint inHand = 0, caster = 0;
+        var packCasters = new List<uint>();
         foreach (uint id in Host.GetLiveObjectIds())
         {
             if (!Host.TryGetObjectOwnershipInfo(id, out uint container, out uint wielder, out uint loc)) continue;
@@ -42,16 +45,28 @@ public sealed partial class RynthNavPlugin
             {
                 if (isCaster) caster = id; else if (inHand == 0) inHand = id;
             }
-            else if (isCaster && packCaster == 0)
+            else if (isCaster)
             {
                 bool mine = container == me
                     || (container != 0 && Host.TryGetObjectOwnershipInfo(container, out uint outer, out _, out _) && outer == me);
-                if (mine) packCaster = id;
+                if (mine) packCasters.Add(id);
             }
         }
         if (caster != 0) return _wandReady = true;            // a wand is in hand
-        if (packCaster == 0) return _wandReady = true;        // none carried: bare hands it is
+        if (packCasters.Count == 0) return _wandReady = true; // none carried: bare hands it is
         if (now - _wandLastActMs < WandStepMs) return false;
+
+        int errSeq = 0;
+        uint err = 0, errObject = 0;
+        if (Host.HasGetLastWeenieError && !Host.TryGetLastWeenieError(out errSeq, out err, out _, out errObject)) errSeq = 0;
+        uint dropped = _wandChoice.Judge(errSeq, err, errObject, now);
+        if (dropped != 0) Host.Log($"[RynthNav] recall: wand 0x{dropped:X8} won't wield, trying another");
+        uint packCaster = _wandChoice.Pick(packCasters, now);
+        if (packCaster == 0)
+        {
+            Host.Log("[RynthNav] recall: no carried wand will wield — casting with what's in hand");
+            return _wandReady = true;
+        }
         _wandLastActMs = now;
 
         if (inHand != 0)
@@ -64,6 +79,7 @@ public sealed partial class RynthNavPlugin
         bool sent = Host.HasWieldItem ? Host.WieldItem(packCaster, HeldSlot) : Host.HasUseObject && Host.UseFor(packCaster, "Recall", "wield a wand for the recall spell", UseKind.Asked);
         Host.Log($"[RynthNav] recall: wielding wand 0x{packCaster:X8}{(sent ? "" : " (not sent)")}");
         if (!sent) return _wandReady = true;
+        _wandChoice.Asked(packCaster, errSeq);
         return false;
     }
 }

@@ -44,6 +44,7 @@ internal static class ChestLootTests
         r.Add("chest loot: Pickup with macro off never takes from house storage or your own side pack", PickupWithMacroOffRefuses);
         r.Add("chest loot: Pickup with macro off leaves the chest open and says so with Leave the chest open (off by default: it closes it)", PickupLeavesChestOpen);
         r.Add("chest loot (R-20261120-173459-ea5d): Pickup with macro off taking nothing leaves the chest open, Leave the chest open or not", PickupTakingNothingLeavesOpen);
+        r.Add("chest loot (R-20261229-193409-3dad): AC's range check is held off the chest while it is looted, macro on or off, and let go once when done", RangeCheckHeldWhileLooting);
         r.Add("chest loot: reopening the chest loots it again (never marked done)", ReopenLootsAgain);
         r.Add("chest loot: a salvage-only item is left when no UST is carried, as on corpses", SalvageWithoutUstLeft);
         r.Add("loot (R-20261210-161434-5396): Loot Salvage Without A UST takes a salvage-only item with no UST and keeps it, off by default", SalvageWithoutUstTaken);
@@ -604,6 +605,34 @@ internal static class ChestLootTests
         LootGemAndFinish(b2, Gem);
         Check.Eq(FakeHost.Closes.Count, 1, "macro on: the chest is closed when done, as before");
         Check.False(FakeHost.Chat.Any(c => c.Contains("Left it open")), "macro on: no left-open line");
+    }
+
+    // The client closed a chest half way through because the character stood a step outside its use radius.
+    private static void RangeCheckHeldWhileLooting()
+    {
+        foreach (bool macro in new[] { true, false })
+        {
+            string what = macro ? "macro on" : "macro off";
+            BaseWorld();
+            FakeHost.HoldContainerCalls = true;
+            var bot = new Bot(FakeHost.Create(Player));
+            bot.S.IsMacroRunning = macro;
+            bot.Create(Chest, Gem, Spoon);
+            for (int i = 0; i < 20; i++) bot.Tick();
+            Check.Eq(FakeHost.Holds.Count, 0, $"{what}: a closed chest is not held");
+
+            bot.ServerOpens(Chest);
+            bot.TickUntil(() => bot.Moved(Gem));
+            Check.True(FakeHost.Holds.Count > 0 && FakeHost.Holds.All(h => h == (Chest, 5000u)), $"{what}: held while it is looted");
+            int before = FakeHost.Holds.Count;
+            FakeHost.Containers[Gem] = Player;
+            bot.TickUntil(() => FakeHost.Holds.Any(h => h.Ms == 0));
+            Check.Eq(FakeHost.Holds[^1], (Chest, 0u), $"{what}: let go when done");
+            int after = FakeHost.Holds.Count;
+            Check.True(after - before < 20, $"{what}: renewed about once a second, not every tick ({after - before})");
+            for (int i = 0; i < 50; i++) bot.Tick();
+            Check.Eq(FakeHost.Holds.Count, after, $"{what}: and nothing more after that");
+        }
     }
 
     // 2026.11.19.1: the player opened a chest by hand to take an item the profile leaves; the pickup matched

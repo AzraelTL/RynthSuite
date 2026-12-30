@@ -32,6 +32,8 @@ internal static class AmmoTests
         r.Add("ammo: the rules (AmmoType, thrown, names, prismatic)", Rules);
         r.Add("ammo: the choice (listed first, then the weak element, then quality)", Choice);
         r.Add("ammo (R-20261121-163725-da49): arrows already on are changed for a stack of a better element for the target, once per 15 s", ElementSwapInHand);
+        r.Add("ammo (R-20261229-211734-7c76): an elemental bow takes its own element's arrows; a plain bow goes by the weakness", BowElementFirst);
+        r.Add("ammo (R-20261229-211734-7c76): a stack runs out - the same kind first, else a stand-in until there is more of it", RanOut);
         r.Add("ammo: bow -> crossbow puts the arrows away and wields quarrels", BowToCrossbow);
         r.Add("ammo: no fitting ammo in the pack, no swap to that launcher (logged once)", NoAmmoNoSwap);
         r.Add("ammo: listed ammo is wielded first and is never taken for a weapon", ListedPreferred);
@@ -114,7 +116,7 @@ internal static class AmmoTests
             if (arrowsWielded) Wield(Arrows, AmmoSlot);
             FakeHost.Wcids[Monster] = Wcid;
             var host = FakeHost.Create();
-            var cache = FakeHost.MakeCache(host, Player, ids);
+            var cache = _cache = FakeHost.MakeCache(host, Player, ids);
             C = new CombatManager(host, S, cache);
             C.SetPlayerId(Player);
             C.SetDamageStores(null, Store);
@@ -125,6 +127,15 @@ internal static class AmmoTests
             C.AmmoOffSettleMs = 0;                            // the ticks here don't wait on the wall clock
             Target = new WorldObject(unchecked((int)Monster), "Test Dummy", AcObjectClass.Monster);
             List(Bow, Crossbow);
+        }
+
+        private readonly WorldObjectCache _cache;
+
+        /// <summary>The next pack walk is a fresh one; <paramref name="gone"/>: an item used up.</summary>
+        public void Rescan(uint gone = 0)
+        {
+            if (gone != 0) _cache.OnDeleteObject(gone);
+            typeof(WorldObjectCache).GetField("_lastDirectInventoryScan", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(_cache, DateTime.MinValue);
         }
 
         public void List(params uint[] ids) =>
@@ -187,6 +198,58 @@ internal static class AmmoTests
         plain.S.MonsterRules.Add(new MonsterRule { Name = "Default", DamageType = "Auto" });
         Check.True(plain.Tick(), "nothing to match: ready with the arrows on");
         Check.Eq(FakeHost.Moves.Count, 0, "no ammo moved");
+    }
+
+    private static void BowElementFirst()
+    {
+        var weak = new List<List<string>> { new() { "Pierce" }, new() { "Cold" } };
+        var pierce = new AmmoCandidate(1, "Spectral Armor Piercing Arrow", 1, "Pierce", false, 400, -1, true);
+        var fire = new AmmoCandidate(2, "Fire Arrow", 1, "Fire", false, 50, -1, false);
+        var pack = new List<AmmoCandidate> { pierce, fire };
+        Check.Eq(MissileAmmo.Choose(1, "Fire", pack, MissileAmmo.RankBy("", weak, "Fire"))?.Id, 2, "a fire bow: fire arrows, over a better kind and the weakness");
+        Check.Eq(MissileAmmo.Choose(1, "Fire", pack, MissileAmmo.RankBy("Pierce", weak, "Fire"))?.Id, 1, "the rule's damage type still comes first");
+        Check.Eq(MissileAmmo.Choose(1, "", pack, MissileAmmo.RankBy("", weak))?.Id, 1, "a plain bow: the weakness");
+
+        // The fire bow in hand with the last bow's arrows on, nothing known about the monster.
+        var rig = new Rig(quarrels: false, fireArrows: true);
+        FakeHost.Ints[(Bow, 45)] = 0x10;
+        rig.S.MonsterRules.Clear();
+        rig.S.MonsterRules.Add(new MonsterRule { Name = "Default", DamageType = "Auto" });
+        Check.False(rig.Tick(), "the plain arrows come off a fire bow");
+        Check.True(FakeHost.Moves.Count == 1 && FakeHost.Moves[0].Item1 == Arrows, "into the pack");
+        Rig.Unwield(Arrows);
+        rig.Tick();
+        Check.Eq(FakeHost.Uses.LastOrDefault(), FireArrows, "and the Fire arrows go on");
+
+        // A bow that only reads Pierce (no elemental bonus) isn't an elemental bow.
+        var plain = new Rig(quarrels: false, fireArrows: true);
+        FakeHost.Ints[(Bow, 45)] = 0x2;
+        Rig.Unwield(Arrows); Rig.Wield(FireArrows, AmmoSlot);
+        plain.S.MonsterRules.Clear();
+        plain.S.MonsterRules.Add(new MonsterRule { Name = "Default", DamageType = "Auto" });
+        Check.True(plain.Tick(), "a plain bow keeps the Fire arrows on");
+        Check.Eq(FakeHost.Moves.Count, 0, "nothing moved");
+    }
+
+    private static void RanOut()
+    {
+        var rig = new Rig(quarrels: false, fireArrows: true);
+        FakeHost.Ints[(Bow, 45)] = 0x10;
+        rig.S.MonsterRules.Clear();
+        rig.S.MonsterRules.Add(new MonsterRule { Name = "Default", DamageType = "Auto" });
+        Rig.Unwield(Arrows); Rig.Wield(FireArrows, AmmoSlot);
+        Check.True(rig.Tick(), "Fire arrows on: ready");
+        Check.Eq(rig.C.AmmoKindOf(unchecked((int)Bow)), "Deadly Fire Arrow", "that is the bow's kind");
+
+        // Used up: the plain arrows stand in, and Fire arrows are owed.
+        Rig.Unwield(FireArrows);
+        rig.Rescan(gone: FireArrows);
+        Check.False(rig.Tick(), "the slot is empty: another stack goes on");
+        Check.Eq(FakeHost.Uses.LastOrDefault(), Arrows, "the plain arrows");
+        Rig.Wield(Arrows, AmmoSlot);
+        rig.Rescan();
+        Check.True(rig.Tick(), "it shoots them");
+        Check.Eq(rig.C.AmmoOwed, "Deadly Fire Arrow", "and Fire arrows are owed");
     }
 
     private static void BowToCrossbow()

@@ -80,6 +80,8 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
         public int SetupsCached { get { lock (_cacheGate) return _setupCache.Count; } }
         public bool IsInitialized => _initialized;
         public string StatusMessage { get; private set; } = "Not initialized";
+        /// <summary>Initialize failed because the game's files aren't on this PC (not because they couldn't be read).</summary>
+        public bool FilesMissing { get; private set; }
         public List<string> DiagLog { get; } = new List<string>();
 
         /// <summary>
@@ -88,11 +90,13 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
         /// </summary>
         public bool Initialize(string? acFolderPath = null)
         {
+            FilesMissing = false;
             try
             {
                 string folder = acFolderPath ?? FindACFolder();
                 if (string.IsNullOrEmpty(folder))
                 {
+                    FilesMissing = true;
                     StatusMessage = "AC installation folder not found";
                     Log(StatusMessage);
                     return false;
@@ -110,6 +114,7 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
 
                 if (portalPath == null)
                 {
+                    FilesMissing = true;
                     // List what files ARE in the folder for diagnostics
                     string files = "";
                     try
@@ -125,6 +130,7 @@ namespace RynthCore.Plugin.RynthAi.Raycasting
 
                 if (cellPath == null)
                 {
+                    FilesMissing = true;
                     StatusMessage = $"No cell.dat found in {folder}";
                     Log(StatusMessage);
                     return false;

@@ -15,7 +15,7 @@ namespace RynthCore.Plugin.RynthAi;
 ///
 /// Falls back to ImGui 2D line rendering if the 3D API is unavailable.
 /// </summary>
-internal sealed class NavMarkerRenderer
+internal sealed partial class NavMarkerRenderer
 {
     // Colors — ARGB format for D3D9 (0xAARRGGBB)
     private const uint ColorCyan3D   = 0xFF00FFFF;
@@ -257,6 +257,13 @@ internal sealed class NavMarkerRenderer
     private void Render3D(NavRouteParser route, int winStart, int count, float px, float py, float pz,
         double playerNS, double playerEW, float ringRadius, float heightOffset)
     {
+        // Marker Style Beacon (the default) has its own way of drawing all this (NavMarkerRenderer.Beacon.cs).
+        if (NavMarkerStyles.Clamp(_settings.NavMarkerStyle) == NavMarkerStyles.Beacon && _host.HasNav3DTriangle)
+        {
+            RenderBeacon(route, winStart, count, px, py, pz, playerNS, playerEW, ringRadius, heightOffset);
+            return;
+        }
+
         // Ring thickness in world units (the band width of the annulus)
         float ringThick = _settings.NavRingThickness * 0.02f;  // Scale from UI units to world units
         float lineThick = _settings.NavLineThickness * 0.01f;
@@ -446,7 +453,7 @@ internal sealed class NavMarkerRenderer
     }
 
     /// <summary>The engine's Nav3D buffer.</summary>
-    private sealed class HostNav3DSink : INav3DSink
+    private sealed class HostNav3DSink : INavMeshSink
     {
         private readonly RynthCoreHost _host;
         public HostNav3DSink(RynthCoreHost host) => _host = host;
@@ -454,6 +461,9 @@ internal sealed class NavMarkerRenderer
             => _host.Nav3DAddLine(x1, y1, z1, x2, y2, z2, thickness, colorArgb);
         public void Triangle(float x1, float y1, float z1, float x2, float y2, float z2, float x3, float y3, float z3, uint colorArgb)
             => _host.Nav3DAddTriangle(x1, y1, z1, x2, y2, z2, x3, y3, z3, colorArgb);
+        public bool HasMesh => _host.HasNav3DMesh;
+        public void Mesh(ReadOnlySpan<NavCorner> corners, uint flags)
+            => _host.Nav3DAddMesh(System.Runtime.InteropServices.MemoryMarshal.Cast<NavCorner, Nav3DVertex>(corners), (Nav3DMeshFlags)flags);
     }
 
     private void PrepareFloorCache(NavRouteParser route)
@@ -462,6 +472,7 @@ internal sealed class NavMarkerRenderer
         if (!ReferenceEquals(route, _floorRoute) || route.Points.Count != _floorRouteCount || block != _floorBlock)
         {
             _floorCache.Clear();
+            _slopeCache.Clear();
             _floorRoute = route;
             _floorRouteCount = route.Points.Count;
             _floorBlock = block;
@@ -477,6 +488,7 @@ internal sealed class NavMarkerRenderer
     {
         if (_floorCache.TryGetValue((ia, ib), out float[]? cached)) return cached.Length == 0 ? null : cached;
 
+        if (GeometrySource?.Invoke() == null) return null;   // still loading: straight for now, asked again
         float[]? result = ComputeFloorHeights(ax, ay, az, bx, by, bz, lift);
         _floorCache[(ia, ib)] = result ?? Array.Empty<float>();
         return result;

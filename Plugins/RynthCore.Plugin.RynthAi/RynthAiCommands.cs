@@ -426,6 +426,7 @@ public sealed partial class RynthAiPlugin
         s.ShowLosLine = on;
         dash!.SaveSettings();
         string note = !on ? "" : !s.EnableRaycasting ? " Enable Raycasting is off, so every line is dashed (not tested)."
+            : _combatManager?.RaycastInitialized != true && !_wallsLoading ? " The game's walls aren't loaded, so every line is dashed (/ra raycast says why)."
             : _combatManager?.RaycastInitialized != true ? " The raycast is still loading: lines are dashed until it is ready." : "";
         ReplyOk(on ? "[RynthAi] Show Line of Sight: on (green = the raycast says clear, red = blocked, yellow marker = where it hit; dashed = not tested)." + note
                    : "[RynthAi] Show Line of Sight: off.");

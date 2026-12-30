@@ -42,6 +42,9 @@ internal static class MissileAmmoSwapTests
         r.Add("missile ammo: infinite ammo of no AmmoType and an odd name: off before the crossbow, the crossbow's own goes on (not the bow's)", UntypedInfinite);
         r.Add("missile ammo: UnlimitedUse on a stack (read after the appraisal) beats a better finite stack", UnlimitedUseWins);
         r.Add("missile ammo (R-20261224-121613-cd9f): a Split Arrow Charm is never used as arrows; the infinite arrows go on", CharmIsNoAmmo);
+        r.Add("missile ammo (R-20261224-121743-3f28): Universal Quiver charm on - bow -> crossbow: arrows off, nothing wielded, and it fires from the empty slot", QuiverCharmShoots);
+        r.Add("missile ammo: Universal Quiver charm on - pack ammo stays in the pack, ammo already on is used first, the wrong ammo on is no shot", QuiverCharmAndPackAmmo);
+        r.Add("missile ammo: Universal Quiver charm off, or a server without it: as before", QuiverCharmOff);
         r.Add("missile ammo: a crossbow in hand with an empty quiver that combat didn't swap gets its quarrels (was left to crafting)", EmptyQuiverNotOurSwap);
         r.Add("missile ammo: the ammo still goes on when the crossbow lands after the 30 s swap window", AfterTheWindow);
         r.Add("missile ammo: arrows on with a crossbow in hand - no shot; the arrows off, then quarrels", WrongAmmoInHand);
@@ -131,6 +134,7 @@ internal static class MissileAmmoSwapTests
         if (main == 0) return false;
         if (IsThrown(main)) return true;
         uint ammo = InSlot(AmmoSlot);
+        if (ammo == 0 && CharmOn()) return true;              // ACECustom: the charm fires from an empty slot
         return ammo != 0 && (TypeOf(ammo) == 0 || TypeOf(main) == 0 || TypeOf(ammo) == TypeOf(main));
     }
 
@@ -468,6 +472,103 @@ internal static class MissileAmmoSwapTests
         Check.Eq(sim.Sv.Refusals.Count, 0, "nothing refused: " + string.Join("; ", sim.Sv.Refusals));
         Check.Eq(sim.DryReady, 0, "no dry fire");
         Check.True(FakeHost.Logs.Any(l => l.Contains("none it can shoot was on")), "the log says why");
+    }
+
+    // ── The Universal Quiver charm (ACECustom: the player's bool 50061) ──────────
+
+    private static void SetCharm(bool on) => FakeHost.Bools[(Player, CombatManager.BoolHasUniversalQuiverCharm)] = on;
+    private static bool CharmOn() => FakeHost.Bools.TryGetValue((Player, CombatManager.BoolHasUniversalQuiverCharm), out bool on) && on;
+
+    /// <summary>What every check right before a missile shot asks.</summary>
+    private static bool CanFire(Sim sim) =>
+        (bool)typeof(CombatManager).GetMethod("MissileCanFire", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(sim.C, null)!;
+
+    private static void QuiverCharmShoots()
+    {
+        using var sim = new Sim(() =>
+        {
+            Sim.Item(Arrows, "Arrow", 0x100, AmmoSlot, ammoType: 1, stack: 100, maxStack: 250);
+            Wield(Bow, MissileSlot);
+            Wield(Arrows, AmmoSlot);
+            SetCharm(true);
+            FakeHost.AttackSendCalls = true;
+            FakeHost.Positions[Player] = (0xA9B4001C, 96f, 96f, 0f);
+            FakeHost.Positions[Monster] = (0xA9B4001C, 96f, 106f, 0f);
+            FakeHost.ItemTypes[Monster] = 0x10;
+            FakeHost.PlayerPose = (0xA9B4001C, 96f, 96f, 0f);
+        }, new[] { Bow, Crossbow });
+        sim.Wants(Crossbow);
+        Check.Eq(sim.C.PlanFor(sim.Target, null).WeaponId, I(Crossbow), "no quarrels carried, but the charm: the crossbow is the plan");
+        Check.True(sim.RunUntilShooting(6000), "shooting:" + sim.Why());
+        Check.True(On(Crossbow, MissileSlot), "the crossbow in hand");
+        Check.Eq(InSlot(AmmoSlot), 0u, "the ammunition slot is empty");
+        Check.True(CanFire(sim), "the checks before the shot let it go");
+        sim.C.activeTargetId = I(Monster);
+        typeof(CombatManager).GetMethod("AttackTarget", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(sim.C, null);
+        Check.Eq(FakeHost.AttackCalls.Count(a => a.Kind == "missile" && a.Target == Monster), 1, "a missile attack reaches the server");
+        Check.Eq(sim.Sv.Refusals.Count, 0, "nothing refused: " + string.Join("; ", sim.Sv.Refusals));
+        Check.Eq(sim.DryReady, 0, "no dry fire");
+        Check.False(sim.C.AmmoSwapInProgress, "the swap is over");
+        Check.False(FakeHost.Chat.Any(l => l.Contains("No quarrels")), "no 'no ammo' in chat");
+        sim.Run(1000);
+        Check.Eq(FakeHost.Logs.Count(l => l.Contains("Universal Quiver charm on")), 1, "logged once");
+    }
+
+    private static void QuiverCharmAndPackAmmo()
+    {
+        using (var sim = new Sim(() =>
+        {
+            CustomInfinite();
+            Wield(Crossbow, MissileSlot);
+            SetCharm(true);
+        }, new[] { Crossbow }, mode: CombatMode.NonCombat))
+        {
+            Check.True(sim.RunUntilShooting(4000), "shooting:" + sim.Why());
+            sim.Run(1000);
+            Check.Eq(FakeHost.Uses.Count, 0, "the quarrels in the pack are not wielded");
+            Check.True(CanFire(sim), "and it fires");
+        }
+        using (var sim = new Sim(() =>
+        {
+            CustomInfinite();
+            Wield(Crossbow, MissileSlot);
+            Wield(DeadlyQuarrels, AmmoSlot);
+            SetCharm(true);
+        }, new[] { Crossbow }))
+        {
+            Check.True(sim.RunUntilShooting(4000), "shooting:" + sim.Why());
+            sim.Run(1000);
+            Check.True(On(DeadlyQuarrels, AmmoSlot), "quarrels already on stay on");
+            Check.Eq(FakeHost.Moves.Count, 0, "nothing moved");
+        }
+        using (var sim = new Sim(() =>
+        {
+            CustomInfinite();
+            Wield(Crossbow, MissileSlot);
+            Wield(InfArrows, AmmoSlot);
+            SetCharm(true);
+        }, new[] { Crossbow }))
+        {
+            Check.False(CanFire(sim), "arrows on with a crossbow in hand: no shot");
+            Check.True(sim.RunUntilShooting(4000), "the arrows come off, then it shoots:" + sim.Why());
+            Check.Eq(InSlot(AmmoSlot), 0u, "from the empty slot");
+            Check.Eq(sim.DryReady, 0, "no dry fire");
+        }
+    }
+
+    private static void QuiverCharmOff()
+    {
+        foreach (bool sent in new[] { true, false })          // false: the server never sent the property
+        {
+            using var sim = new Sim(() =>
+            {
+                Wield(Crossbow, MissileSlot);
+                if (sent) SetCharm(false);
+            }, new[] { Crossbow });
+            Check.False(sim.RunUntilShooting(2000), "no quarrels, no charm: not shooting");
+            Check.False(CanFire(sim), "no shot");
+            Check.True(FakeHost.Chat.Any(l => l.Contains("No quarrels")), "said in chat");
+        }
     }
 
     private static void CharmIsNoAmmo()

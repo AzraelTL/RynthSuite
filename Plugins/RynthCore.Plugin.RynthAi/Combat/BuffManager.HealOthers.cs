@@ -29,6 +29,11 @@
 //
 //  While a member is under a line and can be helped, vitals hold the arbiter's tick
 //  (WantsVitalRecharge), as your own heal does, so a fight doesn't cast over it.
+//  The members' numbers: the server sends them only while it has been asked to, which
+//  AC's Fellowship panel does when it opens and undoes when it closes. TickFellowUpdates
+//  asks for itself (Host.RequestFellowshipUpdates, engine API 106), so the panel can stay
+//  closed (2026-12-28: "Heal Others don't always heal constantly").
+//
 //  After a cast that member waits for its next update from the server; a step that
 //  could do nothing (no spell known, no mana, refused) backs off a few seconds, so
 //  an unhelpable member can't hold the bot.
@@ -65,6 +70,43 @@ public partial class BuffManager
         FellowVital.Stamina => "Revitalize Other",
         _ => "Infuse Mana Other",
     };
+
+    /// <summary>In a fellowship and nothing heard for this long: ask again (the panel was closed, or nobody's vitals moved).</summary>
+    internal const double FellowUpdatesQuietMs = 5000;
+    /// <summary>A member cast at with no update for this long: ask (a fizzled heal changes nothing, so nothing is sent).</summary>
+    internal const double FellowUpdatesAfterCastMs = 3000;
+
+    private DateTime _fellowUpdatesAskedAt = DateTime.MinValue;
+
+    /// <summary>Requests sent to the server for the members' vitals (status, tests).</summary>
+    internal int FellowUpdatesAsked { get; private set; }
+
+    /// <summary>
+    /// Asks the server for the members' vitals: once when Heal Others comes on, then only when they stopped coming
+    /// (FellowUpdatesQuietMs, in a fellowship) or a cast went unanswered (FellowUpdatesAfterCastMs). The server answers with
+    /// the whole fellowship and sends each member as it changes from then on. Every heartbeat, before its gates: a busy
+    /// client must not stop the numbers.
+    /// </summary>
+    internal void TickFellowUpdates()
+    {
+        if (!HealOthersEnabled) { _fellowUpdatesAskedAt = DateTime.MinValue; return; }
+        if (!_host.HasFellowshipUpdates) return;
+        DateTime now = RynthClock.Now;
+        if (_fellowUpdatesAskedAt != DateTime.MinValue)
+        {
+            double sinceAsk = (now - _fellowUpdatesAskedAt).TotalMilliseconds;
+            if (sinceAsk < FellowUpdatesAfterCastMs) return;
+            bool unanswered = Fellows.AnyAwaitingLongerThan(FellowUpdatesAfterCastMs, now);
+            bool quiet = sinceAsk >= FellowUpdatesQuietMs && (now - Fellows.LastHeardAt).TotalMilliseconds >= FellowUpdatesQuietMs
+                && (Fellows.Count > 0 || InFellowshipNow());
+            if (!unanswered && !quiet) return;
+        }
+        _fellowUpdatesAskedAt = now;   // sent or not: the next try waits its turn
+        bool first = FellowUpdatesAsked == 0;
+        if (!_host.RequestFellowshipUpdates()) return;
+        FellowUpdatesAsked++;
+        if (first) _host.Log("[RynthAi] Heal Others: asked the server for the fellowship's vitals as they change (as the Fellowship panel does when open).");
+    }
 
     private bool HealOthersEnabled => _settings.IsMacroRunning && _settings.HealOthersOn
         && (_settings.HealOthersAt > 0 || _settings.RestamOthersAt > 0 || _settings.InfuseOthersAt > 0);
@@ -194,6 +236,10 @@ public partial class BuffManager
             }
             sb.Append('.');
         }
+        if (!_host.HasFellowshipUpdates)
+            sb.Append(" This RynthCore can't ask the server for their vitals: update it, or keep AC's Fellowship panel open.");
+        else if (s.HealOthersOn && Fellows.LastHeardAt != DateTime.MinValue)
+            sb.Append($" Last heard from the server {Math.Max(0, (RynthClock.Now - Fellows.LastHeardAt).TotalSeconds):0} s ago, asked {FellowUpdatesAsked} time(s).");
         if (HealOthersLast.Length > 0) sb.Append(" Last: " + HealOthersLast + ".");
         return sb.ToString();
     }

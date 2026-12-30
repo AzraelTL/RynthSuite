@@ -3891,6 +3891,8 @@ internal sealed partial class ExpressionEngine
             ["NavRingThickness"]    = (() => F(s.NavRingThickness),    v => { if (float.TryParse(v,  System.Globalization.NumberStyles.Any, CultureInfo.InvariantCulture, out float f))  s.NavRingThickness = f; }),
             ["NavLineThickness"]    = (() => F(s.NavLineThickness),    v => { if (float.TryParse(v,  System.Globalization.NumberStyles.Any, CultureInfo.InvariantCulture, out float f))  s.NavLineThickness = f; }),
             ["NavLabelMode"]        = (() => I(s.NavLabelMode),        v => { if (int.TryParse(v, out int i)) s.NavLabelMode = NavLabelModes.Clamp(i); }),
+            ["NavMarkerStyle"]      = (() => I(s.NavMarkerStyle),      v => { if (int.TryParse(v, out int i)) s.NavMarkerStyle = NavMarkerStyles.Clamp(i); }),
+            ["NavMarkerMotion"]     = (() => B(s.NavMarkerMotion),     v => s.NavMarkerMotion = ToDouble(v) != 0),
             ["NavGuideLine"]        = (() => B(s.NavGuideLine),        v => s.NavGuideLine    = ToDouble(v) != 0),
             ["CurrentNavPath"]      = (() => s.CurrentNavPath,         v => s.CurrentNavPath  = v),
             ["CurrentLootPath"]     = (() => s.CurrentLootPath,        v => s.CurrentLootPath = v),

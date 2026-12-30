@@ -45,6 +45,8 @@ internal static class Program
         // A sighted lava/acid hotspot is persisted under C:\Games\RynthSuite\RynthAi\DungeonHazards.
         LiveHazardFolder = RynthCore.Plugin.RynthAi.DungeonHazardStore.Folder;
         RynthCore.Plugin.RynthAi.DungeonHazardStore.Folder = Path.Combine(TempRoot, "DungeonHazards");
+        // Camp spots are saved under C:\Games\RynthSuite\RynthAi\CampSpots.
+        RynthCore.Plugin.RynthAi.Camp.CampSpotFile.Folder = Path.Combine(TempRoot, "CampSpots");
         // Detector C's flagged floor textures are persisted to C:\Games\RynthSuite\RynthAi\HazardTextures.txt.
         LiveHazardTextureFolder = RynthCore.Plugin.RynthAi.DungeonHazardSurfaces.Folder;
         RynthCore.Plugin.RynthAi.DungeonHazardSurfaces.Folder = Path.Combine(TempRoot, "HazardTextures");
@@ -109,6 +111,7 @@ internal static class Program
         PlacedBandTests.Register(runner);
         DunRouteTests.Register(runner);
         DunExploreTests.Register(runner);
+        CampTests.Register(runner);
         BuffTests.Register(runner);
         BuffItemsTests.Register(runner);
         SpellCatalogTests.Register(runner);
@@ -157,6 +160,7 @@ internal static class Program
         VitalsTests.Register(runner);
         HealOthersTests.Register(runner);   // Heal Others (2026-12-14)
         DispelItemTests.Register(runner);
+        DispelSelfTests.Register(runner);
         HandCastTests.Register(runner);
         MultiTargetTests.Register(runner);
         CastSafetyTests.Register(runner);
@@ -189,6 +193,7 @@ internal static class Program
         PetRefillTests.Register(runner);
         PetSummonStopsTests.Register(runner);
         PetNotAnEssenceTests.Register(runner);
+        PetSkillGateTests.Register(runner);
         MonsterSpeciesTests.Register(runner);
         PetSelectionTests.Register(runner);
         PetElementTests.Register(runner);
@@ -205,6 +210,7 @@ internal static class Program
         LootByNameTests.Register(runner);
         NearbyChestTests.Register(runner);
         NavOverlayTests.Register(runner);
+        NavMarkerBeaconTests.Register(runner);
         ActionPacingTests.Register(runner);
         FirstRunSetupTests.Register(runner);
         HazardEscapeTests.Register(runner);

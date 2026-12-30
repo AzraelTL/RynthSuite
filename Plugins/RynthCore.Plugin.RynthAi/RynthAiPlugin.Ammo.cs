@@ -37,6 +37,8 @@ public sealed partial class RynthAiPlugin
     private const float AmmoMoveLimit = 1.5f;
 
     private bool _ammoAutoWasOn;
+    private long _ammoOwedLookAt;
+    private bool _ammoOwedCanMake;
     private long _ammoRunStartedAt = long.MinValue / 2;
     private bool _ammoStartPoseKnown;
     private uint _ammoStartCell;
@@ -346,10 +348,23 @@ public sealed partial class RynthAiPlugin
             AmmoChat($"[RynthAi] Make ammo now: gave up after {AmmoMakeNowWaitMs / 1000} s ({auto.Status}).");
             if (!on) auto.Off();
         }
-        if (!manual && !on) { if (auto.Status != "off") auto.Off(); return false; }
+        // Ammo that ran out while other ammo stands in for it: more of it is made at the same safe moments, with
+        // Make ammo when low off too (R-20261229-211734-7c76). Two combines, as with an empty slot.
+        string owed = !manual && s.EnableMissileCrafting && s.IsMacroRunning ? _combatManager?.AmmoOwed ?? string.Empty : string.Empty;
+        if (owed.Length > 0 && !cm.IsCrafting)
+        {
+            if (now >= _ammoOwedLookAt)   // the packs, once a second
+            {
+                _ammoOwedLookAt = now + 1000;
+                var more = cm.LookMore(owed);
+                _ammoOwedCanMake = more.Carried == 0 && more.Recipe != null && more.Combines > 0;
+            }
+            if (!_ammoOwedCanMake) owed = string.Empty;   // there is some again, or none can be made
+        }
+        if (!manual && !on && owed.Length == 0) { if (auto.Status != "off") auto.Off(); return false; }
         if (cm.IsCrafting) return false;   // the empty-slot path is going: it holds the tick itself
 
-        KitAutoStep step = auto.Decide(() => AmmoStartFacts(s, cm, now, auto.Readying, manual));
+        KitAutoStep step = auto.Decide(() => AmmoStartFacts(s, cm, now, auto.Readying, manual, owed));
         switch (step)
         {
             case KitAutoStep.GoPeace:
@@ -359,8 +374,10 @@ public sealed partial class RynthAiPlugin
                 return true;
             case KitAutoStep.Start:
             {
-                string why = manual ? "Make ammo now" : $"under {AmmoBelow(s)}";
-                string refused = cm.StartTopOff(AmmoUpTo(s), manual, why, (kind, made) => auto.RunEnded(kind, made));
+                string why = manual ? "Make ammo now" : owed.Length > 0 ? $"{owed} ran out" : $"under {AmmoBelow(s)}";
+                int target = AmmoUpTo(s);
+                if (owed.Length > 0 && cm.LookMore(owed).Recipe is { } again) target = 2 * AmmoRecipes.EstimatedYield(again);
+                string refused = cm.StartTopOff(target, manual, why, (kind, made) => auto.RunEnded(kind, made), owed);
                 if (refused.Length > 0)
                 {
                     auto.StartRefused(refused);
@@ -379,13 +396,13 @@ public sealed partial class RynthAiPlugin
     }
 
     /// <summary>One full look for a start (KitAuto reads it only when a look is due, every tick while getting ready).</summary>
-    private KitAutoFacts AmmoStartFacts(LegacyUiSettings s, MissileCraftingManager cm, long now, bool readying, bool manual)
+    private KitAutoFacts AmmoStartFacts(LegacyUiSettings s, MissileCraftingManager cm, long now, bool readying, bool manual, string owed)
     {
         var f = new KitAutoFacts
         {
             Enabled = true,
             MacroOn = s.IsMacroRunning || manual,
-            Below = manual ? AmmoUpTo(s) : AmmoBelow(s),
+            Below = manual ? AmmoUpTo(s) : owed.Length > 0 ? 1 : AmmoBelow(s),
             BelowMax = manual ? MissileCraftingManager.MaxAmmoUpTo : MissileCraftingManager.MaxAmmoBelow,
             RadiusYd = KitSafeRadiusYd(s),
         };
@@ -393,7 +410,7 @@ public sealed partial class RynthAiPlugin
         if (!f.MacroOn) return f;
         // The scan as it is (under a second old, else walked again): the empty-slot check already forces
         // a walk every 5 s, and StartTopOff walks the packs once more before the first combine.
-        var look = cm.LookTopOff(forceRefresh: false);
+        var look = owed.Length > 0 ? cm.LookMore(owed) : cm.LookTopOff(forceRefresh: false);
         var category = look.Category;
         f.CountText = n => MissileCraftingManager.AmmoText(n, category);
         if (!look.Launcher) { f.IdleWhy = look.PackWhy; return f; }
@@ -444,6 +461,8 @@ public sealed partial class RynthAiPlugin
     private void ResetAmmoTracking()
     {
         _ammoAutoWasOn = false;
+        _ammoOwedLookAt = 0;
+        _ammoOwedCanMake = false;
         _ammoRunStartedAt = long.MinValue / 2;
         _ammoStartPoseKnown = false;
     }

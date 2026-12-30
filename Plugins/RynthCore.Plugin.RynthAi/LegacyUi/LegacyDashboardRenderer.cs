@@ -1691,6 +1691,8 @@ internal sealed partial class LegacyDashboardRenderer
                 ShowTerrainPassability     = s.ShowTerrainPassability,
                 NavLabelMode               = NavLabelModes.Clamp(s.NavLabelMode),
                 NavRingStyle               = Math.Clamp(s.NavRingStyle, 0, 1),
+                NavMarkerStyle             = NavMarkerStyles.Clamp(s.NavMarkerStyle),
+                NavMarkerMotion            = s.NavMarkerMotion,
                 NavGuideLine               = s.NavGuideLine,
                 NavResumeNearest           = s.NavResumeNearest,
                 TrackBreadcrumbs           = s.NavOverlay.TrackBreadcrumbs,
@@ -2027,6 +2029,8 @@ internal sealed partial class LegacyDashboardRenderer
             s.ShowTerrainPassability     = p.ShowTerrainPassability;
             if (p.NavLabelMode >= 0) s.NavLabelMode = NavLabelModes.Clamp(p.NavLabelMode);
             if (p.NavRingStyle >= 0) s.NavRingStyle = Math.Clamp(p.NavRingStyle, 0, 1);
+            if (p.NavMarkerStyle is int markerStyle) s.NavMarkerStyle = NavMarkerStyles.Clamp(markerStyle);
+            if (p.NavMarkerMotion is bool markerMotion) s.NavMarkerMotion = markerMotion;
             if (p.NavGuideLine is bool guideLine) s.NavGuideLine = guideLine;
             if (p.NavResumeNearest is bool resumeNearest) s.NavResumeNearest = resumeNearest;   // absent = unchanged
             if (p.TrackBreadcrumbs is bool crumbs) s.NavOverlay.TrackBreadcrumbs = crumbs;        // absent = unchanged
@@ -2507,6 +2511,10 @@ internal sealed partial class LegacyDashboardRenderer
         dst.OutdoorHuntPick          = Math.Clamp(tmp.OutdoorHuntPick, 0, 2);
         dst.TrackMobLocations        = tmp.TrackMobLocations;
         dst.OutdoorHuntRoam          = tmp.OutdoorHuntRoam;
+        dst.CampEmptyRadiusYd        = tmp.CampEmptyRadiusYd;
+        dst.CampFightRadiusYd        = tmp.CampFightRadiusYd;
+        dst.CampLootReachYd          = tmp.CampLootReachYd;
+        dst.CampFellowsCount         = tmp.CampFellowsCount;
         dst.T2Speed                  = tmp.T2Speed;
         dst.T2DistanceTo             = tmp.T2DistanceTo;
         dst.T2ReissueMs              = tmp.T2ReissueMs;
@@ -2827,6 +2835,8 @@ internal sealed partial class LegacyDashboardRenderer
         dst.ShowTerrainPassability   = tmp.ShowTerrainPassability;
         dst.NavLabelMode             = NavLabelModes.Clamp(tmp.NavLabelMode);
         dst.NavRingStyle             = Math.Clamp(tmp.NavRingStyle, 0, 1);
+        dst.NavMarkerStyle           = tmp.NavMarkerStyle;
+        dst.NavMarkerMotion          = tmp.NavMarkerMotion;
         dst.NavGuideLine             = tmp.NavGuideLine;
         dst.GiveQueueIntervalMs      = LegacyUiSettings.MigrateGiveQueueIntervalMs(tmp.GiveQueueIntervalMs);
         dst.T11ItemAugsOverride      = tmp.T11ItemAugsOverride;   // obsolete (RynthILT's now): carried for its one-time import

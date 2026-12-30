@@ -299,6 +299,7 @@ public sealed partial class RynthAiPlugin
             RenderHuntPanel();
             RenderDfHeightPanel();
             ReleaseIdleAcMapTextures();
+            RenderCampWindow();
         }
         catch (Exception ex)
         {
@@ -351,6 +352,7 @@ public sealed partial class RynthAiPlugin
             RenderFirstRunSetup();
             RenderHuntPanel();
             RenderDfHeightPanel();
+            RenderCampWindow();
         }
         catch (Exception ex)
         {

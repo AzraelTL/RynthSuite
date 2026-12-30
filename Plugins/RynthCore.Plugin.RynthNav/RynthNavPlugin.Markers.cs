@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
+using RynthCore.Plugin.Shared;
 using RynthNav.Routing;
 
 namespace RynthCore.Plugin.RynthNav;
@@ -17,14 +18,14 @@ namespace RynthCore.Plugin.RynthNav;
 // cleared (the Go tab's Clear, /rnav markers clear), you land in a landblock that isn't on it (a
 // teleport elsewhere), or, for a plan you aren't walking (Route, an Oracle or map pick), you walk to
 // its goal yourself (2026-11-26: a plan's markers stayed on the ground until Stop). Switches in
-// rynthnav.json (markers, markerLabels, markerGuide); /rnav markers and the panel's Go tab change them.
+// rynthnav.json (markers, markerLabels, markerGuide, markerBeacon, markerMotion); /rnav markers and the panel's Go tab change them.
 //
 // Threads: everything here runs on the tick, except the path worker, which reads only the frozen
 // trip (PlannedTrip), the immutable route graph and Atlas portal list, and the tile files. The
 // emit reads only the frozen MarkerSnapshot, never the trip, the route or the walker.
 public sealed partial class RynthNavPlugin
 {
-    private volatile bool _markersOn = true, _markerLabels = true, _markerGuide;
+    private volatile bool _markersOn = true, _markerLabels = true, _markerGuide, _markerBeacon = true, _markerMotion = true;
 
     // The last trip planned (Route or Go): kept for "save as nav route" after it ends.
     private volatile PlannedTrip? _trip;
@@ -49,6 +50,8 @@ public sealed partial class RynthNavPlugin
         _markersOn = NavDataConfig.ReadSwitch("markers", true);
         _markerLabels = NavDataConfig.ReadSwitch("markerLabels", true);
         _markerGuide = NavDataConfig.ReadSwitch("markerGuide", false);
+        _markerBeacon = NavDataConfig.ReadSwitch("markerBeacon", true);
+        _markerMotion = NavDataConfig.ReadSwitch("markerMotion", true);
     }
 
     // ── The walking path, for the engine's World Map ─────────────────────
@@ -233,14 +236,35 @@ public sealed partial class RynthNavPlugin
             if (step != _markStep || snap.TripId != _markTrip) { _markStep = step; _markTrip = snap.TripId; _markNext = -1; }
             _markNext = next = PathMarkers.Advance(snap, _markNext, step, _wx, _wy);
         }
-        var view = new MarkerView(_wx, _wy, _wz, next, _markerLabels && Host.HasNav3DTriangle, _markerGuide);
+        var view = new MarkerView(_wx, _wy, _wz, next, _markerLabels && Host.HasNav3DTriangle, _markerGuide,
+            _markerBeacon && Host.HasNav3DTriangle, Environment.TickCount64 / 1000.0, _markerMotion, NextProgress(snap, next),
+            _burstTrip == snap.TripId ? _burstMark : -1, (float)((Environment.TickCount64 - _burstAt) / 1000.0 / PathMarkers.BurstSeconds));
         try { PathMarkers.Emit(snap, view, _markerSink ??= new HostMarkerSink(Host)); }
         catch (Exception ex) { Host.Log($"[RynthNav] path markers: {ex.Message}"); }
     }
 
+    // How far off the next marker was when the walk turned to it: its ring fills from there.
+    private int _progressNext = -1, _progressTrip;
+    private double _progressFrom;
+    private int _burstMark = -1, _burstTrip;   // the marker just reached, and when
+    private long _burstAt;
+
+    private float NextProgress(MarkerSnapshot snap, int next)
+    {
+        if (next < 0 || next >= snap.Marks.Length) { _progressNext = -1; return 0f; }
+        double d = snap.Marks[next].P.FlatDistance(new WorldPt(_wx, _wy, _wz));
+        if (next != _progressNext || snap.TripId != _progressTrip) {
+            if (next > _progressNext && _progressNext >= 0 && snap.TripId == _progressTrip) { _burstMark = next - 1; _burstTrip = snap.TripId; _burstAt = Environment.TickCount64; }
+            _progressNext = next; _progressTrip = snap.TripId; _progressFrom = d;
+        }
+        else if (d > _progressFrom) _progressFrom = d;
+        double whole = _progressFrom - PathMarkers.NextReach;
+        return whole <= 0.01 ? 1f : (float)Math.Clamp(1.0 - (d - PathMarkers.NextReach) / whole, 0.0, 1.0);
+    }
+
     // ── /rnav markers ────────────────────────────────────────────────────
 
-    /// <summary>/rnav markers [on|off | clear | labels on|off | guide on|off]</summary>
+    /// <summary>/rnav markers [on|off | clear | labels on|off | guide on|off | style beacon|classic | motion on|off]</summary>
     private void CmdMarkers(string rest)
     {
         string[] a = rest.ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
@@ -263,8 +287,12 @@ public sealed partial class RynthNavPlugin
         { _markerLabels = a[1] == "on"; NavDataConfig.WriteSwitch("markerLabels", _markerLabels); }
         else if (a.Length == 2 && a[0] == "guide" && a[1] is "on" or "off")
         { _markerGuide = a[1] == "on"; NavDataConfig.WriteSwitch("markerGuide", _markerGuide); }
-        else if (a.Length > 0) { SayFail("/rnav markers on|off, markers clear, markers labels on|off, markers guide on|off"); return; }
-        Say($"path markers {(_markersOn ? "ON" : "OFF")}, labels {(_markerLabels ? "on" : "off")}, guide line {(_markerGuide ? "on" : "off")}"
+        else if (a.Length == 2 && a[0] == "style" && a[1] is "beacon" or "classic")
+        { _markerBeacon = a[1] == "beacon"; NavDataConfig.WriteSwitch("markerBeacon", _markerBeacon); }
+        else if (a.Length == 2 && a[0] == "motion" && a[1] is "on" or "off")
+        { _markerMotion = a[1] == "on"; NavDataConfig.WriteSwitch("markerMotion", _markerMotion); }
+        else if (a.Length > 0) { SayFail("/rnav markers on|off, markers clear, markers labels on|off, markers guide on|off, markers style beacon|classic, markers motion on|off"); return; }
+        Say($"path markers {(_markersOn ? "ON" : "OFF")}, labels {(_markerLabels ? "on" : "off")}, guide line {(_markerGuide ? "on" : "off")}, style {(_markerBeacon ? "beacon" : "classic")}, motion {(_markerMotion ? "on" : "off")}"
             + (_trip == null ? "" : _tripShown ? $" — showing the trip to {_trip.Goal}" : $" — the trip to {_trip.Goal} isn't shown ({_markerStatus})"));
     }
 
@@ -285,7 +313,7 @@ public sealed partial class RynthNavPlugin
     }
 
     /// <summary>The engine's Nav3D buffer (the engine clears it each tick; every plugin adds to it).</summary>
-    private sealed class HostMarkerSink : IMarkerSink
+    private sealed class HostMarkerSink : IMarkerSink, INavMeshSink
     {
         private readonly RynthCore.PluginSdk.RynthCoreHost _host;
         public HostMarkerSink(RynthCore.PluginSdk.RynthCoreHost host) => _host = host;
@@ -294,5 +322,8 @@ public sealed partial class RynthNavPlugin
             => _host.Nav3DAddLine(x1, y1, z1, x2, y2, z2, thickness, colorArgb);
         public void Triangle(float x1, float y1, float z1, float x2, float y2, float z2, float x3, float y3, float z3, uint colorArgb)
             => _host.Nav3DAddTriangle(x1, y1, z1, x2, y2, z2, x3, y3, z3, colorArgb);
+        public bool HasMesh => _host.HasNav3DMesh;
+        public void Mesh(ReadOnlySpan<NavCorner> corners, uint flags)
+            => _host.Nav3DAddMesh(System.Runtime.InteropServices.MemoryMarshal.Cast<NavCorner, RynthCore.PluginSdk.Nav3DVertex>(corners), (RynthCore.PluginSdk.Nav3DMeshFlags)flags);
     }
 }

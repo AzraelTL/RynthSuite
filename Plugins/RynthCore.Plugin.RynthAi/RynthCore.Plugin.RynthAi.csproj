@@ -61,6 +61,9 @@
     <Compile Include="..\Shared\ActionPacer.cs" Link="Shared\ActionPacer.cs" />
     <!-- Text in the world on the Nav3D buffer (waypoint labels; RynthNav's path markers use it too). -->
     <Compile Include="..\Shared\Nav3DText.cs" Link="Shared\Nav3DText.cs" />
+    <Compile Include="..\Shared\NavMarkerArt.cs" Link="Shared\NavMarkerArt.cs" />
+    <Compile Include="..\Shared\NavMarkerArt.Mesh.cs" Link="Shared\NavMarkerArt.Mesh.cs" />
+    <Compile Include="..\Shared\NavMarkerArt.Comet.cs" Link="Shared\NavMarkerArt.Comet.cs" />
     <!-- Server signal vs a player's copy of it (chat type + line-start anchor). -->
     <Compile Include="..\Shared\ChatSource.cs" Link="Shared\ChatSource.cs" />
     <!-- Server commands a server plugin sends for a section (RynthILT's /fship for Fellowship), and their buttons. -->

@@ -489,6 +489,18 @@ public sealed partial class RynthAiPlugin : RynthPluginBase
     /// Used by both Shutdown (full plugin unload) and OnLogout (session-only).
     /// </summary>
     /// <summary>
+    /// What chat says when the walls couldn't be loaded. Files that aren't there (rynth-host with a browser client
+    /// on a PC without Asheron's Call) say which ones and where to put them.
+    /// </summary>
+    internal static string[] NoWallsLines(GeometryLoader geo) => geo.FilesMissing
+        ? new[]
+        {
+            "[RynthAi] Asheron's Call's game files weren't found on this PC. Rynth still fights, but it can't see walls or hills, and has no dungeon maps.",
+            "[RynthAi] To fix it, put client_portal.dat and client_cell_1.dat in C:\\Turbine\\Asheron's Call and log in again. RynthHost can use another folder: --ac-folder <folder>.",
+        }
+        : new[] { $"[RynthAi] Line of sight is OFF this session: the game's data files couldn't be read ({geo.StatusMessage})." };
+
+    /// <summary>
     /// Hands the session's raycast to the CombatManager once both exist: called by the raycast
     /// init thread when it finishes and by the session setup right after it creates the
     /// CombatManager, whichever comes second does it. Only a finished init is handed over
@@ -691,6 +703,7 @@ public sealed partial class RynthAiPlugin : RynthPluginBase
         _navMarkerRenderer = new NavMarkerRenderer(Host, _dashboard.Settings)
         {
             GeometrySource = () => _raycast is { IsInitialized: true } rc ? rc.GeometryLoader : null,
+            LinearDirection = () => _navigationEngine?.LinearDirection ?? 1,
         };
         CreateNavOverlay();
         _radarWallRenderer = new RadarWallRenderer(Host, _dashboard.Settings);
@@ -717,7 +730,7 @@ public sealed partial class RynthAiPlugin : RynthPluginBase
                 long rayMs = Environment.TickCount64 - rayT0;
                 Log($"RynthAi: raycast init={rayOk} in {rayMs}ms acDir={acDir ?? "(auto)"} status={raycastRef.StatusMessage}");
                 if (!rayOk)   // it said so in the log only, and every shot went out untested
-                    RynthLog.QueueChat($"[RynthAi] Line of sight is OFF this session: the game's data files couldn't be read ({raycastRef.StatusMessage}).");
+                    foreach (string line in NoWallsLines(raycastRef.GeometryLoader)) RynthLog.QueueChat(line);
                 if (rayOk)
                 {
                     lock (_raycastWireGate)
@@ -855,7 +868,7 @@ public sealed partial class RynthAiPlugin : RynthPluginBase
         _combatManager.HoldNewTarget = LootHoldsNewTarget;   // Boost Loot Priority: one kill, one loot (the death wait holds no target since 2026-11-15)
         _combatManager.HoldNewTargetWhy = LootHoldWhy;
         _combatManager.HoldNewTargetThroughThreat = BoostLootHoldsThroughThreat;   // corpses first (RynthAiPlugin.BoostLootFirst.cs)
-        _combatManager.SkipTarget = FenceSkipsTarget;   // the hunt fence: monsters outside it are left alone
+        _combatManager.SkipTarget = id => CampSkipsTarget(id) || FenceSkipsTarget(id);   // Camp: far from the held spot; the hunt fence: outside it
         _combatManager.IsPlayerOrPet = id => IsPlayerOrPet(unchecked((uint)id));   // players and their pets: never a target
         _combatManager.ManaReserveHold = spellId => _buffManager?.OffensiveCastHold(spellId);   // the mana reserve
         _combatManager.ManaCanEverAfford = spellId => _buffManager?.CanEverAfford(spellId) ?? true;   // script hook: never-payable spells
@@ -889,6 +902,8 @@ public sealed partial class RynthAiPlugin : RynthPluginBase
         _missileCraftingManager.SetObjectCache(_objectCache!);
         _missileCraftingManager.SetCharacterSkills(_charSkills);
         _missileCraftingManager.HoldWhile = () => _combatManager?.AmmoSwapInProgress == true;
+        _missileCraftingManager.NoAmmoNeeded = () => _combatManager?.UniversalQuiverActive == true;
+        _missileCraftingManager.KindWanted = id => _combatManager?.AmmoKindOf(id) ?? string.Empty;
         _missileCraftingManager.FightIsOn = () => FightIsOn();   // optional crafts wait for the fight (RynthAiPlugin.Chores.cs)
         _combatManager.AmmoWieldedElsewhereAt = () => _missileCraftingManager?.LastAmmoEquipAt ?? DateTime.MinValue;   // no second wield on top of crafting's
         WireAmmoTopOff(_missileCraftingManager);   // Make ammo when low (RynthAiPlugin.Ammo.cs)
@@ -1292,7 +1307,7 @@ public sealed partial class RynthAiPlugin : RynthPluginBase
         ["MonsterRange"] = (1, 200), ["MonsterDisengageRange"] = (0, 200), ["TargetSelection"] = (0, 3), ["RingRange"] = (1, 50), ["ApproachRange"] = (1, 50),
         ["CorpseApproachRangeMax"] = (0.5, 50), ["CorpseApproachRangeMin"] = (0.5, 20),
         ["FollowNavMin"] = (0.5, 20), ["NavRingThickness"] = (1, 16), ["NavLineThickness"] = (1, 16),
-        ["NavHeightOffset"] = (-5, 5), ["NavSlopeSink"] = (0, 8), ["NavLabelMode"] = (0, 2), ["NavRingStyle"] = (0, 1), ["OpenDoorRange"] = (0.1, 70), ["MovementMode"] = (0, 0),
+        ["NavHeightOffset"] = (-5, 5), ["NavSlopeSink"] = (0, 8), ["NavLabelMode"] = (0, 2), ["NavRingStyle"] = (0, 1), ["NavMarkerStyle"] = (0, 1), ["OpenDoorRange"] = (0.1, 70), ["MovementMode"] = (0, 0),
         ["NavStopTurnAngle"] = (1, 90), ["NavResumeTurnAngle"] = (1, 45), ["NavDeadZone"] = (0.5, 20), ["NavSweepMult"] = (0.5, 10),
         ["NavLookaheadYards"] = (0, 30), ["NavShortcutYards"] = (0, 10), ["NavTurnRateDegPerSec"] = (30, 720), ["NavTier1TurnSpeed"] = (0.5, 15), ["PostPortalDelaySec"] = (0, 30),
         ["NavOffTrackYards"] = (160, 1000), ["NavMaxDetourAttempts"] = (1, 10),
@@ -1986,6 +2001,8 @@ public sealed partial class RynthAiPlugin : RynthPluginBase
                     // A walk-only trip's end: the switches put back (no-op unless one runs; RynthAiPlugin.WalkTrip.cs).
                     TickWalkTrip();
                 });
+                // Camp: choose a free spot, walk there once, hold it (RynthAiPlugin.Camp.cs).
+                Guard(TickStep.Camp, () => TickCamp(settings));
 
                 // ── Activity arbiter — STEP 5: AUTHORITATIVE, full stop ──
                 // The arbiter is the SOLE writer of every BotAction string, and
@@ -4431,6 +4448,7 @@ public sealed partial class RynthAiPlugin : RynthPluginBase
             case "dunroute":      HandleDunRouteCommand(parts); break;          // RynthAiPlugin.DunRoutes.cs
             case "dunpatrol-save": HandleDunPatrolSaveCommand(parts); break;
             case "hunt": HandleHuntCommand(parts); break;
+            case "camp":          HandleCampCommand(parts); break;   // RynthAiPlugin.Camp.cs
             case "hazard":        HandleHazardCommand(parts); break;
             case "lootparse":    HandleLootParseCommand(trimmed); break;
             case "lootcheckinv": HandleLootCheckInventoryCommand(trimmed); break;

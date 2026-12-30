@@ -263,6 +263,30 @@ public sealed partial class RynthAiPlugin
         LootDiag($"[RynthAi] Chest loot: looting open chest 0x{(uint)id:X8} '{chestName}' (already open and in reach: no walk, no open).");
     }
 
+    /// <summary>How long one hold lasts (it runs out by itself if looting stops without a word), and how often it is renewed.</summary>
+    private const uint ChestHoldMs = 5_000;
+    private const long ChestHoldEveryMs = 1_000;
+    private int _chestHeldId;
+    private long _chestHeldAt;
+
+    /// <summary>
+    /// The chest being looted is kept from AC's own range check, which closes it when the character stands a step
+    /// outside its use radius, as after a walk to an item (R-20261229-193409-3dad; engine API v108). Once the
+    /// looting ends AC checks again. On an older engine a chest it closed is opened again, as before.
+    /// </summary>
+    private void HoldLootChestOpen(long now)
+    {
+        int id = _lootChestId != 0 && _openedContainerId == _lootChestId ? _lootChestId : 0;
+        if (id == _chestHeldId && (id == 0 || now - _chestHeldAt < ChestHoldEveryMs))
+            return;
+        if (_chestHeldId != 0 && id != _chestHeldId)
+            Host.HoldContainerOpen(unchecked((uint)_chestHeldId), 0);
+        _chestHeldId = id;
+        _chestHeldAt = now;
+        if (id != 0)
+            Host.HoldContainerOpen(unchecked((uint)id), ChestHoldMs);
+    }
+
     /// <summary>
     /// Ends the chest session. Unlike a corpse the chest is never put in _completedCorpses (it
     /// regenerates; the next open loots again). <paramref name="close"/>: close the window, as a
@@ -319,6 +343,7 @@ public sealed partial class RynthAiPlugin
         if (_chestCandidateId == chestId)
             _chestCandidateId = 0;
         _lootChestId = 0;
+        HoldLootChestOpen(CorpseNowMs);
     }
 
     /// <summary>OnStopViewingObjectContents / DeleteObject for a chest. True when it was the chest being looted.</summary>

@@ -1403,6 +1403,7 @@ public partial class BuffManager : IDisposable
     /// </summary>
     public bool WantsVitalRecharge => (!HealHoldReleased && (_isHealingSelf || WantsHealNow()))   // the heal hold (BuffManager.HealHold.cs)
                                       || _isRechargingMana || _isRechargingStamina || WantsManaNow()
+                                      || WantsDispelSelfNow()    // a debuff on you, with Cast Dispel Self on (BuffManager.DispelSelf.cs)
                                       || WantsHealOthersNow();   // a fellowship member under a Heal Others line (BuffManager.HealOthers.cs)
 
     // Health below a heal line wins the arbiter's tick by itself. The flags above are only set on
@@ -1525,6 +1526,7 @@ public partial class BuffManager : IDisposable
             if (_pendingSpellId != 0) return LabelBuffing;
             if (_isRechargingMana || WantsManaNow()) return LabelMana;
             if (_isRechargingStamina) return LabelStamina;
+            if (WantsDispelSelfNow()) return LabelDispel;
             if (WantsHealOthersNow()) return LabelHealOthers;
             return LabelBuffing;
         }
@@ -1627,6 +1629,7 @@ public partial class BuffManager : IDisposable
     public void OnHeartbeat()
     {
         ResolvePendingAgeTimers();
+        TickFellowUpdates();   // Heal Others: keep the members' vitals coming (BuffManager.HealOthers.cs)
         bool track = _settings.IsMacroRunning && _vitals.MaxHealth > 0;
         NoteKitProgress();   // every heartbeat: the vitals step is not reached while the kit's heal motion plays
         _healHold = "";
@@ -2095,6 +2098,13 @@ public partial class BuffManager : IDisposable
             return;
         }
 
+        // Cast Dispel Self (BuffManager.DispelSelf.cs): our own vitals had nothing to do; a debuff on us.
+        if (CheckDispelSelf())
+        {
+            Hold("dispelling a debuff");
+            return;
+        }
+
         // Heal Others (BuffManager.HealOthers.cs): our own vitals had nothing to do; a fellowship
         // member under a Heal Others line goes before the buffs.
         if (CheckOthersVitals())
@@ -2414,7 +2424,7 @@ public partial class BuffManager : IDisposable
             return true;
         }
 
-        // A listed dispel item (Rune of Dispel) when a debuff is on you (BuffManager.Dispel.cs).
+        // A dispel item when a debuff is on you (BuffManager.Dispel.cs).
         if (TryDispelItem()) return true;
 
         // Pick the threshold set based on hunting state. A target within

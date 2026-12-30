@@ -31,6 +31,7 @@ internal static class SectionsManifest
     public const string PetsSurface = SurfacePrefix + MiniRemoteTabs.Pets;
     public const string CraftingSurface = SurfacePrefix + MiniRemoteTabs.Crafting;
     public const string SpellsSurface = SurfacePrefix + "spells";
+    public const string VTankImportSurface = SurfacePrefix + MiniRemoteTabs.VTankImport;
     public const string FellowshipSurface = SurfacePrefix + "fellowship";
     /// <summary>The session stats (RynthCore's Session Stats section, "char").</summary>
     public const string SessionSurface = SurfacePrefix + "session";
@@ -42,8 +43,8 @@ internal static class SectionsManifest
     /// <summary>A section of RynthAi's own (beyond RynthCore's core twelve).</summary>
     internal sealed record Section(string Id, string Label, int Order);
 
-    /// <summary>RynthAi's own sections beyond the core ones: none (Games went with RynthILT's tabs, 2026-10-20).</summary>
-    public static readonly Section[] OwnSections = Array.Empty<Section>();
+    /// <summary>RynthAi's own sections beyond the core ones: the VirindiTank import (Games went with RynthILT's tabs, 2026-10-20).</summary>
+    public static readonly Section[] OwnSections = { new(MiniRemoteTabs.VTankImport, "VTank import", 900) };
 
     /// <summary>The surface name of a tab's view ("section:pets").</summary>
     public static string SurfaceOf(string tabId) => SurfacePrefix + tabId;
@@ -64,6 +65,8 @@ internal static class SectionsManifest
                 "The spell catalog and buff profiles (RynthAi).", 100),
             new("fellowship", string.Empty, "Fellowship", FellowshipSurface, true, new Vector2(380, 360), true, string.Empty,
                 "Your fellowship: members, leader, XP sharing (RynthAi; also RynthOracle's Fellowship tab).", 100),
+            new(MiniRemoteTabs.VTankImport, string.Empty, "VTank import", VTankImportSurface, true, MiniRemoteTabs.Size(MiniRemoteTabs.VTankImport), true, string.Empty,
+                "Bring your VirindiTank .usd settings over: monster rules, weapons, consumables and ring settings (RynthAi).", 100),
         };
         return views;
     }
@@ -377,6 +380,7 @@ internal static class SectionsManifest
         {
             PetsSurface => MiniRemoteTabs.Pets,
             CraftingSurface => MiniRemoteTabs.Crafting,
+            VTankImportSurface => MiniRemoteTabs.VTankImport,
             _ => string.Empty,
         };
         return tabId.Length > 0;

@@ -76,8 +76,9 @@ public static partial class AmmoRecipes
     /// <paramref name="tooHard"/> is the best one skipped for skill, so the caller can say so.
     /// </summary>
     public static AmmoRecipe? BestCraftable(IEnumerable<string> carriedNames, WeaponCategory category,
-                                            int fletching, out AmmoRecipe? tooHard, string? tier = null)
+                                            int fletching, out AmmoRecipe? tooHard, string? tier = null, string only = "")
     {
+        string onlyKey = string.IsNullOrEmpty(only) ? "" : Normalize(only);   // only this ammo (its output name)
         bool pinned = !IsHighest(tier);
         var carried = new HashSet<string>();
         foreach (string n in carriedNames)
@@ -88,6 +89,7 @@ public static partial class AmmoRecipes
         {
             if (r.Category != category) continue;
             if (pinned && !SameTier(r.Tier, tier!)) continue;
+            if (onlyKey.Length > 0 && Normalize(r.OutputName) != onlyKey) continue;
             if (!carried.Contains(r.HeadKey) || !carried.Contains(r.ShaftKey)) continue;
             if (SuccessChance(fletching, r.Difficulty) >= MinSuccessChance) return r;
             tooHard ??= r;

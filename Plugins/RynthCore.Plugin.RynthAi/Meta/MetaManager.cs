@@ -192,6 +192,13 @@ internal sealed partial class MetaManager
     internal static bool IsPatrolRoute(string routeName) =>
         string.Equals(routeName?.Trim(), PatrolRoute, StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>Embedded Nav Route's "Camp" (any case): Camp (/ra camp on: hold a free spot in this
+    /// dungeon) instead of a route, unless the meta or NavProfiles has a route by that name.</summary>
+    internal const string CampRoute = "Camp";
+
+    internal static bool IsCampRoute(string routeName) =>
+        string.Equals(routeName?.Trim(), CampRoute, StringComparison.OrdinalIgnoreCase);
+
     public void SetObjectCache(WorldObjectCache cache)
     {
         _objectCache = cache;
@@ -1189,6 +1196,16 @@ internal sealed partial class MetaManager
                         break;
                     }
 
+                    // "Camp" with no route of that name: Camp (/ra camp on: a free spot in this dungeon, held).
+                    if (IsCampRoute(routeName) && !_settings.EmbeddedNavs.ContainsKey(routeName)
+                        && !File.Exists(Path.Combine(NavFolder, routeName + ".nav")))
+                    {
+                        _host.Log("[Meta] EmbedNav: Camp -> /ra camp on");
+                        if (_raCommandHandler != null) _raCommandHandler("/ra camp on");
+                        else _host.WriteToChat("[RynthAi Meta] Camp: no /ra command handler", 1);
+                        break;
+                    }
+
                     // VTank's "[None]" with no route behind it (no embedded route of that name, or an
                     // empty one) is an empty nav route, as in VTank: the current route is cleared, and no
                     // "None.nav" is looked for. A [None] route WITH points is a real route VTank loads
@@ -1421,14 +1438,10 @@ internal sealed partial class MetaManager
             return true;
         }
 
-        // /vt jump [heading] [shift true|false] [holdms] — VTank's jump (universalremote.met, ub-IT):
-        // RynthAi's jumper through /ra jump[s] [heading] [holdtime].
-        if (sub == "jump")
+        // /vt jump... — RynthAi's jumper through /ra jump[swzxc] [heading] [holdtime] (VtJumpToRa).
+        if (VtJumpToRa(parts) is string raJump)
         {
-            string heading = parts.Length >= 3 ? parts[2] : "";
-            bool shift = parts.Length >= 4 && (parts[3].Equals("true", StringComparison.OrdinalIgnoreCase) || parts[3] == "1");
-            string hold = parts.Length >= 5 ? parts[4] : "";
-            _raCommandHandler?.Invoke(("/ra jump" + (shift ? "s" : "") + " " + heading + " " + hold).Trim());
+            _raCommandHandler?.Invoke(raJump);
             return true;
         }
 
@@ -1686,8 +1699,37 @@ internal sealed partial class MetaManager
                  + (known ? "" : " (no RynthAi setting by that name: kept only as an option metas can read)"));
     }
 
+    /// <summary>
+    /// The /ra jump line a /vt jump line is, or null when the verb isn't a jump. Two forms (a 2026-12-18
+    /// #rynthsuite report: /vt jumps written as UtilityBelt's did nothing):
+    /// <list type="bullet">
+    /// <item>UtilityBelt's, with /vt: "/vt jump[swzxc] [heading] [holdtime]", as /ub jump takes it.</item>
+    /// <item>VTank's own (universalremote.met, ub-IT): "/vt jump heading true|false|1|0 [holdtime]", the
+    /// third word being shift (a walking jump), told apart from a hold time by being a yes/no word.</item>
+    /// </list>
+    /// Letters other than s, w, z, x, c after "jump" ("/vt jumpy") aren't a jump.
+    /// </summary>
+    internal static string? VtJumpToRa(string[] parts)
+    {
+        if (parts.Length < 2) return null;
+        string verb = parts[1].ToLowerInvariant();
+        if (!verb.StartsWith("jump", StringComparison.Ordinal)) return null;
+        foreach (char c in verb.AsSpan(4))
+            if (c is not ('s' or 'w' or 'z' or 'x' or 'c')) return null;
+
+        if (verb == "jump" && parts.Length >= 4 && IsVtYesNo(parts[3], out bool shift))
+            return ("/ra jump" + (shift ? "s" : "") + " " + parts[2] + " " + (parts.Length >= 5 ? parts[4] : "")).Trim();
+        return ("/ra " + verb + " " + string.Join(" ", parts, 2, parts.Length - 2)).Trim();
+    }
+
+    private static bool IsVtYesNo(string word, out bool yes)
+    {
+        yes = word.Equals("true", StringComparison.OrdinalIgnoreCase) || word == "1";
+        return yes || word.Equals("false", StringComparison.OrdinalIgnoreCase) || word == "0";
+    }
+
     /// <summary>The /vt verbs RynthAi takes, for the usage line.</summary>
-    internal const string VtVerbList = "opt set|get|list, <option> <value>, start, stop, e, jump, tapjump, equipitemsfor, "
+    internal const string VtVerbList = "opt set|get|list, <option> <value>, start, stop, e, jump[swzxc], tapjump, equipitemsfor, "
         + "meta load|save, nav load|save, loot load|save, setmetastate, settings load|save|loadchar|savechar, setattackbar, forcebuff, "
         + "cancelforcebuff, cancelbuff, addnavpt, addnavjump, mexec, clearbusy, testitem, propertydump, reverseroute [true|false], reverseroutequery, echo";
 

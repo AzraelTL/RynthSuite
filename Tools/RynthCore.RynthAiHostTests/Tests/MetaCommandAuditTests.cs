@@ -27,6 +27,47 @@ internal static class MetaCommandAuditTests
         r.Add("meta action (12-01 audit 2): VTank options with a RynthAi setting set it (LootOnlyRareCorpses, TargetSelectMethod, ...)", VtOptions);
         r.Add("ub opt / mt opt (12-01 audit 2): UtilityBelt and Mag-Tools option names with a RynthAi setting set it", UbMtOptions);
         r.Add("mt attack_melee (12-01 audit 2): melee mode first, then one attack on the selected or closest monster", MtAttackMelee);
+        r.Add("/vt jump (12-18 report): UtilityBelt's jump[swzxc] forms with /vt, and VTank's own shift form", VtJump);
+    }
+
+    private static void VtJump()
+    {
+        var rig = new Rig();
+        void Is(string vt, string ra)
+        {
+            rig.Ra.Clear();
+            Check.True(rig.M.TryHandleVtCommand(vt), vt + " is taken");
+            Check.Eq(rig.Ra.Count == 1 ? rig.Ra[0] : string.Join(" | ", rig.Ra), ra, vt);
+        }
+
+        // UtilityBelt's forms, written with /vt (the report: none of these did anything).
+        Is("/vt jumpsw 90 500", "/ra jumpsw 90 500");
+        Is("/vt jumpw", "/ra jumpw");
+        Is("/vt JUMPX 180 250", "/ra jumpx 180 250");
+        Is("/vt jumpz 300", "/ra jumpz 300");
+        Is("/vt jumpc 45 100", "/ra jumpc 45 100");
+        // Bare jump with a hold time: the hold isn't lost (it was read as shift and dropped).
+        Is("/vt jump 90 500", "/ra jump 90 500");
+        Is("/vt jump 500", "/ra jump 500");
+        Is("/vt jump", "/ra jump");
+        // VTank's own: heading, shift yes/no, hold time — as before.
+        Is("/vt jump 90 true 500", "/ra jumps 90 500");
+        Is("/vt jump 90 False 500", "/ra jump 90 500");
+        Is("/vt jump 90 1", "/ra jumps 90");
+        Is("/vt jump 90 0 300", "/ra jump 90 300");
+
+        // Not a jump: other letters, and the jump verbs that aren't jumper ones.
+        rig.Ra.Clear();
+        Check.False(rig.M.TryHandleVtCommand("/vt jumpy 90"), "/vt jumpy isn't a jump");
+        Check.Eq(rig.Ra.Count, 0, "nothing sent for /vt jumpy");
+        Check.True(MetaManager.VtUsageFor("/vt jumpy").Contains("jump[swzxc]"), "the usage names the jump forms");
+        Check.True(rig.M.TryHandleVtCommand("/vt tapjump"), "/vt tapjump is still its own verb");
+        Check.Eq(rig.Ra.Count, 0, "tapjump doesn't go to /ra jump");
+
+        // From a meta's chat command too, the way metas send it.
+        rig.Ra.Clear();
+        rig.Run("/vt jumpsw 270 400");
+        Check.True(rig.Ra.Contains("/ra jumpsw 270 400"), "a meta's /vt jumpsw reaches the jumper");
     }
 
     private sealed class Rig

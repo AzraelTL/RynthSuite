@@ -65,6 +65,31 @@ public partial class CombatManager
     /// </summary>
     internal double AmmoOffSettleMs { get; set; } = 400;
 
+    /// <summary>
+    /// ACECustom's Universal Quiver charm (WCID 78780032, 2026-11-11): while it is active (the player's PropertyBool
+    /// HasUniversalQuiverCharm) and the ammunition slot is EMPTY, the server fires the matching Infinite Deadly Prismatic
+    /// projectile for any bow, crossbow or atlatl. Ammo that is equipped is used first. Other servers don't set the
+    /// property, so nothing changes there.
+    /// </summary>
+    internal const uint BoolHasUniversalQuiverCharm = 50061;
+    /// <summary>The Universal Quiver charm is on: an empty ammunition slot shoots (prismatic ammo).</summary>
+    public bool UniversalQuiverActive =>
+        _playerId != 0 && _host.HasGetObjectBoolProperty
+        && _host.TryGetObjectBoolProperty(_playerId, BoolHasUniversalQuiverCharm, out bool on) && on;
+    private bool _quiverSaid;
+
+    /// <summary>
+    /// The missile weapon in hand can fire: ammo it can shoot is on, or it is a launcher with an empty ammunition
+    /// slot and the Universal Quiver charm is on. Every check before a shot asks this, not HasWieldedAmmo alone.
+    /// </summary>
+    private bool MissileCanFire()
+    {
+        if (HasWieldedAmmo()) return true;
+        return UniversalQuiverActive
+            && LauncherTypeOf(_worldFilter[InHandWeaponId()]) != 0
+            && !PackAmmo().Any(a => a.Wielded);               // the wrong ammo on: the server would try that, not the quiver
+    }
+
     private readonly HashSet<int> _noAmmoNoted = new();
     // Launchers whose "no ammo to shoot" was said in chat (until ammo is on it again).
     private readonly HashSet<int> _noAmmoSaid = new();
@@ -96,6 +121,9 @@ public partial class CombatManager
         _ammoTakenOffId = _ammoTakenOffFor = 0;
         _noAmmoNoted.Clear();
         _noAmmoSaid.Clear();
+        _quiverSaid = false;
+        _ammoKind.Clear();
+        EndAmmoOwed();
         EndPeaceSwap();
         _peaceSwapRestFor = 0;
         _peaceSwapRestUntil = DateTime.MinValue;
@@ -199,8 +227,68 @@ public partial class CombatManager
         rule != null && !string.IsNullOrEmpty(rule.DamageType) && !rule.DamageType.Equals("Auto", StringComparison.OrdinalIgnoreCase)
             ? WeaponElements.Normalize(rule.DamageType) : "";
 
-    private static Func<string, int> AmmoRank(string ruleElement, CreatureWeakness.Ranking? weak) =>
-        MissileAmmo.RankBy(WeaponElements.Normalize(ruleElement), weak != null && weak.Order.Count > 0 ? WeaponPlanner.TieGroups(weak) : null);
+    private static Func<string, int> AmmoRank(string ruleElement, CreatureWeakness.Ranking? weak, string launcherElement = "") =>
+        MissileAmmo.RankBy(WeaponElements.Normalize(ruleElement), weak != null && weak.Order.Count > 0 ? WeaponPlanner.TieGroups(weak) : null, launcherElement);
+
+    /// <summary>PropertyInt ElementalDamageBonus: what an elemental launcher adds with ammo of its element.</summary>
+    private const uint PropElementalDamageBonus = 204;
+
+    /// <summary>
+    /// The element whose ammo an elemental launcher takes first, "" for a plain one. Pierce counts only with
+    /// an elemental bonus read or picked in the Items list: a plain bow may read Pierce too, and its ammo
+    /// goes by the target's weakness.
+    /// </summary>
+    private string AmmoElementOf(int launcherId, string element)
+    {
+        if (element.Length == 0 || element != "Pierce") return element;
+        if (_settings.ItemRules.FirstOrDefault(x => x.Id == launcherId)?.ElementSource == WeaponList.SourceSet) return element;
+        return _host.HasGetObjectIntProperty && _host.TryGetObjectIntProperty(unchecked((uint)launcherId), PropElementalDamageBonus, out int bonus) && bonus > 0
+            ? element : "";
+    }
+
+    // ── The kind of ammo a launcher shoots, and what to do when it runs out (R-20261229-211734-7c76) ──
+    // A stack that ran out was replaced by whatever else the pack had, and as crafting only starts with
+    // nothing on, no more of the first kind was ever made. Now more of the same kind goes on first. With
+    // none carried another kind goes on so the fight goes on, and the first is owed (AmmoOwed): between
+    // fights RynthAiPlugin.Ammo.cs makes more of it when the pack has the bundles (Enable Missile
+    // Crafting), and it goes back on at the next target.
+    private readonly Dictionary<int, AmmoCandidate> _ammoKind = new();
+    private int _ammoOwedFor;
+    private string _ammoStandIn = "";
+
+    /// <summary>The name of the ammo that ran out for the launcher in hand while other ammo stands in for it, "" = none.</summary>
+    internal string AmmoOwed =>
+        _ammoOwedFor != 0 && _ammoOwedFor == InHandWeaponId() && _ammoKind.TryGetValue(_ammoOwedFor, out var k) ? k.Name : "";
+
+    /// <summary>The kind of ammo a launcher was last shooting, "" = not known (crafting asks, with the slot empty).</summary>
+    internal string AmmoKindOf(int launcherId) => _ammoKind.TryGetValue(launcherId, out var k) ? k.Name : "";
+
+    private void EndAmmoOwed() { _ammoOwedFor = 0; _ammoStandIn = ""; }
+
+    /// <summary><paramref name="on"/> is on and fits: the launcher's kind from now on, unless it stands in for one that ran out.</summary>
+    private void NoteAmmoOn(int launcherId, AmmoCandidate on, IReadOnlyList<AmmoCandidate> pack, DateTime now)
+    {
+        if (_ammoOwedFor != 0 && _ammoOwedFor != launcherId) EndAmmoOwed();
+        if (_ammoOwedFor == launcherId && MissileAmmo.SameKind(on.Name, _ammoStandIn)) return;
+        if (_ammoOwedFor == 0 && _ammoKind.TryGetValue(launcherId, out var kind) && !MissileAmmo.SameKind(on.Name, kind.Name)
+            && AmmoWieldedElsewhereAt is { } elsewhere && (now - elsewhere()).TotalSeconds < 10
+            && !pack.Any(a => MissileAmmo.SameKind(a.Name, kind.Name)))
+        {
+            OweAmmo(launcherId, kind, on);   // crafting put this on because the other ran out
+            return;
+        }
+        _ammoKind[launcherId] = on;
+        EndAmmoOwed();
+    }
+
+    private void OweAmmo(int launcherId, AmmoCandidate kind, AmmoCandidate standIn)
+    {
+        if (standIn.Infinite) { EndAmmoOwed(); return; }   // it never runs out: nothing to make
+        bool news = _ammoOwedFor != launcherId || !MissileAmmo.SameKind(_ammoStandIn, standIn.Name);
+        _ammoOwedFor = launcherId;
+        _ammoStandIn = standIn.Name;
+        if (news) _host.Log($"[EquipDiag] ammo: '{kind.Name}' ran out for 0x{(uint)launcherId:X8}; '{standIn.Name}' until there is more of it");
+    }
 
     /// <summary>A launcher's own element: the Items list's, else what its properties say.</summary>
     private string LauncherElement(int id, WorldObject wo)
@@ -219,9 +307,9 @@ public partial class CombatManager
         if (listed.Count == 0 || !listed.Any(c => c.Kind == CombatMode.Missile)) return listed;
 
         List<AmmoCandidate>? pack = null;
-        var rank = AmmoRank(ruleElement, weak);
         var result = new List<WeaponCandidate>(listed.Count);
         var dropped = new List<(WeaponCandidate C, int Type)>();
+        bool quiver = UniversalQuiverActive;
         foreach (var c in listed)
         {
             if (c.Kind != CombatMode.Missile) { result.Add(c); continue; }
@@ -229,10 +317,19 @@ public partial class CombatManager
             if (lt == 0) { result.Add(c); continue; }        // thrown, or a type not known: as before
 
             pack ??= PackAmmo();
+            string own = AmmoElementOf(c.Id, c.Element);
+            var rank = AmmoRank(ruleElement, weak, own);
             var wielded = pack.FirstOrDefault(a => a.Wielded);
             var use = wielded != null && MissileAmmo.CanShoot(lt, wielded.AmmoType)
                 ? wielded
+                : quiver ? QuiverAmmo(lt)                    // nothing it can shoot is on: the quiver's, not the pack's
                 : MissileAmmo.Choose(lt, c.Element, pack, rank);
+            // An elemental launcher with its own ammo in the pack: that goes on once it is in hand
+            // (BetterAmmoFor), so it counts as its own element, not as what the last bow left on.
+            if (use == wielded && wielded != null && own.Length > 0 && !quiver
+                && MissileAmmo.Choose(lt, c.Element, pack, rank) is { } matching
+                && MissileAmmo.EffectiveElement(matching, c.Element) == own)
+                use = matching;
             if (use == null)
             {
                 if (c.InHand) { result.Add(c); continue; }   // ran out in hand: crafting's job, as before
@@ -263,6 +360,10 @@ public partial class CombatManager
         return result;
     }
 
+    /// <summary>What the Universal Quiver shoots, for the plan: infinite prismatic ammo of the launcher's type (no item).</summary>
+    private static AmmoCandidate QuiverAmmo(int launcherType) =>
+        new(0, "Universal Quiver", launcherType, "", true, int.MaxValue, -1, false, Infinite: true);
+
     private enum AmmoPrep { Ready, Busy, Blocked }
 
     /// <summary>
@@ -286,7 +387,7 @@ public partial class CombatManager
             ClearAmmoDequip();
             return AmmoPrep.Ready;                            // same ammo type: it stays
         }
-        if (!thrown && pack.Any(a => !a.Wielded && MissileAmmo.CanShoot(lt, a.AmmoType)))
+        if (!thrown && (UniversalQuiverActive || pack.Any(a => !a.Wielded && MissileAmmo.CanShoot(lt, a.AmmoType))))
             ArmAmmoFollowUp(launcherId, now);
         if (wielded == null) return AmmoOffSettled(now) ? AmmoPrep.Ready : AmmoPrep.Busy;
 
@@ -381,12 +482,20 @@ public partial class CombatManager
         AmmoCandidate wielded, WorldObject? target, MonsterRule? rule, DateTime now)
     {
         if (target == null || AmmoTracker.PendingId != 0 || _ammoDequipPendingId != 0) return null;
+        if (UniversalQuiverActive) return null;               // taken off, the quiver would shoot, not the better stack
         if (_ammoElementSwapAt.TryGetValue(launcherId, out var last) && (now - last).TotalSeconds < AmmoElementSwapRestSec) return null;
-        var rank = AmmoRank(RuleElementOf(rule), WeaknessFor(target));
         string launcherElement = LauncherElement(launcherId, wo);
+        var rank = AmmoRank(RuleElementOf(rule), WeaknessFor(target), AmmoElementOf(launcherId, launcherElement));
         var usable = pack.Where(a => a.Id == wielded.Id || !AmmoTracker.Resting(a.Id, now)).ToList();
-        var pick = MissileAmmo.Choose(lt, launcherElement, usable, rank);
+        string owed = _ammoOwedFor == launcherId ? AmmoKindOf(launcherId) : "";
+        var pick = MissileAmmo.Choose(lt, launcherElement, usable, rank, sameAs: owed);
         if (pick == null || pick.Id == wielded.Id) return null;
+        if (owed.Length > 0 && MissileAmmo.SameKind(pick.Name, owed) && !MissileAmmo.SameKind(wielded.Name, owed))
+        {
+            _ammoElementSwapAt[launcherId] = now;
+            _host.Log($"[EquipDiag] ammo: there is '{pick.Name}' again: 0x{(uint)wielded.Id:X8} '{wielded.Name}' -> 0x{(uint)pick.Id:X8} for 0x{(uint)launcherId:X8} '{wo.Name}'");
+            return pick;
+        }
         if (rank(ElementOrPierce(pick, launcherElement)) >= rank(ElementOrPierce(wielded, launcherElement))) return null;
         _ammoElementSwapAt[launcherId] = now;
         _host.Log($"[EquipDiag] ammo by element: '{target.Name}' takes {ElementOrPierce(pick, launcherElement)} better than " +
@@ -468,12 +577,13 @@ public partial class CombatManager
             EndAmmoFollowUp();
             ClearAmmoDequip();
             _noAmmoSaid.Remove(launcherId);
+            NoteAmmoOn(launcherId, wielded, pack, now);
             // A stack with a better element for this target (CombatManager.Ammo.cs, "Ammo by element"):
             // this one goes into the pack, and the empty slot's step below wields that one.
             if (BetterAmmoFor(launcherId, wo, lt, pack, wielded, target, rule, now) is { } better)
             {
                 var prep = PutAmmoAway(wielded, launcherId,
-                    $"for '{better.Name}' ({ElementOrPierce(better, LauncherElement(launcherId, wo))}, a better element for '{target.Name}')", now);
+                    $"for '{better.Name}' ({ElementOrPierce(better, LauncherElement(launcherId, wo))}, for '{target.Name}')", now);
                 if (prep != AmmoPrep.Blocked) return true;   // the slot empties, then the better stack goes on
             }
             canShoot = true;
@@ -503,9 +613,27 @@ public partial class CombatManager
         // leave it alone, as before.
         if (AmmoTracker.PendingId == 0 && HasWieldedAmmo()) { canShoot = true; return false; }
 
+        // The Universal Quiver charm: the slot is empty, so the server shoots its infinite prismatic ammo. Nothing
+        // is wielded (pack ammo would be used up first).
+        if (AmmoTracker.PendingId == 0 && UniversalQuiverActive)
+        {
+            EndAmmoFollowUp();
+            _noAmmoSaid.Remove(launcherId);
+            if (!_quiverSaid)
+            {
+                _quiverSaid = true;
+                _host.Log($"[EquipDiag] ammo: Universal Quiver charm on: 0x{(uint)launcherId:X8} '{wo.Name}' shoots with no {MissileAmmo.Label(lt)} on");
+            }
+            canShoot = true;
+            return false;
+        }
+
         var usable = pack.Where(a => !AmmoTracker.Resting(a.Id, now)).ToList();
-        var pick = MissileAmmo.Choose(lt, LauncherElement(launcherId, wo), usable, AmmoRank(RuleElementOf(rule), WeaknessFor(target)),
-            demoteId: _ammoTakenOffFor == launcherId ? _ammoTakenOffId : 0);
+        string launcherElement = LauncherElement(launcherId, wo);
+        var elementRank = AmmoRank(RuleElementOf(rule), WeaknessFor(target), AmmoElementOf(launcherId, launcherElement));
+        _ammoKind.TryGetValue(launcherId, out var kind);
+        var pick = MissileAmmo.Choose(lt, launcherElement, usable, elementRank,
+            demoteId: _ammoTakenOffFor == launcherId ? _ammoTakenOffId : 0, sameAs: kind?.Name ?? "");
         if (pick == null)
         {
             EndAmmoFollowUp();
@@ -535,6 +663,11 @@ public partial class CombatManager
                 if (_host.HasGetLastWeenieError && _host.TryGetLastWeenieError(out int wSeq, out _, out _, out _)) _swapWeenieSeq = wSeq;
                 AmmoTracker.Sent(pick.Id, 0, now);
                 _lastEquipTime = now;
+                // The kind it was shooting is used up, and this one is no better for the target: a stand-in.
+                if (kind != null && !kind.Infinite && !MissileAmmo.SameKind(pick.Name, kind.Name)
+                    && !pack.Any(a => MissileAmmo.SameKind(a.Name, kind.Name))
+                    && elementRank(ElementOrPierce(pick, launcherElement)) >= elementRank(ElementOrPierce(kind, launcherElement)))
+                    OweAmmo(launcherId, kind, pick);
                 _host.Log($"[EquipDiag] ammo: wielding 0x{(uint)pick.Id:X8} '{pick.Name}'{(pick.Infinite ? " (infinite)" : "")} for 0x{(uint)launcherId:X8} '{wo.Name}' " +
                           $"(try {AmmoTracker.TriesFor(pick.Id)}/{AmmoTracker.MaxTries}{(swapped ? "" : ", none it can shoot was on")})");
                 return true;
@@ -598,6 +731,7 @@ public partial class CombatManager
             what = $"the {LabelOf(wielded)} on ('{wielded.Name}') comes off for {MissileAmmo.Label(lt)}";
             return true;
         }
+        if (UniversalQuiverActive) return false;                       // the slot stays empty
         if (!pack.Any(a => MissileAmmo.CanShoot(lt, a.AmmoType))) return false;
         what = $"its {MissileAmmo.Label(lt)} go on";
         return true;

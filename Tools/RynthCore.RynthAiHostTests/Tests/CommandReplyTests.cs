@@ -135,6 +135,13 @@ internal static class CommandReplyTests
         new(null, "/ra dunroute info", K.Act),
         new(null, "/ra dunpatrol-save", K.Act),
         new(null, "/ra dunpatrol-save Hive patrol", K.Act),   // outdoors here
+        new(null, "/ra camp on", K.Act),                       // outdoors: says Camp is for dungeons
+        new("/ra camp off", "/ra camp banana", K.Act),
+        new("/ra camp status", null, K.Query),
+        new("/ra camp panel", null, K.Act),
+        new(null, "/ra camp mark", K.Act),                     // outdoors
+        new(null, "/ra camp forget", K.Act),                   // no spots here
+        new("/ra camp radius 25", "/ra camp radius banana", K.Act),
         new(null, "/ra nav restart", K.Act),
         new(null, "/ra nav banana", K.Act),
         new(null, "/ra meta banana", K.Act),

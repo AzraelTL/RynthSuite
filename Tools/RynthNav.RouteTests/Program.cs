@@ -70,6 +70,7 @@ internal static partial class Program
         RunRealWalks();
         RunTripTimes();
         RunTargetSwitch();
+        RunWandChoice();
         RunInside();            // someone inside a dungeon (InsideTests.cs)
         RunFollow();            // walks keep to the trip's path (FollowTests.cs)
         RunCustomPortals();     // a custom server's own portals (CustomPortalTests.cs)

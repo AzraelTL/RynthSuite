@@ -66,7 +66,19 @@ namespace RynthRadar
         private volatile DungeonMesh _dungeon;
         private volatile bool _closed;
         public string Folder { get; }
-        public string LastError;
+        // What the reader has to say, for the log (R-20261227-052845-aa10: a radar that showed nothing, and a log
+        // that said nothing: a failed read was kept here and never written). Each line once, at most NotesMax.
+        private const int NotesMax = 60;
+        private readonly ConcurrentQueue<string> _notes = new ConcurrentQueue<string>();
+        private readonly HashSet<string> _noted = new HashSet<string>();   // the reader thread's
+
+        private void Note(string line)
+        {
+            if (_noted.Count < NotesMax && _noted.Add(line)) _notes.Enqueue(line);
+        }
+
+        /// <summary>The next line for the log (the plugin's tick takes them).</summary>
+        public bool TryTakeNote(out string line) => _notes.TryDequeue(out line);
 
         private MapWorld(LosWorld los, string folder)
         {
@@ -182,7 +194,8 @@ namespace RynthRadar
                 }
                 catch (Exception ex)
                 {
-                    LastError = kind + " " + lb.ToString("X4") + ": " + ex.GetType().Name + ": " + ex.Message;
+                    string what = kind == 'D' ? "dungeon" : kind == 'L' ? "land" : kind == 'S' ? "buildings and scenery" : "building cells";
+                    Note("couldn't read the " + what + " of landblock 0x" + lb.ToString("X4") + ": " + ex.GetType().Name + ": " + ex.Message);
                     if (kind == 'L') _land[lb] = new LandTile { Lb = lb, None = true };
                     if (kind == 'S') _shapes[lb] = new Shapes { Lb = lb };
                     if (kind == 'B') _buildingCells[lb] = new HashSet<int>();
@@ -210,6 +223,7 @@ namespace RynthRadar
             }
             Doorways(m, cells);
             _dungeon = m;
+            Note("dungeon 0x" + lb.ToString("X4") + ": " + cells.Count + " rooms, " + n + " floor pieces" + (n == 0 ? " - nothing to draw" : ""));
         }
 
         // terrain colours 0-31 (AC's TerrainType), a muted set

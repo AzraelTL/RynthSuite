@@ -110,6 +110,10 @@ internal interface IDashboardHost
     void SetRechargeHold(RechargeVital vitals, bool on);
     /// <summary>RynthSort's own window, shown or hidden.</summary>
     void ToggleSortWindow();
+    /// <summary>Camp on or off (on the plugin tick), and whether it is on; its window open or closed.</summary>
+    void ToggleCamp();
+    bool CampActive { get; }
+    void ToggleCampPanel();
     void StartPatrol();
     /// <summary>Outdoor hunting on or off (on the plugin tick), and whether it is on.</summary>
     void ToggleHunt();
@@ -755,6 +759,7 @@ internal sealed unsafe class InstrumentDashboard
         (RynthIcons.MapPin, "Map", "Dungeon Map", "Dungeon Map (shows while you're in a dungeon).\nRight-click: ACMAPS Maps, your own ACMAPS map of this dungeon."),
         (RynthIcons.GlobeHemisphereWest, "World", "World Map", "World Map: Dereth, with your position, the route and places"),
         (RynthIcons.Backpack, "Items", "Items", "Items"),
+        (RynthIcons.PushPin, "Camp", "", "Camp. Click: start or stop camping here: take a free spot in this dungeon, walk there once and hold it.\nRight-click: the Camp window (its spots, Mark this spot, and how far it fights and loots)."),
         (RynthIcons.Footprints, "Patrol", "", "Patrol. Click: start dungeon patrol. Right-click: the Patrol drawer (hazards and routes)."),
         (RynthIcons.Crosshair, "Hunt", "", "Hunt. Click: start or stop hunting outdoors from here: walk from monster to monster round obstacles.\nRight-click: the Outdoor Hunt window (how far it looks for monsters, and how far it may roam)."),
         (RynthIcons.User, "Char", "", "Character. Click: RynthOracle's Character tab. Right-click: the character windows."),
@@ -780,6 +785,7 @@ internal sealed unsafe class InstrumentDashboard
             Vector2 p = new(bx, y), s = new(ex - bx, h);
             bool lit = l.Label switch
             {
+                "Camp" => _d.CampActive,
                 "Patrol" => prefs.IsOpen(DashboardPrefs.PatrolDrawer),
                 "Hunt" => _d.HuntActive,
                 "Char" => host.SetPanelOpen(OracleKey, RynthPanelOpen.Ask) == 1 || host.SetPanelOpen("Mini Remote", RynthPanelOpen.Ask) == 1,
@@ -825,6 +831,7 @@ internal sealed unsafe class InstrumentDashboard
         RynthCoreHost host = _d.Host;
         switch (label)
         {
+            case "Camp": _d.ToggleCamp(); break;
             case "Patrol": _d.StartPatrol(); break;
             case "Hunt": _d.ToggleHunt(); break;
             case "Char":
@@ -856,7 +863,11 @@ internal sealed unsafe class InstrumentDashboard
             _d.ToggleAcMaps();
             return;
         }
-        if (label == "Patrol")
+        if (label == "Camp")
+        {
+            _d.ToggleCampPanel();
+        }
+        else if (label == "Patrol")
         {
             prefs.ToggleDrawer(DashboardPrefs.PatrolDrawer);
         }

@@ -250,11 +250,15 @@ public static unsafe class PluginExports
             if (wantHeight != null) *wantHeight = want.Y;
             return 1;
         }
-        catch
+        catch (Exception ex)
         {
+            // Said a few times: without it a window only ever says "Waiting for RynthAi" (Linux, 2026-12-28).
+            if (_embedErrors < 3) { _embedErrors++; RynthLog.Exception(LogCat.UI, ex, "RenderEmbed"); }
             return 0;   // an exception crossing UnmanagedCallersOnly would fail-fast the client
         }
     }
+
+    private static int _embedErrors;
 
     [UnmanagedCallersOnly(EntryPoint = "RynthPluginOnChatBarEnter", CallConvs = new[] { typeof(CallConvCdecl) })]
     public static void OnChatBarEnter(IntPtr textUtf16, IntPtr eatFlag) => Runtime.OnChatBarEnter(textUtf16, eatFlag);

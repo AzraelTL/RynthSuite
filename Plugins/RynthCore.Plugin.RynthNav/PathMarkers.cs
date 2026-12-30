@@ -50,7 +50,11 @@ internal interface IMarkerSink : INav3DSink
 internal readonly record struct MarkerView(
     double Px, double Py, double Pz,   // the character: world east, north, height
     int Next,                          // the marker the walk is heading for (-1: none, a plan only)
-    bool Labels, bool Guide);
+    bool Labels, bool Guide,
+    bool Beacon = false,               // drawn with the shared NavArt (the default in the game), else plain rings and lines
+    double Seconds = 0, bool Motion = false,   // NavArt's animation clock
+    float Progress = 0f,               // how much of the way to the next marker is behind you (0..1)
+    int Burst = -1, float BurstAge = 1f);   // the marker just reached, and how far its burst is (0..1)
 
 /// <summary>
 /// RynthNav's path markers: the planned trip drawn on the ground the way RynthAi draws its nav
@@ -75,6 +79,12 @@ internal static class PathMarkers
     public const uint WaypointColor = 0xFF40D973, LineColor = 0xFF2FB863, NextColor = 0xFFFF4444,
         PortalColor = 0xFFBF4DFF, RecallColor = 0xFFFFC040, TownColor = 0xFF2EC4C4, GoalColor = 0xFFFFD24D,
         GuideColor = 0xFFFFD21E;
+
+    /// <summary>The most triangles the Beacon markers use a tick (labels have their own budget).</summary>
+    public const int BeaconTriangleBudget = 2600;
+    private const int MaxChevrons = 50;
+    /// <summary>How long a reached marker's burst lasts.</summary>
+    public const double BurstSeconds = 0.9;
 
     private const float WaypointRadius = 0.9f, StepRadius = 1.8f, RingThick = 0.12f, LineThick = 0.08f, Lift = 0.1f;
 
@@ -256,6 +266,8 @@ internal static class PathMarkers
             }
         }
 
+        if (v.Beacon) return EmitBeacon(s, v, sink, dist, drawn, Local, px, py);
+
         int rings = 0;
         for (int i = 0; i < m.Length; i++)
         {
@@ -280,18 +292,132 @@ internal static class PathMarkers
             lines++;
         }
 
-        if (v.Labels)
-        {
-            int tris = 0;
-            for (int i = 0; i < m.Length; i++)
-            {
-                if (!drawn[i] || m[i].Label.Length == 0 || dist[i] > LabelRange) continue;
-                var (x, y, z) = Local(m[i].P);
-                if (!Nav3DText.Emit(x, y, z, m[i].Label, 0, ColorOf(m[i].Kind), px, py, sink, ref tris, MaxLabelTriangles)) break;
-            }
-        }
+        if (v.Labels) EmitLabels(m, drawn, dist, Local, px, py, sink);
         return rings;
     }
+
+    private static void EmitLabels(Mark[] m, bool[] drawn, double[] dist, Func<WorldPt, (float X, float Y, float Z)> local, float px, float py, IMarkerSink sink)
+    {
+        int tris = 0;
+        for (int i = 0; i < m.Length; i++)
+        {
+            if (!drawn[i] || m[i].Label.Length == 0 || dist[i] > LabelRange) continue;
+            var (x, y, z) = local(m[i].P);
+            if (!Nav3DText.Emit(x, y, z, m[i].Label, 0, ColorOf(m[i].Kind), px, py, sink, ref tris, MaxLabelTriangles)) break;
+        }
+    }
+
+    // ── The Beacon style (Plugins/Shared/NavMarkerArt.cs, what RynthAi's routes draw with too) ──
+
+    // Chevrons along the walk the way it goes, rings that point to the next one, a beam and a filling ring at the
+    // next waypoint, a swirl and beam at each portal, recall and the Town Network, a flag over the goal. The walk
+    // done is grey. Returns the markers drawn.
+    private static int EmitBeacon(MarkerSnapshot s, in MarkerView v, IMarkerSink sink, double[] dist, bool[] drawn,
+        Func<WorldPt, (float X, float Y, float Z)> local, float px, float py)
+    {
+        Mark[] m = s.Marks;
+        var art = new NavArt(sink, BeaconTriangleBudget, px, py, v.Seconds, v.Motion);
+        var spots = new GroundSpot[m.Length];
+        var toward = new (float X, float Z)[m.Length];
+        for (int i = 0; i < m.Length; i++)
+        {
+            if (!drawn[i] && !(i > 0 && drawn[i - 1]) && !(i + 1 < m.Length && drawn[i + 1])) continue;
+            var (x, y, z) = local(m[i].P);
+            // The slope along the walk (the heights come with the path): the rings lie along it.
+            float sx = 0f, sz = 0f;
+            if (i + 1 < m.Length && m[i].LineToNext)
+            {
+                var (nx, ny, nz) = local(m[i + 1].P);
+                float dx = nx - x, dz = nz - z, len = MathF.Sqrt(dx * dx + dz * dz);
+                if (len > 0.5f)
+                {
+                    toward[i] = (dx / len, dz / len);
+                    float rise = double.IsNaN(m[i].P.H) || double.IsNaN(m[i + 1].P.H) ? 0f : Math.Clamp((ny - y) / len, -1f, 1f);
+                    sx = rise * dx / len; sz = rise * dz / len;
+                }
+            }
+            spots[i] = new GroundSpot(x, y, z, sx, sz);
+        }
+
+        int lines = 0, chevrons = MaxChevrons;
+        for (int i = 0; i + 1 < m.Length && lines < MaxLines; i++)
+        {
+            if (!m[i].LineToNext || !(drawn[i] || drawn[i + 1]) || Math.Min(dist[i], dist[i + 1]) > WaypointRange) continue;
+            GroundSpot a = spots[i], b = spots[i + 1];
+            bool done = i + 1 < v.Next;
+            uint rgb = done ? NavArt.Passed : i + 1 == v.Next ? NavArt.Active : NavArt.Route;
+            if (!art.Ribbon(a.X, a.Y, a.Z, b.X, b.Y, b.Z, LineThick, rgb, done ? 0.35f : 0.75f))
+                sink.Line(a.X, a.Y, a.Z, b.X, b.Y, b.Z, LineThick * 0.5f, NavArt.Argb(rgb, done ? 0.25f : 0.6f));
+            lines++;
+            if (!done) chevrons -= art.Chevrons(a.X, a.Y, a.Z, b.X, b.Y, b.Z, null, WaypointRadius + 0.3f, 1.1f, rgb, 1f, chevrons);
+        }
+
+        // Nearest first; room is kept for the next waypoint and the steps' own markers.
+        var order = new List<int>();
+        for (int i = 0; i < m.Length; i++) if (drawn[i]) order.Add(i);
+        order.Sort((a, b) => dist[a].CompareTo(dist[b]));
+        int later = art.BeaconRoom + (art.Rich ? 4000 : 1000);
+        art.Reserve(later);
+        foreach (int i in order)
+            if (m[i].Kind == MarkKind.Waypoint && i != v.Next)
+                art.Waypoint(spots[i], WaypointRadius, RingThick, i < v.Next ? NavArt.Passed : NavArt.Route, i < v.Next ? 0.4f : 0.85f, toward[i].X, toward[i].Z);
+        art.Reserve(-later);
+
+        if (v.Next >= 0 && v.Next < m.Length && drawn[v.Next])
+            art.Beacon(spots[v.Next], m[v.Next].Kind == MarkKind.Waypoint ? WaypointRadius * 1.2f : StepRadius + 0.5f, RingThick, v.Progress, NavArt.Active);
+        if (v.Next >= 0 && v.Next < m.Length && drawn[v.Next]) art.Comet(PathAhead(m, spots, drawn, v.Next, px, (float)v.Pz, py), NavArt.Active);
+        if (v.Burst >= 0 && v.Burst < m.Length && drawn[v.Burst]) art.Burst(spots[v.Burst], WaypointRadius, v.BurstAge, NavArt.Active);
+
+        Span<NavIcon> one = stackalloc NavIcon[1];
+        for (int o = order.Count - 1; o >= 0; o--)   // far to near: the nearer covers the farther
+        {
+            int i = order[o];
+            NavIcon icon = IconOf(m[i].Kind);
+            if (icon == NavIcon.None) continue;
+            float strength = i < v.Next ? 0.4f : 1f;
+            art.Landmark(spots[i], StepRadius, RingThick, icon, strength);
+            one[0] = icon;
+            float d = (float)dist[i], lift = i == v.Next ? 3f : 1.1f;
+            if (v.Labels && m[i].Label.Length > 0 && d <= LabelRange) lift += Nav3DText.LineHeight(d) * 1.5f;
+            art.Icons(spots[i], lift, one, strength);
+        }
+
+        if (v.Next >= 0 && v.Next < m.Length && drawn[v.Next] && dist[v.Next] > NextReach)
+            art.Readout(spots[v.Next], (float)dist[v.Next], NavArt.Active);
+        if (v.Labels && !art.Rich) EmitLabels(m, drawn, dist, local, px, py, sink);
+        else if (v.Labels)
+            foreach (int i in order)
+                if (m[i].Label.Length > 0 && dist[i] <= LabelRange)
+                    art.Text(spots[i], i == v.Next ? 3f : Nav3DText.LabelLift, Nav3DText.LineHeight((float)dist[i]), m[i].Label, ColorOf(m[i].Kind) & 0xFFFFFF, 1f);
+        art.Flush();
+        return order.Count;
+    }
+
+    // From the character to the next marker, along the walk when they are on it, and on to where the walk ends.
+    private static List<(float X, float Y, float Z)> PathAhead(Mark[] m, GroundSpot[] spots, bool[] drawn, int next, float x, float underfoot, float z)
+    {
+        var path = new List<(float X, float Y, float Z)>();
+        if (next > 0 && m[next - 1].LineToNext) { Add(next - 1); Add(next); }
+        if (!NavArt.StartAt(path, x, z, 4f))
+        {
+            path.Clear();
+            path.Add((x, underfoot + 0.05f, z));
+            Add(next);
+        }
+        for (int i = next; i + 1 < m.Length && m[i].LineToNext && drawn[i + 1]; i++) Add(i + 1);
+        return path;
+
+        void Add(int i) => path.Add((spots[i].X, spots[i].Y, spots[i].Z));
+    }
+
+    private static NavIcon IconOf(MarkKind k) => k switch
+    {
+        MarkKind.Portal => NavIcon.Portal,
+        MarkKind.Recall => NavIcon.Recall,
+        MarkKind.Town => NavIcon.Town,
+        MarkKind.Goal => NavIcon.Finish,
+        _ => NavIcon.None,
+    };
 
     public static uint ColorOf(MarkKind k) => k switch
     {

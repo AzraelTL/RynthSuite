@@ -53,7 +53,15 @@ internal static class BuffItemPickerTests
     private static void BuiltInOnOff()
     {
         var entries = BuffItemEntry.Build(null, null);
-        Check.Eq(entries.Count, 3, "three built-ins");
+        Check.Eq(entries.Count, 5, "five built-ins");
+        var thorsten = Pack((9, "Thorsten's Lesser Benediction"));
+        Check.True(new BuffItemPicker().Choose(entries, thorsten, NoBuffs, T0, U0) is { ItemId: 9 }, "Thorsten's: Innervate is off, use it");
+        Check.Null(new BuffItemPicker().Choose(entries, thorsten, On(3208), T0, U0), "Thorsten's: Innervate is on, nothing");
+        var read = BuffItemEntry.Build(null, null, new Dictionary<string, uint[]> { [BuffItemRules.NuhmudirasBenediction] = new uint[] { 3204 }, [BuffItemRules.ThorstensBenediction] = Array.Empty<uint>() });
+        var nuhmudira = Pack((10, "Nuhmudira's Lesser Benediction"));
+        Check.Null(new BuffItemPicker().Choose(read, nuhmudira, On(3204), T0, U0), "Nuhmudira's: the spell read from the item is on, nothing");
+        Check.True(new BuffItemPicker().Choose(read, nuhmudira, On(3206), T0, U0) is { ItemId: 10 }, "the listed one no longer counts");
+        Check.Null(new BuffItemPicker().Choose(read, thorsten, On(3208), T0, U0), "nothing read from the item: the listed spell stands");
         var pick = new BuffItemPicker().Choose(entries, Pack((7, "Blackmoor's Favor")), NoBuffs, T0, U0);
         Check.True(pick is { ItemId: 7 }, "Favor's buff is off: use it");
         Check.True(pick?.Entry.BuiltIn == true, "the built-in line");
@@ -110,7 +118,7 @@ internal static class BuffItemPickerTests
         var pack = Pack((3, "Timer Gem"));
         var picker = new BuffItemPicker();
 
-        Check.True(entries[3].UsesTimer, "no spell to check: the timer");
+        Check.True(entries[5].UsesTimer, "no spell to check: the timer");
         var first = picker.Choose(entries, pack, On(Favor, CustomSpell), T0, U0);
         Check.True(first is { ItemId: 3 }, "never used: used now, whatever buffs are on");
         picker.NoteUsed(first!.Value, entries, T0, U0);
@@ -142,7 +150,7 @@ internal static class BuffItemPickerTests
     {
         var byName = Custom("Unknown Potion", null);
         var entries = BuffItemEntry.Build(null, new List<CustomBuffItem> { byName });
-        Check.False(entries[3].SpellsKnown, "added by name: spells not read");
+        Check.False(entries[5].SpellsKnown, "added by name: spells not read");
         Check.Null(new BuffItemPicker().Choose(entries, Pack((6, "Unknown Potion")), NoBuffs, T0, U0),
             "not read yet: not used (no use on a guess)");
     }
@@ -288,7 +296,7 @@ internal static class BuffItemPickerTests
 
         // A custom item named like a built-in (a hand-edited profile) is not listed twice.
         var odd = BuffItemEntry.Build(null, new List<CustomBuffItem> { Custom("Blackmoor's Favor", null) });
-        Check.Eq(odd.Count, 3, "a custom copy of a built-in name is ignored");
+        Check.Eq(odd.Count, 5, "a custom copy of a built-in name is ignored");
     }
 
     private static void Describe()

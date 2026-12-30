@@ -161,6 +161,12 @@ public sealed class LegacyUiSettings
     /// Off by default. Settings > Navigation > Monster Locations; /ra mobwhere track on|off.
     /// </summary>
     public bool TrackMobLocations = false;
+    // Camp (/ra camp, the dashboard's Camp key and its window; RynthAiPlugin.Camp.cs): hold one spot
+    // in a dungeon. Camp itself is off at every login; these are its settings.
+    public float CampEmptyRadiusYd = 20.0f;      // another player this close to a spot takes it
+    public float CampFightRadiusYd = 25.0f;      // holding: monsters farther than this from the spot are left alone (0 = Monster Range only)
+    public float CampLootReachYd = 6.0f;         // holding: only corpses this close to the spot are looted
+    public bool  CampFellowsCount = true;        // fellowship members count as other players for a spot (off: they share it)
     // On: macro start, loading a Circular or Linear route, and nav taking over again after a
     // pause that moved the character (combat, looting, buffing, doors) all head for the closest
     // waypoint on the route. Off: a pause carries on to the waypoint it was heading for, a macro
@@ -571,6 +577,10 @@ public sealed class LegacyUiSettings
     // Nav Marker Display > Ring Style: 0 Flat (rings of Nav3D triangles lying on the floor, the same in every client),
     // 1 Band (the engine's own Nav3DAddRing, as before 2026-12-15).
     public int   NavRingStyle;
+    // Nav Marker Display > Marker Style: 0 Beacon (Plugins/Shared/NavMarkerArt.cs), 1 Classic (plain rings and lines,
+    // as before 2026-12-28; Ring Style is Classic's). Marker Motion: Beacon's moving parts.
+    public int   NavMarkerStyle;
+    public bool  NavMarkerMotion = true;
     public double MaxMonRange = 12.0;
     public bool SummonPets;
     public int CustomPetRange = 5;
@@ -1927,6 +1937,8 @@ public sealed class SettingsBridgePayload
     // Absent from an older engine: -1 / null keep the plugin's value.
     public int NavLabelMode { get; set; } = -1;
     public int NavRingStyle { get; set; } = -1;
+    public int? NavMarkerStyle { get; set; }             // absent or null (an older engine) = unchanged
+    public bool? NavMarkerMotion { get; set; }
     public bool? NavGuideLine { get; set; }
     public bool? NavResumeNearest { get; set; }
     // NavOverlay.TrackBreadcrumbs / ShowRouteMarkers: the Nav panel's "Breadcrumbs" and "Route
