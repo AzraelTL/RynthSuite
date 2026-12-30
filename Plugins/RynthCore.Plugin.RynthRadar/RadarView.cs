@@ -32,7 +32,7 @@ namespace RynthRadar
     {
         public uint Bg, Floor, FloorLit, Ramp, RampLit, Wall, Glow, Lower, LowerEdge, Grid;
         public uint Road, RoadEdge, Roof, RoofEdge, ObjFill, ObjEdge, Shadow, Tree, TreeLit, Rock;
-        public uint Monster, Player, Npc, Vendor, Portal, PortalGlow, PortalCore, Door, DoorDark, DoorOpen, Corpse, Life, Place, Edge, Gold;
+        public uint Monster, Player, PkEnemy, PkAlly, Npc, Vendor, Portal, PortalGlow, PortalCore, Door, DoorDark, DoorOpen, Corpse, Life, Place, Edge, Gold;
         public uint Ring, RingInk, Bow, BowInk, Thrown, ThrownInk, Plate, Label, Town, Caption, Coords, Note;
         public uint BezelLight, BezelDark, BezelLine, BezelHi, Tick, Disc, Letter, NorthUp, NorthHead, Me, MeEdge, MeHalo;
         public uint TerrainTint; public float TerrainTintK;
@@ -80,8 +80,12 @@ namespace RynthRadar
             Tree = Mix(Rgb(38, 74, 40), green, 0.12f); TreeLit = Mix(Rgb(64, 108, 58), green, 0.15f); Rock = Mix(Rgb(122, 118, 108), mut, 0.15f);
 
             // marks: kept recognisable, tinted to the theme
-            Monster = Mix(Rgb(240, 72, 60), red, 0.35f);
-            Player = Mix(Rgb(96, 226, 120), green, 0.35f);
+            // Fixed, not tinted: an enemy player killer red, one of my allegiance green, any other player white,
+            // monsters brownish yellow (so a monster is never mistaken for an enemy).
+            Monster = Rgb(201, 162, 39);
+            Player = Rgb(255, 255, 255);
+            PkEnemy = Rgb(255, 42, 42);
+            PkAlly = Rgb(51, 221, 85);
             Npc = Mix(Rgb(96, 168, 255), acc, 0.25f);
             Vendor = Mix(Rgb(120, 200, 255), acc, 0.3f);
             Portal = Mix(Rgb(225, 150, 255), acc, 0.15f);
@@ -162,7 +166,7 @@ namespace RynthRadar
         private readonly Palette _pal = new Palette();
         private Vector2 _nAt = new Vector2(-999), _coordsMin, _coordsMax;
         private string _coordsCopy, _plateTown;
-        private readonly List<(Vector2 At, uint Id, string Name, Kind Kind)> _hits = new List<(Vector2, uint, string, Kind)>();
+        private readonly List<(Vector2 At, uint Id, string Name, Kind Kind, uint Color)> _hits = new List<(Vector2, uint, string, Kind, uint)>();
         private readonly List<(Vector2 Min, Vector2 Max)> _labels = new List<(Vector2, Vector2)>();
         private readonly HashSet<string> _labelled = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<uint, float[]> _doorSpans = new Dictionary<uint, float[]>();
@@ -318,7 +322,7 @@ namespace RynthRadar
             {
                 if (Vector2.DistanceSquared(t.At, _c) > _r * _r) continue;
                 float d = Vector2.DistanceSquared(t.At, m);
-                if (d < best) { best = d; found = t; }
+                if (d < best) { best = d; found = (t.At, t.Id, t.Name, t.Kind); }
             }
             return found;
         }
@@ -930,7 +934,7 @@ namespace RynthRadar
                         x = t.X; y = t.Y;
                     }
                     Vector2 p = V(x, y);
-                    _hits.Add((p, t.Id, t.Name, t.Kind));   // the rim marks come from these too
+                    _hits.Add((p, t.Id, t.Name, t.Kind, t.Kind == Kind.Player ? PlayerColor(t) : 0));   // the rim marks come from these too
                     if (!Inside(p, 2)) continue;
                     Mark(t, p, r, x, y);
                     if (t.Id == sel) selAt = p;
@@ -948,13 +952,16 @@ namespace RynthRadar
             }
         }
 
+        /// <summary>A player's colour: a player killer red, or green when of my allegiance; anyone else white.</summary>
+        private uint PlayerColor(Thing t) => !t.Pk ? _pal.Player : t.Ally ? _pal.PkAlly : _pal.PkEnemy;
+
         private void Mark(Thing t, Vector2 p, float r, float x, float y)
         {
             Palette P = _pal;
             switch (t.Kind)
             {
                 case Kind.Monster: Dot(p, r, P.Monster); break;
-                case Kind.Player: Dot(p, r, P.Player); break;
+                case Kind.Player: Dot(p, r, PlayerColor(t)); break;
                 case Kind.Npc: Dot(p, r * 0.9f, P.Npc); break;
                 case Kind.Vendor: Dot(p, r * 0.9f, P.Vendor); break;
                 case Kind.Lifestone: Dot(p, Math.Max(2.5f, r * 0.7f), P.Life); break;
@@ -1278,7 +1285,7 @@ namespace RynthRadar
                     double ang = Math.Atan2(dx, -dy), w2 = 6.5 / (_r + 2);
                     Vector2 On(double an, float rad) => _c + new Vector2((float)Math.Sin(an), -(float)Math.Cos(an)) * rad;
                     Vector2 a = On(ang - w2, _r + _b + 1.5f), tip = On(ang, _r + _b + 9.5f), b = On(ang + w2, _r + _b + 1.5f);
-                    _dl.AddTriangleFilled(a, tip, b, col);
+                    _dl.AddTriangleFilled(a, tip, b, kd == Kind.Player ? h.Color : col);
                     _dl.AddTriangle(a, tip, b, _pal.BezelLine, 1f);
                 }
             }

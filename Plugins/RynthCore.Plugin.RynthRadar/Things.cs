@@ -23,6 +23,7 @@ namespace RynthRadar
         public bool Indoors;    // cell low 16 bits >= 0x100
         public float X, Y, Z;   // landblock metres
         public bool Settled;    // kind known for good
+        public bool Pk, Ally;   // a player: a player killer (or PK Lite); of my allegiance. Asked each refresh.
     }
 
     internal sealed class Things
@@ -51,6 +52,9 @@ namespace RynthRadar
             _next = now + 200;
             if (_forget) { _forget = false; _all.Clear(); }
             uint me = h.GetPlayerId();
+            uint myMonarch = 0;
+            if (h.HasGetObjectInstanceIdProperty) h.TryGetObjectInstanceIdProperty(me, PropIidMonarch, out myMonarch);
+            if (myMonarch == 0) myMonarch = me;   // a monarch has no monarch of their own
             uint[] ids = h.GetLiveObjectIds();
             var live = new HashSet<uint>();
             var shown = new List<Thing>(_shown.Count);
@@ -64,6 +68,14 @@ namespace RynthRadar
                 name ??= "";
                 if (!t.Settled || t.Name != name) { t.Name = name; Classify(h, t); }
                 if (t.Kind == Kind.None) continue;
+                if (t.Kind == Kind.Player)
+                {
+                    // both change while they stand there (a death, a swear or a break): asked each time
+                    t.Pk = IsPk(h, id);
+                    uint monarch = 0;
+                    if (h.HasGetObjectInstanceIdProperty) h.TryGetObjectInstanceIdProperty(id, PropIidMonarch, out monarch);
+                    t.Ally = (monarch != 0 ? monarch : id) == myMonarch;
+                }
                 t.Lb = (int)(cell >> 16); t.Indoors = (cell & 0xFFFF) >= 0x100; t.X = x; t.Y = y; t.Z = z;
                 shown.Add(t);
             }
@@ -74,6 +86,18 @@ namespace RynthRadar
                 foreach (uint id in _all.Keys) if (!live.Contains(id)) gone.Add(id);
                 foreach (uint id in gone) _all.Remove(id);
             }
+        }
+
+        private const uint PropIntPkStatus = 134, PropIidMonarch = 26;
+        private const int PkStatusPk = 0x4, PkStatusPkLite = 0x40;
+        private const uint BfPlayerKiller = 0x20, BfPkLite = 0x2000000;
+
+        /// <summary>A player killer or PK Lite: the PK status the server sends where there is one, the description bitfield otherwise.</summary>
+        private static bool IsPk(RynthCoreHost h, uint id)
+        {
+            if (h.HasGetObjectIntProperty && h.TryGetObjectIntProperty(id, PropIntPkStatus, out int status) && status != 0)
+                return (status & (PkStatusPk | PkStatusPkLite)) != 0;
+            return h.HasGetObjectBitfield && h.TryGetObjectBitfield(id, out uint bf) && (bf & (BfPlayerKiller | BfPkLite)) != 0;
         }
 
         private static void Classify(RynthCoreHost h, Thing t)
