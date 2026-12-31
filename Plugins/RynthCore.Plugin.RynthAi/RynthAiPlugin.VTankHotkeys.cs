@@ -60,6 +60,8 @@ public sealed partial class RynthAiPlugin
             case "setmetastate":
             case "metastate":     HandleSetMetaStateCommand(parts); return true;
             case "targetlock":    HandleTargetLockCommand(parts); return true;
+            case "stayput":
+            case "nonudge":       HandleStayPutCommand(parts); return true;
             case "pvplock":
             case "playertargets": HandlePvpLockCommand(parts); return true;
             case "fightselected":
@@ -236,6 +238,29 @@ public sealed partial class RynthAiPlugin
             if ((exact && !bestExact) || d < bestDist) { best = wo.Id; bestExact = exact; bestDist = d; }
         }
         return unchecked((uint)best);
+    }
+
+    // ── Stay put while buffing ───────────────────────────────────────────────
+
+    private void HandleStayPutCommand(string[] parts)
+    {
+        var dash = _dashboard;
+        var s = dash?.Settings;
+        if (s == null) { ReplyFail("[RynthAi] Settings not ready."); return; }
+        string arg = parts.Length >= 3 ? parts[2].ToLowerInvariant() : "status";
+        bool? set = arg switch
+        {
+            "toggle" => !s.NoCastNudge,
+            "on" or "1" or "true" => true,
+            "off" or "0" or "false" => false,
+            _ => null,
+        };
+        if (arg == "status") { ReplyOk($"[RynthAi] Stay put while buffing: {(s.NoCastNudge ? "on" : "off")}. /ra stayput on|off"); return; }
+        if (set is not bool on) { ReplyFail($"[RynthAi] Stay put while buffing: unknown '{arg}'. Usage: /ra stayput [on|off] (now {(s.NoCastNudge ? "on" : "off")})."); return; }
+        s.NoCastNudge = on;
+        dash!.SaveSettings();
+        ReplyOk(on ? "[RynthAi] Stay put while buffing: on. A stuck cast is waited out; the character is not moved to free it."
+                   : "[RynthAi] Stay put while buffing: off. A stuck cast gets one tiny movement nudge.");
     }
 
     // ── Allow players as lock targets ────────────────────────────────────────

@@ -31,6 +31,7 @@ internal static class CastSafetyTests
         r.Add("cast safety: a result line for another spell doesn't clear the pending cast", ResultForAnotherSpell);
         r.Add("cast safety: the first cast after a stance change waits for Magic plus the settle", StanceWait);
         r.Add("cast safety: a cast held open gets exactly one movement nudge", NudgeOnce);
+        r.Add("cast safety: with Stay put while buffing on, a held cast sends no movement at all", NoNudgeWhenStayingPut);
         // Drakkon's death, 2026-10-05 13:43:20 (ops\overnight\2026-10-05-death-fixes.md).
         r.Add("cast safety: an emergency heal waits for Magic plus 300 ms only; a top-off heal the full 1 s", EmergencyStanceWait);
         r.Add("cast safety: the stance clock starts when the client reads Magic, not at the first cast attempt", StanceClockFromObservation);
@@ -450,6 +451,33 @@ internal static class CastSafetyTests
         var q = new Rig();
         q.At(0); q.B.CheckVitals();
         Check.Eq(FakeHost.Casts.Count, 1, "already in Magic: cast at once");
+    }
+
+    private static void NoNudgeWhenStayingPut()
+    {
+        var r = new Rig();
+        MoveAudit.Reset();
+        r.S.NoCastNudge = true;
+        r.At(0); r.B.CheckVitals();
+        r.At(0.3); r.Incantation();
+        r.At(5.0); r.Chat("You're too busy!");
+        r.At(6.5); r.Chat("You're too busy!");
+        r.At(8.0); r.Chat("You're too busy!");
+        r.At(12.0); r.Chat("You're too busy!");
+        r.B.OnHeartbeat();
+        Check.Eq(FakeHost.AutoRunCalls.Count, 0, "held and refused four times: autorun is never touched");
+        Check.Eq(r.B.CastNudges, 0, "no nudge counted");
+        Check.Eq(r.B.NudgesHeldBack, 1, "held back once for the one held cast");
+        Check.True(r.Logged("no movement nudge (Stay put while buffing is on"), "the log says why nothing moved");
+        Check.True(!r.Logged("Buff/Nudge SetAutoRun"), "no Buff/Nudge movement line");
+
+        // Off again: the next held cast is nudged as before.
+        var q = new Rig();
+        MoveAudit.Reset();
+        q.At(0); q.B.CheckVitals();
+        q.At(0.3); q.Incantation();
+        q.At(6.5); q.Chat("You're too busy!");
+        Check.True(FakeHost.AutoRunCalls.SequenceEqual(new[] { true, false }), "setting off: the nudge goes out");
     }
 
     private static void NudgeOnce()

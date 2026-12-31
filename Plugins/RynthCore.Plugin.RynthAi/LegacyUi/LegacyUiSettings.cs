@@ -476,6 +476,15 @@ public sealed class LegacyUiSettings
         "Targeting, Priority, rings and \"Fight the monster I select\" still leave every player alone.\n" +
         "Pets and summons are never fought. Off: players can't be targets at all.\n" +
         "/ra pvplock [on|off]. In a meta: the setting AllowPlayerTargets, then the chat command /ra targetlock <name>.";
+    // Stay put while buffing (2026-12-31, the owner: a character parked on a ledge stepped off it). On: a cast the
+    // server holds open is waited out; the movement nudge (autorun on and straight off) is not sent. Off by
+    // default; a profile saved before this setting loads it as off. Setting key: NoCastNudge.
+    public bool NoCastNudge;
+    internal const string NoCastNudgeTip =
+        "On: RynthAi never moves the character to free a stuck cast. A cast the server holds open is\n" +
+        "waited out instead, which can take longer. For a character parked on a ledge or a perch.\n" +
+        "Off: a stuck cast gets one tiny movement nudge (autorun on and straight off).\n" +
+        "/ra stayput [on|off]. In a meta: the setting NoCastNudge.";
     public bool FightSelectedTarget;
     internal const string FightSelectedTargetTip =
         "On: in a fight, a monster YOU select (click it, or pick it on the radar or in a Selection window)\n" +

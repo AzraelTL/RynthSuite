@@ -318,6 +318,8 @@ public partial class BuffManager : IDisposable
     private const double NudgeHoldMs = 2000;
     /// <summary>Movement nudges sent for held casts this session (/ra status, tests).</summary>
     internal int CastNudges { get; private set; }
+    /// <summary>Nudges not sent because "Stay put while buffing" (NoCastNudge) is on.</summary>
+    internal int NudgesHeldBack { get; private set; }
 
     private int _busyRefusalStreak;
     private DateTime _busyBackoffUntil = DateTime.MinValue;
@@ -5922,6 +5924,16 @@ public partial class BuffManager : IDisposable
         if (!_host.HasSetAutoRun)
         {
             _host.Log($"[CastSafe] '{name}' held open {secs:0.0} s after its incantation, but this engine has no SetAutoRun: no nudge.");
+            return;
+        }
+        if (_settings.NoCastNudge)
+        {
+            // "Stay put while buffing": the held cast is waited out. It still counts as nudged
+            // (CastTracker), so kits and the next casts go on exactly as after a real nudge.
+            NudgesHeldBack++;
+            _host.Log($"[CastSafe] '{name}' held open {secs:0.0} s after its incantation: no movement nudge (Stay put while buffing is on; #{NudgesHeldBack} this session). Casts wait {NudgeHoldMs:0} ms for its result.");
+            DateTime wait = RynthClock.Now.AddMilliseconds(NudgeHoldMs);
+            if (_busyBackoffUntil < wait) _busyBackoffUntil = wait;
             return;
         }
         _host.SetAutoRunBy("Buff/Nudge", true);

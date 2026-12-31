@@ -2624,6 +2624,7 @@ internal sealed partial class LegacyDashboardRenderer
         dst.TargetLock               = tmp.TargetLock;
         dst.FightSelectedTarget      = tmp.FightSelectedTarget;
         dst.AllowPlayerTargets       = tmp.AllowPlayerTargets;
+        dst.NoCastNudge              = tmp.NoCastNudge;
         dst.MeleeThroughWalls        = tmp.MeleeThroughWalls;
         dst.DebuffAllBeforeAttacking = tmp.DebuffAllBeforeAttacking;
         dst.DebuffsOnly = tmp.DebuffsOnly;

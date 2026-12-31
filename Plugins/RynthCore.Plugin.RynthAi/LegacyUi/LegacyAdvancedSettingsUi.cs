@@ -949,6 +949,9 @@ internal sealed class LegacyAdvancedSettingsUi
                 ImGui.Checkbox("Allow players as lock targets", ref _settings.AllowPlayerTargets);
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip(LegacyUiSettings.AllowPlayerTargetsTip);
+                ImGui.Checkbox("Stay put while buffing (no cast nudge)", ref _settings.NoCastNudge);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(LegacyUiSettings.NoCastNudgeTip);
                 ImGui.Checkbox("Melee through walls", ref _settings.MeleeThroughWalls);
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip(LegacyUiSettings.MeleeThroughWallsTip);
