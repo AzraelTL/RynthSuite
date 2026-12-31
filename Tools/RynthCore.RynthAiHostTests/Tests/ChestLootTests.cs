@@ -518,6 +518,9 @@ internal static class ChestLootTests
         Check.Eq(FakeHost.ExternalMoves.Count, 0, "nothing taken");
         Check.True(RynthAiPlugin.IsHouseStorageName("Wall Hook"), "hooks are house objects too");
         Check.False(RynthAiPlugin.IsHouseStorageName("Ornate Chest"), "a treasure chest is not");
+        Check.True(RynthAiPlugin.IsHouseStorageName("Storage"), "the house chest is named exactly Storage");
+        Check.True(RynthAiPlugin.IsHouseStorageName(" storage "), "whatever its case or padding");
+        Check.False(RynthAiPlugin.IsHouseStorageName("Darkbeat's Storage Locker"), "a server's own chest with Storage in its name is a chest");
     }
 
     private static void LootingOffNothing()

@@ -55,12 +55,17 @@ public sealed partial class RynthAiPlugin
 
     internal enum ChestVerdict { Loot, Wait, Skip }
 
-    /// <summary>Names AC/ACE give house storage and hooks ("Storage", "Wall Hook", ...).</summary>
+    /// <summary>
+    /// Names AC/ACE give house storage and hooks ("Storage", "Wall Hook", ...). The storage chest's name is
+    /// exactly "Storage" (2026-12-30): "contains storage" also refused a server's own treasure chest named
+    /// "Darkbeat's Storage Locker", opened by hand or by Loot Nearby Chests. A house chest is still caught by
+    /// its HouseOwner before the name is ever read.
+    /// </summary>
     internal static bool IsHouseStorageName(string? name)
     {
         if (string.IsNullOrWhiteSpace(name)) return false;
         string n = name.Trim();
-        return n.Contains("storage", StringComparison.OrdinalIgnoreCase)
+        return n.Equals("storage", StringComparison.OrdinalIgnoreCase)
             || n.Equals("hook", StringComparison.OrdinalIgnoreCase)
             || n.EndsWith(" hook", StringComparison.OrdinalIgnoreCase);
     }
