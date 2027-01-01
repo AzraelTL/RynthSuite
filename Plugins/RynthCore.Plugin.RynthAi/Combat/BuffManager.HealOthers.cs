@@ -34,6 +34,7 @@
 //  an unhelpable member can't hold the bot.
 // ============================================================================
 using System;
+using System.Collections.Generic;
 using RynthCore.Plugin.RynthAi.LegacyUi;
 
 namespace RynthCore.Plugin.RynthAi;
@@ -46,6 +47,37 @@ public partial class BuffManager
     private const double HealOthersWantCacheMs = 250;
 
     internal FellowVitalsBook Fellows { get; } = new();
+
+    /// <summary>
+    /// The characters played in other clients on this computer ("Also heal my other clients",
+    /// Combat/LocalClientVitals.cs), those in the fellowship left out: Fellows has them already.
+    /// </summary>
+    internal FellowVitalsBook Locals { get; } = new();
+
+    /// <summary>
+    /// The other clients' characters as they are now. A member's numbers are taken when they changed; one
+    /// cast at whose numbers did not move stays held (as a fellowship member waits for the server's next
+    /// update) for LocalClientVitals.HeldAfterCastMs, then is looked at again: a fizzle must not strand it.
+    /// </summary>
+    internal void SetLocalClients(IReadOnlyList<LocalVital> clients, DateTime now)
+    {
+        uint self = (uint)_host.GetPlayerId();
+        var seen = new HashSet<uint>();
+        foreach (LocalVital c in clients)
+        {
+            if (c.Id == 0 || c.Id == self || Fellows.TryGet(c.Id, out _)) continue;
+            seen.Add(c.Id);
+            bool known = Locals.TryGet(c.Id, out FellowVitalsBook.Member? m);
+            bool changed = !known || m!.Health != c.Health || m.Stamina != c.Stamina || m.Mana != c.Mana
+                           || m.MaxHealth != c.MaxHealth || m.MaxStamina != c.MaxStamina || m.MaxMana != c.MaxMana;
+            if (changed || !m!.AwaitingUpdate || (now - m.CastAt).TotalMilliseconds >= LocalClientVitals.HeldAfterCastMs)
+                Locals.Update(c.Id, c.Name, c.MaxHealth, c.MaxStamina, c.MaxMana, c.Health, c.Stamina, c.Mana, now);
+        }
+        if (Locals.Count == seen.Count) return;
+        var gone = new List<uint>();
+        foreach (var m in Locals.Members) if (!seen.Contains(m.Id)) gone.Add(m.Id);
+        foreach (uint id in gone) Locals.Remove(id);
+    }
 
     private DateTime _healOthersBackoffUntil = DateTime.MinValue;
     private DateTime _healOthersWantAt = DateTime.MinValue;
@@ -70,14 +102,25 @@ public partial class BuffManager
         && (_settings.HealOthersAt > 0 || _settings.RestamOthersAt > 0 || _settings.InfuseOthersAt > 0);
 
     /// <summary>The fellow to help now (null = none), with the lines and the range applied.</summary>
-    private FellowVitalsBook.Member? PickFellow(out FellowVital vital)
+    private FellowVitalsBook.Member? PickFellow(out FellowVital vital) => PickFellow(out vital, out _);
+
+    /// <summary>As above, and the book the member is in: the fellowship first, then (with the setting on) this computer's other clients.</summary>
+    private FellowVitalsBook.Member? PickFellow(out FellowVital vital, out FellowVitalsBook book)
     {
         vital = FellowVital.Health;
-        if (!HealOthersEnabled || Fellows.Count == 0) return null;
+        book = Fellows;
+        bool locals = _settings.HealLocalClients && Locals.Count > 0;
+        if (!HealOthersEnabled || (Fellows.Count == 0 && !locals)) return null;
         uint self = (uint)_host.GetPlayerId();
         // Infuse only while our own mana can spare it.
         int manaLine = _vitals.MaxMana > 0 && _vitals.ManaPct > _settings.InfuseOthersMinOwnMana ? _settings.InfuseOthersAt : 0;
-        return Fellows.Pick(self, _settings.HealOthersAt, _settings.RestamOthersAt, manaLine,
+        FellowVitalsBook.Member? m = Fellows.Count == 0 ? null
+            : Fellows.Pick(self, _settings.HealOthersAt, _settings.RestamOthersAt, manaLine,
+                _settings.HealOthersTo, _settings.RestamOthersTo, manaLine > 0 ? _settings.InfuseOthersTo : 0,
+                RynthClock.Now, InReach, out vital);
+        if (m != null || !locals) return m;
+        book = Locals;
+        return Locals.Pick(self, _settings.HealOthersAt, _settings.RestamOthersAt, manaLine,
             _settings.HealOthersTo, _settings.RestamOthersTo, manaLine > 0 ? _settings.InfuseOthersTo : 0,
             RynthClock.Now, InReach, out vital);
     }
@@ -116,7 +159,7 @@ public partial class BuffManager
     internal bool CheckOthersVitals()
     {
         if (!HealOthersEnabled || RynthClock.Now < _healOthersBackoffUntil) return false;
-        FellowVitalsBook.Member? m = PickFellow(out FellowVital vital);
+        FellowVitalsBook.Member? m = PickFellow(out FellowVital vital, out FellowVitalsBook book);
         if (m == null) return false;
 
         string baseName = HealOthersSpell(vital);
@@ -135,7 +178,7 @@ public partial class BuffManager
         bool handled = CastVital(spellId, m.Id, LabelHealOthers, baseName, out bool sent);
         if (sent)
         {
-            Fellows.NoteCast(m.Id, vital, pct, RynthClock.Now);
+            book.NoteCast(m.Id, vital, pct, RynthClock.Now);
             HealOthersCasts++;
             _healOthersLastNo = "";
             HealOthersLast = $"{spellName} on {who} ({vitalWord} {pct}%)";
@@ -194,6 +237,14 @@ public partial class BuffManager
             }
             sb.Append('.');
         }
+        sb.Append($" My other clients: {(s.HealLocalClients ? "on" : "off")}");
+        if (s.HealLocalClients)
+        {
+            if (Locals.Count == 0) sb.Append(" (none seen: each client must run this RynthAi build and have a character in the world)");
+            foreach (var m in Locals.Members)
+                sb.Append($"; {(m.Name.Length > 0 ? m.Name : $"0x{m.Id:X8}")} H {m.Pct(FellowVital.Health)}% S {m.Pct(FellowVital.Stamina)}% M {m.Pct(FellowVital.Mana)}% ({(InReach(m) ? "in range" : "out of range or sight")})");
+        }
+        sb.Append('.');
         if (HealOthersLast.Length > 0) sb.Append(" Last: " + HealOthersLast + ".");
         return sb.ToString();
     }

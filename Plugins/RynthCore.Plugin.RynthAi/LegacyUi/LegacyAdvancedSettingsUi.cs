@@ -622,6 +622,9 @@ internal sealed class LegacyAdvancedSettingsUi
                 ImGui.Spacing();
                 SafeImGui.Text("Heal Others (fellowship members)");
                 ImGui.Checkbox("Heal Others On", ref _settings.HealOthersOn);
+                ImGui.Checkbox("Also heal my other clients (same computer)", ref _settings.HealLocalClients);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(LegacyUiSettings.HealLocalClientsTip);
                 if (ImGui.IsItemHovered()) SafeImGui.SetTooltip("Heal, re-stam and infuse fellowship members with Heal Other, Revitalize Other and\nInfuse Mana Other when they drop under the lines below. Your own vitals come first.\nAlso /ra healothers [on|off|status].");
                 ImGui.SetNextItemWidth(120);
                 ImGui.SliderInt("Heal Others At", ref _settings.HealOthersAt, 0, 100);

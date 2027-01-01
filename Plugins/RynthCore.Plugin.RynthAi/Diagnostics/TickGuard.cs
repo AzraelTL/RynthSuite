@@ -11,6 +11,7 @@ internal enum TickStep
     CombatHook,
     DelayedCommands,
     FellowOpen,
+    LocalVitals,
     GameInput,
     EngineCommands,
     PropertyDump,
@@ -111,6 +112,7 @@ internal sealed class TickGuard
         Add(TickStep.CombatHook,        "script hook cast results", LogCat.Combat);
         Add(TickStep.DelayedCommands,   "delayed commands",         LogCat.Commands);
         Add(TickStep.FellowOpen,        "open fellowship on create", LogCat.Commands);
+        Add(TickStep.LocalVitals,       "vitals shared with my other clients", LogCat.Commands);
         Add(TickStep.GameInput,         "held keys",                LogCat.Commands, essential: true);
         Add(TickStep.EngineCommands,    "engine commands",          LogCat.Commands);
         Add(TickStep.PropertyDump,      "property dump",            LogCat.Commands);

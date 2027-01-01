@@ -429,6 +429,14 @@ public sealed class LegacyUiSettings
     // members only with this on. Off by default: the lines (VTank's Recharge Helper) were in profiles
     // and metas long before anything used them.
     public bool HealOthersOn = false;
+    // Also heal my other clients (2027-01-01, Combat/LocalClientVitals.cs): with Heal Others on, the characters
+    // played in other game clients on this computer are helped too, in a fellowship or not. Off by default.
+    public bool HealLocalClients = false;
+    internal const string HealLocalClientsTip =
+        "With Heal Others On: also help the characters you play in other game clients on THIS computer,\n" +
+        "whether or not they are in your fellowship. Same lines, range and line of sight.\n" +
+        "Every client has to run this RynthAi build (each one reports its own vitals).\n" +
+        "/ra healothers local [on|off]. In a meta: the setting HealLocalClients.";
     // A member further than this (meters), or out of sight, is left alone.
     public int HealOthersRange = 30;
     // Infuse Mana Other gives away a quarter of your mana: only while yours is over this %.

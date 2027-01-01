@@ -34,6 +34,10 @@ internal static class HealOthersTests
         r.Add("heal others top off: a member who dipped keeps being helped past the line until it reaches To", TopOffRuns);
         r.Add("heal others top off: only after a dip, dips first, and the run ends on no gain, a lapse, or a departure", TopOffEnds);
         r.Add("heal others top off: stamina and mana have their own To; settings load, default off", TopOffOtherVitalsAndSettings);
+        r.Add("heal others, my other clients: off by default; on, a character in another client is healed with no fellowship", LocalClientHealed);
+        r.Add("heal others, my other clients: fellowship members first; a client already in the fellowship is not listed twice", LocalAfterFellows);
+        r.Add("heal others, my other clients: held after a cast until its numbers move, or 4 seconds; a client gone is dropped", LocalHeldAndGone);
+        r.Add("heal others, my other clients: the shared store gives the other clients' fresh entries only", LocalStore);
     }
 
     private static (BuffManager B, LegacyUiSettings S, PlayerVitalsCache V) Rig(Action<LegacyUiSettings>? set = null)
@@ -71,6 +75,110 @@ internal static class HealOthersTests
     private static string NameOf(int spellId) => SpellTableStub.GetById(spellId)?.Name ?? $"id {spellId}";
     private static bool Is(int spellId, string baseName, string lore) =>
         NameOf(spellId) is string n && (n.StartsWith(baseName + " ", StringComparison.Ordinal) || n == "Incantation of " + baseName || n == lore);
+
+    private static LocalVital Client(uint id, string name, int hpPct, int stPct = 100, int mnPct = 100, float dx = 5f, bool visible = true)
+    {
+        if (visible) FakeHost.Positions[id] = (Me0.Cell, Me0.X + dx, Me0.Y, Me0.Z);
+        return new LocalVital(id, name, 400, (uint)(hpPct * 4), 400, (uint)(stPct * 4), 400, (uint)(mnPct * 4));
+    }
+
+    private static DateTime _sim;
+    private static void Clock(Action body)
+    {
+        _sim = DateTime.Now;
+        RynthClock.TestNow = () => _sim;
+        try { body(); } finally { RynthClock.TestNow = null; }
+    }
+    private static void Pass(double ms) => _sim = _sim.AddMilliseconds(ms);
+
+    private static void LocalClientHealed() => Clock(() =>
+    {
+        Check.False(new LegacyUiSettings().HealLocalClients, "Also heal my other clients is off in a new profile");
+        var r = Rig(s => s.HealOthersOn = true);
+        r.B.SetLocalClients(new[] { Client(Bob, "Bob", 30) }, RynthClock.Now);
+        Check.Eq(r.B.Locals.Count, 1, "the other client is known");
+        Check.False(r.B.CheckOthersVitals(), "setting off: a client at 30% is left alone");
+        Check.Eq(FakeHost.Casts.Count, 0, "setting off: no cast");
+        r.S.HealLocalClients = true;
+        Pass(1000);
+        Check.True(r.B.WantsVitalRecharge, "setting on: the client at 30% takes the tick, with no fellowship at all");
+        Check.True(r.B.CheckOthersVitals(), "and is cast at");
+        Check.Eq(FakeHost.Casts.Count, 1, "one cast");
+        Check.Eq(FakeHost.Casts[0].Target, Bob, "at the other client's character");
+        Check.True(Is(FakeHost.Casts[0].SpellId, "Heal Other", "Adja's Gift"), "a Heal Other: " + NameOf(FakeHost.Casts[0].SpellId));
+
+        var off = Rig(s => { s.HealOthersOn = false; s.HealLocalClients = true; });
+        off.B.SetLocalClients(new[] { Client(Bob, "Bob", 30) }, RynthClock.Now);
+        Check.False(off.B.CheckOthersVitals(), "Heal Others itself off: nothing, whatever the new setting says");
+
+        var far = Rig(s => { s.HealOthersOn = true; s.HealLocalClients = true; });
+        far.B.SetLocalClients(new[] { Client(Bob, "Bob", 30, dx: 200f), Client(Ann, "Ann", 30, visible: false) }, RynthClock.Now);
+        Check.False(far.B.CheckOthersVitals(), "out of range, or not in sight: left alone, as a fellowship member is");
+        far.B.SetLocalClients(new[] { Client(Player, "Me", 10) }, RynthClock.Now);
+        Check.Eq(far.B.Locals.Count, 0, "our own entry is never a target");
+    });
+
+    private static void LocalAfterFellows() => Clock(() =>
+    {
+        var r = Rig(s => { s.HealOthersOn = true; s.HealLocalClients = true; });
+        Member(r.B, Bob, "Bob", 45);                                   // fellowship member, under the line
+        r.B.SetLocalClients(new[] { Client(Ann, "Ann", 20), Client(Bob, "Bob", 45) }, RynthClock.Now);
+        Check.Eq(r.B.Locals.Count, 1, "Bob is in the fellowship: only Ann is a local-only client");
+        Check.True(r.B.CheckOthersVitals(), "a cast");
+        Check.Eq(FakeHost.Casts[0].Target, Bob, "the fellowship member goes first");
+        Pass(3000);
+        Check.True(r.B.CheckOthersVitals(), "then the other client (Bob is held after his cast)");
+        Check.Eq(FakeHost.Casts.Count, 2, "two casts");
+        Check.Eq(FakeHost.Casts[1].Target, Ann, "Ann, from the other client");
+    });
+
+    private static void LocalHeldAndGone() => Clock(() =>
+    {
+        var r = Rig(s => { s.HealOthersOn = true; s.HealLocalClients = true; });
+        r.B.SetLocalClients(new[] { Client(Bob, "Bob", 30) }, RynthClock.Now);
+        Check.True(r.B.CheckOthersVitals(), "first cast");
+        for (int i = 0; i < 6; i++)                                     // 3 seconds of unchanged numbers
+        {
+            Pass(500);
+            r.B.SetLocalClients(new[] { Client(Bob, "Bob", 30) }, RynthClock.Now);
+            r.B.CheckOthersVitals();
+        }
+        Check.Eq(FakeHost.Casts.Count, 1, "same numbers for 3 s after the cast: held, no second cast on top of the first");
+        Pass(500);
+        r.B.SetLocalClients(new[] { Client(Bob, "Bob", 80) }, RynthClock.Now);
+        Check.False(r.B.CheckOthersVitals(), "the heal landed (80%): nothing to do");
+        Pass(4000);
+        r.B.SetLocalClients(new[] { Client(Bob, "Bob", 25) }, RynthClock.Now);
+        Check.True(r.B.CheckOthersVitals(), "the numbers moved and he is low again: cast");
+        Check.Eq(FakeHost.Casts.Count, 2, "two casts");
+
+        // A fizzle: the numbers never move. He is held, then looked at again 4 seconds after the cast.
+        Pass(2000);
+        r.B.SetLocalClients(new[] { Client(Bob, "Bob", 25) }, RynthClock.Now);
+        r.B.CheckOthersVitals();
+        Check.Eq(FakeHost.Casts.Count, 2, "2 s after a cast with no change: still held");
+        Pass(2500);
+        r.B.SetLocalClients(new[] { Client(Bob, "Bob", 25) }, RynthClock.Now);
+        Check.True(r.B.CheckOthersVitals(), "4.5 s after a cast with no change: not stranded, cast again");
+        Check.Eq(FakeHost.Casts.Count, 3, "three casts");
+
+        r.B.SetLocalClients(Array.Empty<LocalVital>(), RynthClock.Now);
+        Check.Eq(r.B.Locals.Count, 0, "the client closed or logged off: dropped");
+    });
+
+    private static void LocalStore()
+    {
+        var store = new MemoryVitalsStore();
+        store.Publish(100, new LocalVital(Player, "Me", 500, 500, 500, 500, 500, 500), 10_000);
+        store.Publish(200, new LocalVital(Bob, "Bob", 400, 120, 400, 400, 400, 400), 10_000);
+        store.Publish(300, new LocalVital(Ann, "Ann", 400, 400, 400, 400, 400, 400), 5_000);
+        var seen = store.ReadOthers(100, 10_500, LocalClientVitals.MaxAgeMs);
+        Check.Eq(seen.Count, 1, "my own entry and the stale one (5.5 s old) are left out");
+        Check.Eq(seen[0].Id, Bob, "the fresh other client");
+        Check.Eq(seen[0].Health, 120u, "with its numbers");
+        store.Withdraw(200);
+        Check.Eq(store.ReadOthers(100, 10_500, LocalClientVitals.MaxAgeMs).Count, 0, "withdrawn at logout");
+    }
 
     private static void OffByDefaultThenHeals()
     {

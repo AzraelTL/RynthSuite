@@ -2613,6 +2613,7 @@ internal sealed partial class LegacyDashboardRenderer
         dst.RestamOthersAt           = tmp.RestamOthersAt;
         dst.InfuseOthersAt           = tmp.InfuseOthersAt;
         dst.HealOthersOn             = tmp.HealOthersOn;
+        dst.HealLocalClients         = tmp.HealLocalClients;
         dst.HealOthersRange          = Math.Clamp(tmp.HealOthersRange, 1, 200);
         dst.InfuseOthersMinOwnMana   = Math.Clamp(tmp.InfuseOthersMinOwnMana, 0, 100);
         dst.HealOthersTo             = Math.Clamp(tmp.HealOthersTo, 0, 100);

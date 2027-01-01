@@ -3865,6 +3865,7 @@ internal sealed partial class ExpressionEngine
             ["EmergencyHealOn"] = (() => B(s.EmergencyHealOn), v => s.EmergencyHealOn = ToDouble(v) != 0),
             // Heal Others (2026-12-14, BuffManager.HealOthers.cs): the switch, the range and the own-mana floor for Infuse.
             ["HealOthersOn"] = (() => B(s.HealOthersOn), v => s.HealOthersOn = ToDouble(v) != 0),
+            ["HealLocalClients"] = (() => B(s.HealLocalClients), v => s.HealLocalClients = ToDouble(v) != 0),
             ["HealOthersRange"] = (() => I(s.HealOthersRange), v => { if (int.TryParse(v, out int i)) s.HealOthersRange = Math.Clamp(i, 1, 200); }),
             ["InfuseOthersMinOwnMana"] = (() => I(s.InfuseOthersMinOwnMana), v => { if (int.TryParse(v, out int i)) s.InfuseOthersMinOwnMana = Math.Clamp(i, 0, 100); }),
             // Top off others (2026-12-18): keep helping a member who dipped under the line until the vital reaches this %. 0 = off.

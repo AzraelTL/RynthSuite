@@ -1663,6 +1663,7 @@ public sealed partial class RynthAiPlugin : RynthPluginBase
             if (_loginComplete) Guard(TickStep.DataWriteProblems, PostDataWriteProblems);   // a save that failed / folder not writable: say so in chat
             Guard(TickStep.CombatHook, CombatHook.ObserveUseDone);        // ctx.last.err: the answer to the hook's last cast
             Guard(TickStep.DelayedCommands, TickDelayedCommands);         // /ub delay
+            Guard(TickStep.LocalVitals, TickLocalVitals);                 // my vitals out to my other clients, theirs in (RynthAiPlugin.HealOthers.cs)
             if (_loginComplete) Guard(TickStep.FellowOpen, TickFellowOpen);   // Open fellowship on create (RynthAiPlugin.FellowOpen.cs)
             if (_loginComplete) Guard(TickStep.AnimStuck, TickAnimStuck);     // a busy animation queue with nothing to fight: keep the flight recorder (RynthAiPlugin.AnimStuck.cs)
             Guard(TickStep.GameInput, GameInput.Pump);                    // release keys held for /mt movement | jump | strafe
